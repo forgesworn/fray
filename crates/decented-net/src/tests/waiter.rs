@@ -105,13 +105,18 @@ fn local_addr_of(h: &HostHandle) -> std::net::SocketAddr {
 fn shutting_a_host_down_wakes_its_waiter() {
     let h = ready_host();
     let w = h.waiter();
+    assert!(!w.is_closed());
     let t = blocked(w.clone());
     settle(&t);
     let at = Instant::now();
     h.shutdown();
-    woke_within(t, at, "host shutdown");
+    assert!(
+        woke_within(t, at, "host shutdown"),
+        "the end reads as ready"
+    );
+    assert!(w.is_closed());
     let t = Instant::now();
-    assert!(!w.wait(Duration::from_secs(10)), "the handle is gone");
+    assert!(w.wait(Duration::from_secs(10)), "the handle has ended");
     assert!(t.elapsed() < WAKE);
 }
 
@@ -122,7 +127,26 @@ fn dropping_a_host_wakes_its_waiter() {
     settle(&t);
     let at = Instant::now();
     drop(h);
-    woke_within(t, at, "host drop");
+    assert!(woke_within(t, at, "host drop"), "the drop reads as ready");
+}
+
+/// A host dropped while a thread waits on a clone of its waiter: the thread
+/// wakes with true, and the clone left behind reads as ready from then on.
+#[test]
+fn a_waiter_whose_host_is_dropped_reads_as_ready_every_time() {
+    let h = ready_host();
+    let w = h.waiter();
+    let t = blocked(w.clone());
+    settle(&t);
+    let at = Instant::now();
+    drop(h);
+    assert!(woke_within(t, at, "host drop"), "the drop reads as ready");
+    assert!(w.is_closed(), "a dropped handle counts as closed");
+    for _ in 0..3 {
+        let t = Instant::now();
+        assert!(w.wait(Duration::from_secs(10)), "still ready");
+        assert!(t.elapsed() < WAKE);
+    }
 }
 
 #[test]
@@ -133,12 +157,18 @@ fn shutting_a_client_down_wakes_its_waiter() {
     settle(&t);
     let at = Instant::now();
     cl.shutdown();
-    woke_within(t, at, "client shutdown");
-    assert!(!w.wait(Duration::from_secs(10)), "the handle is gone");
+    assert!(
+        woke_within(t, at, "client shutdown"),
+        "the end reads as ready"
+    );
+    assert!(w.is_closed());
+    let t = Instant::now();
+    assert!(w.wait(Duration::from_secs(10)), "the handle has ended");
+    assert!(t.elapsed() < WAKE);
 }
 
 /// A client whose host has gone: the disconnect wakes it, and the connection
-/// is then over, so later waits return at once.
+/// is then over, so later waits return true at once.
 #[test]
 fn a_client_whose_host_goes_wakes_its_waiter() {
     let (h, cl) = quiet_pair();
@@ -151,11 +181,14 @@ fn a_client_whose_host_goes_wakes_its_waiter() {
     assert!(matches!(cl.poll(), Some(ClientEvent::Disconnected { .. })));
     // The task ends just after its last event.
     let end = Instant::now() + Duration::from_secs(2);
-    while w.wait(Duration::from_millis(20)) && Instant::now() < end {
+    while !w.is_closed() && Instant::now() < end {
+        w.wait(Duration::from_millis(20));
         while cl.poll().is_some() {}
     }
+    assert!(w.is_closed(), "the connection is over");
+    while cl.poll().is_some() {}
     let t = Instant::now();
-    assert!(!w.wait(Duration::from_secs(10)));
+    assert!(w.wait(Duration::from_secs(10)));
     assert!(t.elapsed() < WAKE, "the connection is over: no wait");
 }
 
@@ -212,9 +245,9 @@ fn a_room_whose_listener_shuts_down_wakes_its_waiter() {
             failed |= matches!(ev, HostEvent::Failed { .. });
         }
     }
-    assert!(failed && h.is_closed());
+    assert!(failed && h.is_closed() && w.is_closed());
     let t = Instant::now();
-    assert!(!w.wait(Duration::from_secs(10)), "closed and drained");
+    assert!(w.wait(Duration::from_secs(10)), "closed and drained");
     assert!(t.elapsed() < WAKE);
 }
 
@@ -228,7 +261,10 @@ fn shutting_a_virtual_host_down_wakes_its_waiter() {
     settle(&t);
     let at = Instant::now();
     h.shutdown();
-    woke_within(t, at, "virtual host shutdown");
+    assert!(
+        woke_within(t, at, "virtual host shutdown"),
+        "the end reads as ready"
+    );
 }
 
 /// The processor time this thread has used, from the scheduler's own count.

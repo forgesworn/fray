@@ -784,6 +784,9 @@ where
 impl HostHandle {
     /// Whether the room has ended: shut down, closed by its listener, or its
     /// task failed. Nobody is seated in a closed room and it never recovers.
+    ///
+    /// A virtual-link host ([`crate::host_virtual`]) reports its end by its
+    /// [`HostEvent::Failed`] event only: this stays false for it.
     pub fn is_closed(&self) -> bool {
         self.shared.is_retired()
     }

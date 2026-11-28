@@ -4,15 +4,18 @@
 //! the events in the queue and a condition variable, under one lock. Every
 //! send onto the queue runs inside [`EventSignal::push`] and every receive
 //! inside [`EventSignal::pop`], so whenever the lock is free the count equals
-//! the queue's length, and a waiter that reads the count and goes to sleep in
-//! one step under the lock cannot miss an event queued after its check.
+//! the queue's length (until the handle is dropped, when it is set to zero:
+//! nobody can `poll` what is left), and a waiter that reads the count and goes
+//! to sleep in one step under the lock cannot miss an event queued after its
+//! check.
 
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
 struct State {
-    /// Events in the handle's queue (exact whenever the lock is free).
+    /// Events in the handle's queue (exact whenever the lock is free, until
+    /// `detached`, when it is zero from then on).
     pending: usize,
     /// Threads blocked in [`EventWaiter::wait`]; a push notifies only if
     /// there are any.
@@ -37,7 +40,7 @@ impl EventSignal {
     }
 
     fn lock(&self) -> MutexGuard<'_, State> {
-        // The state is three counters and two flags, each written in one
+        // The state is two counters and two flags, each written in one
         // step, and the closures below run before any of them is touched: a
         // panic elsewhere cannot leave it half-written.
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
@@ -74,7 +77,7 @@ impl EventSignal {
     }
 
     /// The handle, its room or its connection has ended: wake every waiter,
-    /// and every later [`EventWaiter::wait`] returns at once.
+    /// and every later [`EventWaiter::wait`] returns true at once.
     pub(crate) fn close(&self) {
         let mut st = self.lock();
         let notify = !st.closed && st.waiters > 0;
@@ -85,8 +88,9 @@ impl EventSignal {
         }
     }
 
-    /// The handle is being dropped: as [`EventSignal::close`], and what is
-    /// still queued no longer counts (nobody can `poll` it).
+    /// The handle is being dropped: as [`EventSignal::close`] (a waiter left
+    /// behind reads as ready from then on), and what is still queued no
+    /// longer counts (nobody can `poll` it).
     pub(crate) fn detach(&self) {
         let mut st = self.lock();
         let notify = st.waiters > 0;
@@ -102,7 +106,7 @@ impl EventSignal {
     fn wait(&self, timeout: Duration) -> bool {
         let mut st = self.lock();
         if st.pending > 0 || st.closed || timeout.is_zero() {
-            return st.pending > 0;
+            return st.pending > 0 || st.closed;
         }
         // `None`: a timeout too long to add to the clock; wait without one.
         let deadline = Instant::now().checked_add(timeout);
@@ -124,7 +128,11 @@ impl EventSignal {
             }
         }
         st.waiters -= 1;
-        st.pending > 0
+        st.pending > 0 || st.closed
+    }
+
+    fn is_closed(&self) -> bool {
+        self.lock().closed
     }
 
     #[cfg(test)]
@@ -151,6 +159,9 @@ impl Drop for CloseOnDrop {
 /// Get one from [`crate::HostHandle::waiter`] or
 /// [`crate::ClientHandle::waiter`]. It is cheap to clone, and the clones may
 /// wait on other threads; every blocked clone wakes when an event is queued.
+///
+/// A waiter belongs to the one handle it came from. After a reconnect or a
+/// host takeover, take a new one from the new handle.
 #[derive(Clone)]
 pub struct EventWaiter {
     signal: Arc<EventSignal>,
@@ -164,23 +175,42 @@ impl EventWaiter {
     }
 
     /// Blocks the calling thread until at least one event is ready for
-    /// `poll`, or `timeout` passes. True if an event is ready.
+    /// `poll`, or `timeout` passes. True if an event is ready, or if the
+    /// handle has closed.
     ///
     /// - It is level-triggered: if events are already queued it returns at
     ///   once, and it keeps returning true until `poll` has taken them.
     /// - It may return true and the next `poll` return nothing: a host's
     ///   `poll` drops events from a peer that has since been replaced, and a
     ///   clone of this waiter on another thread may have polled first.
-    /// - When the handle is shut down or dropped, or its room or connection
-    ///   ends (the host's [`crate::HostHandle::is_closed`], or a client's
-    ///   task finishing after its last event), blocked threads wake, and from
-    ///   then on `wait` returns at once: true while events are still queued,
-    ///   then false. A loop that paces itself on `wait` should stop, or sleep
-    ///   instead, once its handle has ended, or it will spin. After the handle
-    ///   is dropped, `wait` returns false at once.
+    /// - Once the handle has closed ([`EventWaiter::is_closed`]: it was shut
+    ///   down or dropped, or its room or connection has ended), blocked
+    ///   threads wake, and every later `wait` returns true at once, whether
+    ///   or not events are still queued, as a closed socket reads as ready.
+    ///   So the end is never taken for a timeout, and a loop that paces
+    ///   itself on `wait` must notice the end and stop (on the room's
+    ///   `Failed`, the client's `Disconnected` or `Failed`, or `is_closed`),
+    ///   or it will spin. Drain `poll` once more after the end: the final
+    ///   `Failed`, `PeerLeft` or `Disconnected` can be queued just after the
+    ///   waiter wakes.
     /// - A zero `timeout` only checks.
     pub fn wait(&self, timeout: Duration) -> bool {
         self.signal.wait(timeout)
+    }
+
+    /// Whether the handle has closed: it was shut down or dropped, or its room
+    /// or connection has ended. Once true it stays true, and
+    /// [`EventWaiter::wait`] returns true at once from then on. A thread that
+    /// holds only the waiter tells an ended handle from an event with it. The
+    /// handle's final event can be queued just after this turns true, so the
+    /// thread that polls drains `poll` once more.
+    ///
+    /// For a virtual-link host ([`crate::host_virtual`]) this turns true once
+    /// it is shut down or its task ends, though the handle's own
+    /// [`crate::HostHandle::is_closed`] stays false: such a host reports its
+    /// end by its [`crate::HostEvent::Failed`] event only.
+    pub fn is_closed(&self) -> bool {
+        self.signal.is_closed()
     }
 }
 
@@ -379,16 +409,18 @@ mod tests {
         let closed_at = Instant::now();
         q.signal.close();
         let (ready, woke) = blocked.join().unwrap();
-        assert!(!ready);
+        assert!(ready, "a close reads as ready");
         assert!(woke - closed_at < Duration::from_millis(100));
         let t = Instant::now();
-        assert!(!w.wait(Duration::from_secs(10)));
+        assert!(w.wait(Duration::from_secs(10)));
         assert!(t.elapsed() < Duration::from_millis(100));
-        // Closed with events queued: true until they are taken.
+        // Closed, with events queued or not: true at once.
         q.push((0, 0));
         assert!(w.wait(Duration::from_secs(10)));
         assert!(q.poll().is_some());
-        assert!(!w.wait(Duration::from_secs(10)));
+        let t = Instant::now();
+        assert!(w.wait(Duration::from_secs(10)));
+        assert!(t.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
@@ -397,10 +429,16 @@ mod tests {
         let w = EventWaiter::new(&q.signal);
         q.push((0, 0));
         q.signal.detach();
-        assert!(!w.wait(Duration::from_secs(10)));
+        assert_eq!(q.signal.pending(), 0);
+        let t = Instant::now();
+        assert!(
+            w.wait(Duration::from_secs(10)),
+            "a dropped handle reads as ready"
+        );
         q.push((0, 1));
         assert_eq!(q.signal.pending(), 0);
-        assert!(!w.wait(Duration::from_secs(10)));
+        assert!(w.wait(Duration::from_secs(10)));
+        assert!(t.elapsed() < Duration::from_millis(100));
     }
 
     #[test]
@@ -416,10 +454,82 @@ mod tests {
         assert!(t.join().unwrap());
     }
 
+    /// A thread blocked on an empty queue when the handle closes wakes with
+    /// true, and every later wait returns true at once, as a closed socket
+    /// reads as ready: a loop that waits cannot take the end for a timeout.
+    #[test]
+    fn a_close_with_nothing_queued_reads_as_ready_every_time() {
+        let q = Queue::new();
+        let w = EventWaiter::new(&q.signal);
+        let blocked = {
+            let w = w.clone();
+            thread::spawn(move || w.wait(Duration::from_secs(10)))
+        };
+        thread::sleep(Duration::from_millis(100));
+        q.signal.close();
+        assert!(blocked.join().unwrap(), "the close reads as ready");
+        for _ in 0..3 {
+            let t = Instant::now();
+            assert!(w.wait(Duration::from_secs(10)), "still ready");
+            assert!(t.elapsed() < Duration::from_millis(100));
+        }
+        assert!(w.wait(Duration::ZERO));
+        assert_eq!(q.poll(), None);
+        assert_eq!(q.signal.pending(), 0);
+    }
+
+    /// The handle is dropped while a thread waits: it wakes with true, and a
+    /// waiter left behind reads as ready from then on.
+    #[test]
+    fn a_dropped_handle_reads_as_ready_every_time() {
+        let q = Queue::new();
+        let w = EventWaiter::new(&q.signal);
+        let blocked = {
+            let w = w.clone();
+            thread::spawn(move || w.wait(Duration::from_secs(10)))
+        };
+        thread::sleep(Duration::from_millis(100));
+        q.signal.detach();
+        assert!(blocked.join().unwrap(), "the drop reads as ready");
+        for _ in 0..3 {
+            let t = Instant::now();
+            assert!(w.wait(Duration::from_secs(10)), "still ready");
+            assert!(t.elapsed() < Duration::from_millis(100));
+        }
+        assert_eq!(q.signal.pending(), 0);
+    }
+
     #[test]
     fn close_on_drop_closes() {
         let s = EventSignal::new();
+        let w = EventWaiter::new(&s);
+        assert!(!w.is_closed());
         drop(CloseOnDrop(Arc::clone(&s)));
-        assert!(!EventWaiter::new(&s).wait(Duration::from_secs(10)));
+        assert!(w.is_closed());
+        let t = Instant::now();
+        assert!(w.wait(Duration::from_secs(10)));
+        assert!(t.elapsed() < Duration::from_millis(100));
+    }
+
+    /// `is_closed` is false while the handle is open, with events queued or
+    /// not, and true for good once it closes or is dropped.
+    #[test]
+    fn is_closed_tells_an_ended_handle_from_an_event() {
+        let q = Queue::new();
+        let w = EventWaiter::new(&q.signal);
+        assert!(!w.is_closed());
+        q.push((0, 0));
+        assert!(w.wait(Duration::ZERO));
+        assert!(!w.is_closed(), "an event is not the end");
+        q.signal.close();
+        assert!(w.is_closed());
+        assert!(w.clone().is_closed(), "clones share it");
+        assert!(q.poll().is_some());
+        assert!(w.is_closed(), "sticky");
+
+        let q = Queue::new();
+        let w = EventWaiter::new(&q.signal);
+        q.signal.detach();
+        assert!(w.is_closed(), "a dropped handle counts as closed");
     }
 }
