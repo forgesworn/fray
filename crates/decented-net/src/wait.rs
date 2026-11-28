@@ -205,10 +205,10 @@ impl EventWaiter {
     /// handle's final event can be queued just after this turns true, so the
     /// thread that polls drains `poll` once more.
     ///
-    /// For a virtual-link host ([`crate::host_virtual`]) this turns true once
-    /// it is shut down or its task ends, though the handle's own
-    /// [`crate::HostHandle::is_closed`] stays false: such a host reports its
-    /// end by its [`crate::HostEvent::Failed`] event only.
+    /// A virtual-link host ([`crate::host_virtual`]) reports its end by its
+    /// [`crate::HostEvent::Failed`] event only, not by
+    /// [`crate::HostHandle::is_closed`]; its waiter's `is_closed` turns true
+    /// once the host is shut down or its task has ended.
     pub fn is_closed(&self) -> bool {
         self.signal.is_closed()
     }
