@@ -51,7 +51,7 @@ machines, sleeps exactly as asked. Sends are scheduled from deadlines, so the
 rate does not drift with the sleep.
 
 `cargo test -p fray-netlab --locked` runs the shaper's own tests and the probe's
-acceptance tests (about a minute). The tests are timing tests and run one at a
+acceptance tests (about two minutes). The tests are timing tests and run one at a
 time.
 
 ## What the report means
