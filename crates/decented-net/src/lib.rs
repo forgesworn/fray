@@ -35,6 +35,7 @@ pub mod relay;
 pub mod rendezvous;
 pub mod room;
 mod virt;
+mod wait;
 
 pub use client::{
     join, join_addr, join_invite, join_invite_with_relay, join_lan, join_session_addr,
@@ -50,6 +51,7 @@ pub use virt::{
     host_virtual, join_virtual, virtual_link_queue, virtual_pair, VirtualLink, VirtualLinkReceiver,
     VirtualLinkSender, MAX_VIRTUAL_PACKET, VIRTUAL_MTU,
 };
+pub use wait::EventWaiter;
 
 #[cfg(test)]
 mod tests;

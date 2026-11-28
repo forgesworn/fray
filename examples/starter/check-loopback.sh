@@ -56,6 +56,22 @@ expect "$WORK/host1.out" "player 1 is at" "host received position datagrams"
 expect "$WORK/host1.out" "player 1 left: Ada (Left)" "host saw the client leave"
 expect "$WORK/host1.out" "Everyone has left" "host exited when the room emptied"
 
+echo "1b. As 1, with a dedicated host (its loop waits for events in place of sleeping)."
+timeout 40 "$BIN" host --name Table --dedicated --until-empty --seconds 30 --lan-port "$PORT_BASE" \
+    >"$WORK/host1b.out" 2>&1 &
+HOST=$!
+wait_for_line "$WORK/host1b.out" "LAN token:"
+ADDR=127.0.0.1:$(sed -n 's/^LAN port: //p' "$WORK/host1b.out")
+TOKEN=$(sed -n 's/^LAN token: //p' "$WORK/host1b.out")
+timeout 20 "$BIN" join --name Ada --addr "$ADDR" --token "$TOKEN" --seconds 3 \
+    >"$WORK/join1b.out" 2>&1 || fail "join exited with an error"
+wait "$HOST" || fail "host exited with an error"
+expect "$WORK/join1b.out" "welcome: you are player 1" "client welcomed"
+expect "$WORK/join1b.out" "state " "client received state datagrams"
+expect "$WORK/host1b.out" "player 1 joined: Ada" "host saw the join"
+expect "$WORK/host1b.out" "player 1 is at" "host received position datagrams"
+expect "$WORK/host1b.out" "Everyone has left" "host exited when the room emptied"
+
 echo "2. The host shuts down; the client reports it and exits on its own."
 timeout 40 "$BIN" host --name Table --seconds 4 --lan-port "$PORT_BASE" \
     >"$WORK/host2.out" 2>&1 &

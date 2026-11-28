@@ -12,6 +12,7 @@ use crate::*;
 
 mod listener;
 mod reliable_limits;
+mod waiter;
 
 /// The app tag the room-code vectors were made with.
 const TAG: &str = "twangthang";

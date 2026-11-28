@@ -17,8 +17,8 @@ pub struct Scenario {
     pub config: ProbeConfig,
 }
 
-/// The baseline scenarios P0, P1, P2, P5 (eight runs) and P6, each lasting
-/// `seconds`.
+/// The baseline scenarios P0, P0-wait, P1, P2, P5 (eight runs) and P6, each
+/// lasting `seconds`. `--only P0` matches P0-wait too (ids match by prefix).
 pub fn baseline_scenarios(seconds: f64) -> Vec<Scenario> {
     let base = |label: &str| ProbeConfig {
         label: label.into(),
@@ -30,6 +30,14 @@ pub fn baseline_scenarios(seconds: f64) -> Vec<Scenario> {
             id: "P0".into(),
             shows: "clean loopback, loops that sleep 4 ms: the floor",
             config: base("P0"),
+        },
+        Scenario {
+            id: "P0-wait".into(),
+            shows: "P0 with loops that wait for an event (timeout 4 ms) in place of sleeping",
+            config: ProbeConfig {
+                loop_mode: LoopMode::Wait(4),
+                ..base("P0-wait")
+            },
         },
         Scenario {
             id: "P1".into(),

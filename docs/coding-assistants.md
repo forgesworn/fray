@@ -6,7 +6,7 @@ These rules describe the code in this repository. Fray is unpublished and change
 
 ## Invariants
 
-1. **Poll from the game loop and never block it.** Each frame, call `poll()` until it returns `None` (`while let Some(event) = handle.poll()`) and handle every event. It returns one event per call. Do not sleep, spin or wait for an event inside a frame. The only calls that block are `shutdown()` and dropping a handle (up to about one second for a host, 300 milliseconds for a client). Make them when the player leaves, not per frame.
+1. **Poll from the game loop and never block it.** Each frame, call `poll()` until it returns `None` (`while let Some(event) = handle.poll()`) and handle every event. It returns one event per call. Do not sleep, spin or wait for an event inside a frame. The only calls that block are `shutdown()`, dropping a handle (up to about one second for a host, 300 milliseconds for a client) and `EventWaiter::wait`. Make the first two when the player leaves, not per frame. A loop with no display to pace it (a dedicated host, a headless client, or a game's own network thread) may block in `handle.waiter().wait(timeout)` in place of sleeping: it returns as soon as an event is ready for `poll`, or after `timeout`. Once the handle's room or connection has ended it returns at once, so such a loop stops there. A game paced by its display does not wait inside a frame.
 2. **Never start or own the async runtime.** Fray runs its own runtime inside the crate. Do not add `tokio` for Fray, create a runtime, call `block_on`, or `.await` anything from Fray. The API is synchronous.
 3. **Respect the size limits.** At most `MAX_PLAYERS` (8) seats. Reliable messages are at most `MAX_RELIABLE_LEN` (1024 bytes) unless `NetConfig::max_reliable_len` is raised on both ends together with a new `app_tag`. Datagrams are at most `MAX_LOSSY_LEN` (1024 bytes). An oversized send is dropped and logged, not returned as an error, so split large data yourself.
 4. **The game owns its messages.** Fray carries opaque bytes. Define a versioned encoding in the game, validate every inbound frame (from the host as well as from clients), and use datagrams only for state that the next datagram can replace. Datagrams can be lost, repeated or reordered.
@@ -32,7 +32,7 @@ Before offering generated Fray code, check each item:
 - [ ] An `Identity` is chosen on purpose: `ephemeral()` or `load_or_create(&data_dir)`.
 - [ ] The host or client handle is created once, stored, and drained with `poll()` every frame.
 - [ ] Every event variant is matched explicitly.
-- [ ] Nothing waits inside the frame loop, and `shutdown()` runs on leaving.
+- [ ] Nothing waits inside a display-paced frame loop, and `shutdown()` runs on leaving. Only a dedicated host, a headless client or a network thread waits, with `EventWaiter::wait`, and it stops when its handle ends.
 - [ ] Reliable and lossy sends stay inside the limits.
 - [ ] Inbound bytes are decoded defensively and stale datagrams are dropped.
 - [ ] Join failure, host loss and peer loss show the player something and clean up.

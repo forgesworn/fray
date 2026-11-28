@@ -3,8 +3,8 @@
 //! A dedicated host and N clients exchange lossy datagrams: the host sends each
 //! client one of `down_bytes` `down_hz` times a second, each client sends one
 //! of `up_bytes` `up_hz` times a second. Every end runs on its own thread, in a
-//! loop that polls, samples, sends what is due and then waits as its
-//! [`LoopMode`] says. Sends are scheduled from deadlines, not from the loop's
+//! loop that polls, samples, sends what is due and then sleeps or waits for
+//! an event as its [`LoopMode`] says. Sends are scheduled from deadlines, not from the loop's
 //! sleep, and a datagram is stamped with the moment it is handed to Fray.
 //!
 //! In one process the ends share a clock, so delays are true one-way figures.
@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use fray_net::{
-    ClientEvent, ClientHandle, HostEvent, HostHandle, Identity, LinkStats, Listener,
+    ClientEvent, ClientHandle, EventWaiter, HostEvent, HostHandle, Identity, LinkStats, Listener,
     ListenerConfig, NetConfig, PeerId, RoomInfo,
 };
 use serde::Serialize;
@@ -32,29 +32,46 @@ pub const APP_TAG: &str = "fray-netlab";
 
 const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
 
-/// How an end of the probe waits between passes. A `Wait` mode is expected to
-/// join this when Fray can block on its events.
+/// How an end of the probe waits between passes.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum LoopMode {
     /// Sleep this many milliseconds after each pass.
     Sleep(u64),
+    /// Block in Fray's [`EventWaiter::wait`] after each pass, for at most this
+    /// many milliseconds: the next pass starts as soon as an event is ready.
+    /// Once the end's handle has ended, sleep this long instead.
+    Wait(u64),
 }
 
 impl LoopMode {
-    /// One pause. `skew` stretches or shrinks it a little (see `host_skew`).
-    fn pause(&self, skew: f64) {
-        match self {
+    /// One pause. `skew` stretches or shrinks a sleep a little (see
+    /// `host_skew`); a wait needs none, as it ends on the other end's sends.
+    /// `ended`: the end's handle is over, so a wait would return at once.
+    fn pause(&self, skew: f64, waiter: &EventWaiter, ended: bool) {
+        match *self {
             LoopMode::Sleep(ms) => {
-                thread::sleep(Duration::from_secs_f64(*ms as f64 / 1000.0 * skew))
+                thread::sleep(Duration::from_secs_f64(ms as f64 / 1000.0 * skew))
+            }
+            LoopMode::Wait(ms) if ended => thread::sleep(Duration::from_millis(ms)),
+            LoopMode::Wait(ms) => {
+                waiter.wait(Duration::from_millis(ms));
             }
         }
     }
 
-    /// The pause in milliseconds, for reports.
+    /// The pause, or the wait's timeout, in milliseconds, for reports.
     pub fn millis(&self) -> u64 {
         match self {
-            LoopMode::Sleep(ms) => *ms,
+            LoopMode::Sleep(ms) | LoopMode::Wait(ms) => *ms,
+        }
+    }
+
+    /// `"sleep"` or `"wait"`, for reports.
+    pub fn name(&self) -> &'static str {
+        match self {
+            LoopMode::Sleep(_) => "sleep",
+            LoopMode::Wait(_) => "wait",
         }
     }
 }
@@ -231,6 +248,9 @@ pub struct Report {
     pub rooms: usize,
     pub clients: usize,
     pub seconds: f64,
+    /// `"sleep"` or `"wait"` ([`LoopMode`]).
+    pub loop_mode: &'static str,
+    /// The sleep, or the wait's timeout.
     pub loop_ms: u64,
     pub down_bytes: usize,
     pub down_hz: u32,
@@ -467,6 +487,7 @@ fn client_loop(handle: ClientHandle, t: Timing, size: usize, hz: u32, skew: f64)
     let mut sender = Sender::new(size, hz);
     let mut disconnected = false;
     let mut watch = LinkWatch::default();
+    let waiter = handle.waiter();
     loop {
         let now = t.clock.now_us();
         if now >= t.stop_us {
@@ -493,7 +514,7 @@ fn client_loop(handle: ClientHandle, t: Timing, size: usize, hz: u32, skew: f64)
                 watch.sample(handle.link_stats());
             }
         }
-        t.mode.pause(skew);
+        t.mode.pause(skew, &waiter, disconnected);
     }
     let link = watch.finish(handle.link_stats());
     handle.shutdown();
@@ -529,6 +550,7 @@ fn host_loop(
         .into_iter()
         .map(|p| (p, new_peer(size, hz)))
         .collect();
+    let waiter = host.waiter();
     loop {
         let now = t.clock.now_us();
         if now >= t.stop_us {
@@ -566,7 +588,7 @@ fn host_loop(
                 }
             }
         }
-        t.mode.pause(skew);
+        t.mode.pause(skew, &waiter, host.is_closed());
     }
     let peers: HashMap<PeerId, PeerOut> = peers
         .into_iter()
@@ -831,6 +853,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
         rooms: cfg.rooms,
         clients: total,
         seconds: cfg.seconds,
+        loop_mode: cfg.loop_mode.name(),
         loop_ms: cfg.loop_mode.millis(),
         down_bytes: cfg.down_bytes,
         down_hz: cfg.down_hz,

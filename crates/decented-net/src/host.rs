@@ -17,6 +17,7 @@ use crate::rendezvous::{open_offer, seal_answer, Answer, Candidate, KIND_JOIN_OF
 use crate::room::{
     derive_days, derive_invite_days, utc_today, InviteId, RoomSecrets, ROOM_TAG_LETTER,
 };
+use crate::wait::{CloseOnDrop, EventSignal, EventWaiter};
 use crate::{
     Admission, HostEvent, Identity, LeaveReason, NetConfig, PathKind, PeerId, RoomInfo,
     MAX_PLAYERS, NET_PROTOCOL_VERSION,
@@ -158,7 +159,13 @@ pub(crate) struct Shared {
     announced: Mutex<Vec<Candidate>>,
     /// The listener this room shares, if any, and the room's id on it.
     pub(crate) seat: Option<crate::listener::Seat>,
+    /// The room's event queue. Every send on it goes through `signal`
+    /// ([`EventSignal::push`]), so a thread in [`EventWaiter::wait`] cannot
+    /// miss an event.
     ev_tx: Mutex<mpsc::Sender<Queued<HostEvent>>>,
+    /// The count of queued events and the condition variable behind
+    /// [`HostHandle::waiter`].
+    signal: Arc<EventSignal>,
     relays_up: AtomicUsize,
     relays_total: AtomicUsize,
     /// The LAN endpoint's address (the only endpoint's, without a LAN hook).
@@ -235,7 +242,8 @@ impl Shared {
     }
     fn emit_at(&self, ev: HostEvent, generation: u64) {
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((ev, None, generation, None));
+            self.signal
+                .push(|| tx.send((ev, None, generation, None)).is_ok());
         }
     }
     fn emit_registered(&self, peer: PeerId, generation: u64, ev: HostEvent) -> bool {
@@ -250,12 +258,9 @@ impl Shared {
             return false;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((
-                ev,
-                None,
-                generation,
-                Some(PeerEventFence::new(&peers[&peer])),
-            ));
+            let fence = PeerEventFence::new(&peers[&peer]);
+            self.signal
+                .push(|| tx.send((ev, None, generation, Some(fence))).is_ok());
         }
         true
     }
@@ -289,12 +294,13 @@ impl Shared {
             return Emitted::Full;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((
+            let item = (
                 ev,
                 Some((Arc::clone(counter), len)),
                 generation,
                 Some(PeerEventFence::new(&peers[&peer])),
-            ));
+            );
+            self.signal.push(|| tx.send(item).is_ok());
         }
         Emitted::Queued
     }
@@ -362,6 +368,8 @@ impl Shared {
             let _held = self.peers.lock();
             self.retired.store(true, Ordering::Release);
         }
+        // `is_closed` is true from here: wake the room's waiters.
+        self.signal.close();
         if let Some(seat) = &self.seat {
             seat.leave();
         }
@@ -718,6 +726,7 @@ where
         announced: Mutex::new(Vec::new()),
         seat,
         ev_tx: Mutex::new(ev_tx),
+        signal: EventSignal::new(),
         relays_up: AtomicUsize::new(0),
         relays_total: AtomicUsize::new(relays_total),
         local_addr: Mutex::new(None),
@@ -740,8 +749,12 @@ where
         cmd_rx,
     );
     let s = Arc::clone(&shared);
+    let closer = CloseOnDrop(Arc::clone(&shared.signal));
     crate::runtime().spawn(async move {
         use futures_util::FutureExt;
+        // However the room's task ends, its waiters wake (a virtual host's
+        // task does not retire the room).
+        let _closer = closer;
         // Backstop: nothing a peer sends should panic the host task, but if it
         // ever does, tell everyone the host is gone instead of leaving them
         // connected to a room that no longer answers.
@@ -1189,7 +1202,8 @@ impl HostHandle {
     pub fn poll(&self) -> Option<HostEvent> {
         let receiver = self.events.lock().ok()?;
         loop {
-            let (ev, counter, generation, session_live) = receiver.try_recv().ok()?;
+            let (ev, counter, generation, session_live) =
+                self.shared.signal.pop(|| receiver.try_recv().ok())?;
             if let Some((c, len)) = counter {
                 c.release(len);
             }
@@ -1376,7 +1390,17 @@ impl HostHandle {
         self.shutdown_inner(Duration::from_millis(1000));
     }
 
+    /// Something to block a thread on until this room has an event for
+    /// [`HostHandle::poll`]: see [`EventWaiter::wait`]. For a dedicated host
+    /// or a game's network thread; a game paced by its display polls once a
+    /// frame instead.
+    pub fn waiter(&self) -> EventWaiter {
+        EventWaiter::new(&self.shared.signal)
+    }
+
     fn shutdown_inner(&self, wait: Duration) {
+        // Wake the room's waiters now, not after the close has flushed.
+        self.shared.signal.close();
         if self.shut.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -1402,6 +1426,8 @@ impl HostHandle {
 impl Drop for HostHandle {
     fn drop(&mut self) {
         self.shutdown_inner(Duration::from_millis(200));
+        // The queue goes with the handle: a waiter left behind has nothing to wait for.
+        self.shared.signal.detach();
     }
 }
 

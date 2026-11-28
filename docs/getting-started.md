@@ -93,7 +93,7 @@ Import it as `fray_net`. Pin a revision rather than a branch, so an update is a 
 
 ### Poll from the frame loop
 
-Fray's API is synchronous and does not wait on the network. The only calls that block are shutting a handle down and dropping one, covered below. Work that takes time happens on a runtime inside the crate and comes back as events from `poll`. Your game never starts that runtime, never enters it and never awaits anything from Fray.
+Fray's API is synchronous and does not wait on the network. The only calls that block are shutting a handle down and dropping one, covered below, and the event waiter, which a loop with no display to pace it can use in place of sleeping (see [Waiting for an event](#waiting-for-an-event)). Work that takes time happens on a runtime inside the crate and comes back as events from `poll`. Your game never starts that runtime, never enters it and never awaits anything from Fray.
 
 Each `poll()` on a Fray handle returns one event, so a frame drains the handle with `while let Some(event) = handle.poll()`. The starter's `HostSession::poll` and `ClientSession::poll` do this, and return the game's own notes. The shape of a host is a loop that polls, reacts, and sleeps for the rest of the frame. This is the example at the top of [`examples/starter/src/lib.rs`](../examples/starter/src/lib.rs); `cargo test -p fray-starter --doc` compiles it.
 
@@ -134,6 +134,24 @@ fn main() {
     }
 }
 ```
+
+A game paced by its display keeps this shape: it polls once a frame and does not wait inside the frame.
+
+#### Waiting for an event
+
+A dedicated host, a headless client or a game's own network thread has no display to pace it, and a loop that sleeps adds up to a whole sleep to every message it handles. Such a loop can wait instead. `HostHandle::waiter()` and `ClientHandle::waiter()` return an `EventWaiter`, and `wait(timeout)` blocks the calling thread until an event is ready for `poll` or `timeout` passes:
+
+The loop keeps its shape: drain `poll`, tick when a tick is due, send, then wait where it would have slept. The starter's host (in [`examples/starter/src/main.rs`](../examples/starter/src/main.rs)) takes `let waiter = session.handle().waiter();` before its loop and ends each pass with:
+
+```rust
+if o.dedicated {
+    waiter.wait(FRAME);
+} else {
+    std::thread::sleep(FRAME);
+}
+```
+
+`wait` returns true when an event is ready, and returns at once while one is. It may return true and `poll` then return nothing (an event from a peer that has since been replaced is dropped by `poll`), so always drain with `poll`. When the handle is shut down or dropped, or its room or connection ends, a waiting thread wakes and later calls return at once, so stop the loop there (on `HostEvent::Failed`, `ClientEvent::Disconnected` or `ClientEvent::Failed`, or `HostHandle::is_closed`), or it will spin. The waiter can be cloned and moved to another thread. Try it with `fray-starter host --dedicated`.
 
 A client has the same shape and ends when `is_finished()` says the join failed or the host went away. `lan_browse` returns a `LanBrowser` that you poll from the same loop; `join_lan` takes a `LanRoom` from it.
 
