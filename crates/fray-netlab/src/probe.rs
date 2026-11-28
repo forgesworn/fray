@@ -20,8 +20,8 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use fray_net::{
-    ClientEvent, ClientHandle, HostEvent, HostHandle, Identity, Listener, ListenerConfig,
-    NetConfig, PeerId, RoomInfo,
+    ClientEvent, ClientHandle, HostEvent, HostHandle, Identity, LinkStats, Listener,
+    ListenerConfig, NetConfig, PeerId, RoomInfo,
 };
 use serde::Serialize;
 
@@ -81,6 +81,9 @@ pub struct ProbeConfig {
     pub loop_mode: LoopMode,
     pub profile: Profile,
     pub seed: u64,
+    /// Every end's `NetConfig::lossy_send_queue_bytes` (a listener's too).
+    /// `None` leaves Fray's default.
+    pub lossy_send_queue_bytes: Option<usize>,
 }
 
 impl Default for ProbeConfig {
@@ -99,6 +102,7 @@ impl Default for ProbeConfig {
             loop_mode: LoopMode::Sleep(4),
             profile: Profile::CLEAN,
             seed: 1,
+            lossy_send_queue_bytes: None,
         }
     }
 }
@@ -150,6 +154,76 @@ pub struct DirReport {
     pub stale: u64,
 }
 
+/// Fray's link statistics for one end's link, read at the end of the run, with
+/// the largest queue reading seen while it ran (sampled after each send).
+/// Counts are for the whole connection, from when it came up.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LinkReport {
+    pub rtt_us: u32,
+    pub cwnd_bytes: u64,
+    pub congestion_events: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub mtu: u16,
+    pub max_lossy_len: u16,
+    pub lossy_sent: u64,
+    pub lossy_received: u64,
+    pub lossy_send_queue_bytes: u32,
+    /// The largest `lossy_send_queue_bytes` any sample read.
+    pub lossy_send_queue_bytes_peak: u32,
+    pub lossy_send_overflows: u64,
+    pub lossy_send_refused: u64,
+    pub lossy_inbound_dropped: u64,
+}
+
+impl LinkReport {
+    fn new(s: &LinkStats, peak: u32) -> LinkReport {
+        LinkReport {
+            rtt_us: s.rtt_us,
+            cwnd_bytes: s.cwnd_bytes,
+            congestion_events: s.congestion_events,
+            sent_packets: s.sent_packets,
+            lost_packets: s.lost_packets,
+            bytes_sent: s.bytes_sent,
+            bytes_received: s.bytes_received,
+            mtu: s.mtu,
+            max_lossy_len: s.max_lossy_len,
+            lossy_sent: s.lossy_sent,
+            lossy_received: s.lossy_received,
+            lossy_send_queue_bytes: s.lossy_send_queue_bytes,
+            lossy_send_queue_bytes_peak: peak.max(s.lossy_send_queue_bytes),
+            lossy_send_overflows: s.lossy_send_overflows,
+            lossy_send_refused: s.lossy_send_refused,
+            lossy_inbound_dropped: s.lossy_inbound_dropped,
+        }
+    }
+}
+
+/// Keeps an end's last link statistics and the largest queue reading.
+#[derive(Default)]
+struct LinkWatch {
+    last: Option<LinkStats>,
+    peak_queue: u32,
+}
+
+impl LinkWatch {
+    fn sample(&mut self, s: Option<LinkStats>) {
+        if let Some(s) = s {
+            self.peak_queue = self.peak_queue.max(s.lossy_send_queue_bytes);
+            self.last = Some(s);
+        }
+    }
+
+    /// One last reading (if the link is still up), then the report from the
+    /// newest reading there is.
+    fn finish(mut self, last: Option<LinkStats>) -> Option<LinkReport> {
+        self.sample(last);
+        self.last.map(|s| LinkReport::new(&s, self.peak_queue))
+    }
+}
+
 /// One run, as one JSON line.
 #[derive(Clone, Debug, Serialize)]
 pub struct Report {
@@ -172,6 +246,12 @@ pub struct Report {
     pub shaper: ShaperStats,
     /// Clients that were told they were disconnected during the run.
     pub disconnected: usize,
+    /// The queue setting the run used (`null`: Fray's default).
+    pub lossy_send_queue_bytes: Option<usize>,
+    /// Fray's link statistics for the host's end of each client's link.
+    pub host_links: Vec<LinkReport>,
+    /// Fray's link statistics for each client's link.
+    pub client_links: Vec<LinkReport>,
 }
 
 // ---------------------------------------------------------------- payload
@@ -379,12 +459,14 @@ struct ClientOut {
     recv: Recv,
     sent: u64,
     disconnected: bool,
+    link: Option<LinkReport>,
 }
 
 fn client_loop(handle: ClientHandle, t: Timing, size: usize, hz: u32, skew: f64) -> ClientOut {
     let mut recv = Recv::default();
     let mut sender = Sender::new(size, hz);
     let mut disconnected = false;
+    let mut watch = LinkWatch::default();
     loop {
         let now = t.clock.now_us();
         if now >= t.stop_us {
@@ -408,15 +490,18 @@ fn client_loop(handle: ClientHandle, t: Timing, size: usize, hz: u32, skew: f64)
             recv.sample_age(now);
             if let Some(seq) = sender.due(now) {
                 handle.send_lossy(recv.header(seq, now).encode(sender.size));
+                watch.sample(handle.link_stats());
             }
         }
         t.mode.pause(skew);
     }
+    let link = watch.finish(handle.link_stats());
     handle.shutdown();
     ClientOut {
         recv,
         sent: sender.count,
         disconnected,
+        link,
     }
 }
 
@@ -424,6 +509,8 @@ struct PeerOut {
     recv: Recv,
     sent: u64,
     gone: bool,
+    watch: LinkWatch,
+    link: Option<LinkReport>,
 }
 
 struct HostOut {
@@ -475,21 +562,22 @@ fn host_loop(
                 p.recv.sample_age(now);
                 if let Some(seq) = sender.due(now) {
                     host.send_lossy(*id, p.recv.header(seq, now).encode(sender.size));
+                    p.watch.sample(host.link_stats(*id));
                 }
             }
         }
         t.mode.pause(skew);
     }
+    let peers: HashMap<PeerId, PeerOut> = peers
+        .into_iter()
+        .map(|(id, (mut p, s))| {
+            p.sent = s.count;
+            p.link = std::mem::take(&mut p.watch).finish(host.link_stats(id));
+            (id, p)
+        })
+        .collect();
     host.shutdown();
-    HostOut {
-        peers: peers
-            .into_iter()
-            .map(|(id, (mut p, s))| {
-                p.sent = s.count;
-                (id, p)
-            })
-            .collect(),
-    }
+    HostOut { peers }
 }
 
 fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
@@ -498,6 +586,8 @@ fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
             recv: Recv::default(),
             sent: 0,
             gone: false,
+            watch: LinkWatch::default(),
+            link: None,
         },
         Sender::new(size, hz),
     )
@@ -539,17 +629,20 @@ struct Dirs(Vec<TempDir>);
 
 impl Dirs {
     /// A config with a data directory of its own.
-    fn config(&mut self, host: bool) -> Result<NetConfig, String> {
+    fn config(&mut self, host: bool, queue: Option<usize>) -> Result<NetConfig, String> {
         let dir = TempDir::new().map_err(|e| e.to_string())?;
-        let c = net_config(&dir, host);
+        let c = net_config(&dir, host, queue);
         self.0.push(dir);
         Ok(c)
     }
 }
 
-fn net_config(dir: &TempDir, host: bool) -> NetConfig {
+fn net_config(dir: &TempDir, host: bool, queue: Option<usize>) -> NetConfig {
     let mut c = NetConfig::new(dir.path(), APP_TAG).lan_only();
     c.lan_beacon = false;
+    if let Some(bytes) = queue {
+        c.lossy_send_queue_bytes = bytes;
+    }
     if host {
         c.host_has_player = false;
     }
@@ -599,11 +692,11 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     let mut listener: Option<Listener> = None;
     let target: SocketAddr;
     if use_listener {
-        let base = dirs.config(true)?;
+        let base = dirs.config(true, cfg.lossy_send_queue_bytes)?;
         let l = Listener::bind(ListenerConfig::from_net(&base))?;
         target = loopback(l.local_addr().ok_or("listener has no address")?);
         for _ in 0..cfg.rooms {
-            let c = dirs.config(true)?;
+            let c = dirs.config(true, cfg.lossy_send_queue_bytes)?;
             hosts.push(l.host(&c, &Identity::ephemeral(), room_info(cfg.clients_per_room)));
         }
         listener = Some(l);
@@ -611,7 +704,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
             wait_ready(h, p)?;
         }
     } else {
-        let c = dirs.config(true)?;
+        let c = dirs.config(true, cfg.lossy_send_queue_bytes)?;
         let h = fray_net::host(&c, &Identity::ephemeral(), room_info(cfg.clients_per_room));
         wait_ready(&h, &mut host_peers[0])?;
         target = loopback(h.local_addr().ok_or("host has no address")?);
@@ -624,7 +717,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     for (room, host) in hosts.iter().enumerate() {
         let token = host.lan_token();
         for _ in 0..cfg.clients_per_room {
-            let c = dirs.config(false)?;
+            let c = dirs.config(false, cfg.lossy_send_queue_bytes)?;
             clients.push((
                 room,
                 fray_net::join_addr(&c, &Identity::ephemeral(), shaper.front_addr(), &token),
@@ -716,10 +809,13 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     let mut down = Collected::default();
     let mut up = Collected::default();
     let mut rtts = Vec::new();
+    let mut host_links = Vec::new();
+    let mut client_links = Vec::new();
     for h in host_outs {
         for (_, mut p) in h.peers {
             down_sent += p.sent;
             up.take(&mut p.recv);
+            host_links.extend(p.link);
         }
     }
     let mut disconnected = 0;
@@ -728,6 +824,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
         disconnected += usize::from(c.disconnected);
         rtts.append(&mut c.recv.rtts);
         down.take(&mut c.recv);
+        client_links.extend(c.link);
     }
     Ok(Report {
         label: cfg.label.clone(),
@@ -744,6 +841,9 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
         rtt_us: Quant::of(&mut rtts),
         shaper: after.since(&before),
         disconnected,
+        lossy_send_queue_bytes: cfg.lossy_send_queue_bytes,
+        host_links,
+        client_links,
     })
 }
 
@@ -795,6 +895,8 @@ pub struct RemoteHostConfig {
     pub loop_mode: LoopMode,
     /// Stop after this long; `None` runs until killed.
     pub seconds: Option<f64>,
+    /// The host's `NetConfig::lossy_send_queue_bytes`; `None` leaves the default.
+    pub lossy_send_queue_bytes: Option<usize>,
 }
 
 /// Where to reach a remote host.
@@ -811,6 +913,8 @@ pub struct RemotePeerReport {
     pub delivered: u64,
     pub jitter_us: Quant,
     pub stale: u64,
+    /// Fray's link statistics for this peer's link, at the end.
+    pub link: Option<LinkReport>,
 }
 
 /// What a remote host prints when it stops.
@@ -826,7 +930,7 @@ pub fn remote_host(
     say: impl FnOnce(u16, &str),
 ) -> Result<RemoteHostReport, String> {
     let dir = TempDir::new().map_err(|e| e.to_string())?;
-    let mut c = net_config(&dir, true);
+    let mut c = net_config(&dir, true, cfg.lossy_send_queue_bytes);
     c.quic_port = cfg.port;
     let host = fray_net::host(&c, &Identity::ephemeral(), room_info(8));
     let mut peers = Vec::new();
@@ -851,6 +955,7 @@ pub fn remote_host(
                 delivered: p.recv.delivered,
                 jitter_us: Quant::of(&mut p.recv.jitters),
                 stale: p.recv.stale,
+                link: p.link,
             })
             .collect(),
     })
@@ -863,6 +968,8 @@ pub struct RemoteProbeConfig {
     pub up_hz: u32,
     pub loop_mode: LoopMode,
     pub seconds: f64,
+    /// This end's `NetConfig::lossy_send_queue_bytes`; `None` leaves the default.
+    pub lossy_send_queue_bytes: Option<usize>,
 }
 
 /// What a remote probe prints.
@@ -879,12 +986,14 @@ pub struct RemoteReport {
     pub up_delivered_share: Option<f64>,
     pub down_delivered: u64,
     pub stale: u64,
+    /// Fray's link statistics for this end's link, at the end.
+    pub link: Option<LinkReport>,
 }
 
 /// Join a remote host and measure the path for `cfg.seconds`.
 pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport, String> {
     let dir = TempDir::new().map_err(|e| e.to_string())?;
-    let c = net_config(&dir, false);
+    let c = net_config(&dir, false, cfg.lossy_send_queue_bytes);
     let client = fray_net::join_addr(&c, &Identity::ephemeral(), dial.addr, &dial.token);
     let end = Instant::now() + SETUP_TIMEOUT;
     'wait: loop {
@@ -927,5 +1036,6 @@ pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport
             .map(|(seen_seq, count)| count as f64 / (seen_seq + 1) as f64),
         down_delivered: out.recv.delivered,
         stale: out.recv.stale,
+        link: out.link,
     })
 }

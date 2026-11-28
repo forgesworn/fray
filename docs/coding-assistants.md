@@ -15,6 +15,8 @@ These rules describe the code in this repository. Fray is unpublished and change
 
 Also:
 
+- For state that only matters when fresh, set `NetConfig::lossy_send_queue_bytes` (2,048 bytes to 1 MiB, default 256 KiB) to room for about two of the game's largest datagrams, each counted as its length plus 32 bytes, so old datagrams are dropped instead of arriving seconds late.
+- Read a link's round trip, loss and send queue with `HostHandle::link_stats(peer)` or `ClientHandle::link_stats()` (a `LinkStats`); loss on the way in is for the game to work out from its own sequence numbers.
 - `PeerJoined` seats a connection. It does not admit a player. Admission policy belongs to the game: wait for the game's own hello, and `kick` or `disconnect_with_reason` anyone who fails it.
 - A room code is an invitation, not an identity.
 - Choose one `app_tag` unique to the game. Use `NetConfig::lan_only()` unless the player has agreed to room codes over public relays, which can see the lookup.

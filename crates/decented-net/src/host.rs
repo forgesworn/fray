@@ -1340,6 +1340,13 @@ impl HostHandle {
         self.link(peer).map(|l| l.rtt_ms())
     }
 
+    /// The statistics of `peer`'s link, read now; `None` if `peer` is not
+    /// connected. See [`crate::LinkStats`]. The counters belong to the
+    /// connection, so a peer that reconnects starts again at zero.
+    pub fn link_stats(&self, peer: PeerId) -> Option<crate::LinkStats> {
+        self.link(peer).map(|l| l.link_stats())
+    }
+
     /// `(connected, configured)` relays.
     pub fn relays_connected(&self) -> (usize, usize) {
         (
@@ -2846,12 +2853,14 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
     let (s1, s2) = (Arc::clone(&shared), Arc::clone(&shared));
     let (reliable_q, lossy_q) = (Arc::new(Inbound::default()), Arc::new(Inbound::default()));
     let inbound = shared.limits.inbound;
+    let counters = Arc::clone(&link.counters);
     let ended = quic::pump(
         conn,
         send,
         recv,
         out_rx,
         Arc::clone(&link.queued),
+        Arc::clone(&counters),
         link.max_reliable_len,
         move |bytes| {
             // A detached peer's frames were on the way before its kick: drop
@@ -2867,7 +2876,7 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
         },
         move |bytes| {
             // Over the cap: dropped, as the network might have.
-            s2.emit_counted(
+            let emitted = s2.emit_counted(
                 peer,
                 generation,
                 HostEvent::Lossy { peer, bytes },
@@ -2875,6 +2884,9 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
                 MAX_QUEUED_LOSSY,
                 usize::MAX,
             );
+            if emitted == Emitted::Full {
+                counters.inbound_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         },
     )
     .await;

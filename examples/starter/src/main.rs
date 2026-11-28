@@ -300,6 +300,21 @@ fn run_join(o: &Options) -> Result<(), String> {
         std::thread::sleep(FRAME);
     };
     println!("sent {sent} positions, saw {states} states");
+    // Fray's view of the link, read before leaving (None once the host is gone).
+    if let Some(s) = session.link_stats() {
+        println!(
+            "link: round trip {:.1} ms, {} of {} packets lost, packet size {}, \
+             lossy queue {} bytes, {} overflows, {} refused, {} dropped on arrival",
+            f64::from(s.rtt_us) / 1000.0,
+            s.lost_packets,
+            s.sent_packets,
+            s.mtu,
+            s.lossy_send_queue_bytes,
+            s.lossy_send_overflows,
+            s.lossy_send_refused,
+            s.lossy_inbound_dropped,
+        );
+    }
     session.shutdown();
     result
 }

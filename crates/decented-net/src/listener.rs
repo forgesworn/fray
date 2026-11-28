@@ -54,6 +54,9 @@ pub struct ListenerConfig {
     pub idle_timeout: Duration,
     /// See [`NetConfig::keep_alive`].
     pub keep_alive: Duration,
+    /// See [`NetConfig::lossy_send_queue_bytes`]. The send queue is the
+    /// endpoint's too, so this is one bound for every room on the listener.
+    pub lossy_send_queue_bytes: usize,
     /// Tests only: see [`NetConfig`]'s field of the same name.
     #[cfg(test)]
     pub(crate) lan_allow_loopback: bool,
@@ -79,6 +82,7 @@ impl ListenerConfig {
             advertise_only: false,
             idle_timeout: quic::IDLE_TIMEOUT,
             keep_alive: quic::KEEP_ALIVE,
+            lossy_send_queue_bytes: quic::DEFAULT_LOSSY_SEND_QUEUE_BYTES,
             #[cfg(test)]
             lan_allow_loopback: true,
         }
@@ -97,6 +101,7 @@ impl ListenerConfig {
             advertise_only: cfg.advertise_only,
             idle_timeout: cfg.idle_timeout,
             keep_alive: cfg.keep_alive,
+            lossy_send_queue_bytes: cfg.lossy_send_queue_bytes,
             #[cfg(test)]
             lan_allow_loopback: cfg.lan_allow_loopback,
         }
@@ -112,6 +117,7 @@ impl ListenerConfig {
         cfg.advertise_only = self.advertise_only;
         cfg.idle_timeout = self.idle_timeout;
         cfg.keep_alive = self.keep_alive;
+        cfg.lossy_send_queue_bytes = self.lossy_send_queue_bytes;
         #[cfg(test)]
         {
             cfg.lan_allow_loopback = self.lan_allow_loopback;
@@ -391,7 +397,8 @@ impl Listener {
     /// done: up to the STUN and router timeouts (a few seconds), or at once
     /// for an advertise-only listener. Call it from outside any async runtime.
     pub fn bind(cfg: ListenerConfig) -> Result<Listener, String> {
-        let live = quic::Liveness::new(cfg.idle_timeout, cfg.keep_alive)?;
+        let live = quic::Liveness::new(cfg.idle_timeout, cfg.keep_alive)?
+            .with_lossy_send_queue(cfg.lossy_send_queue_bytes)?;
         let advertised = crate::checked_advertise(
             &cfg.advertise,
             cfg.advertise_only,

@@ -36,7 +36,9 @@ cargo run -p fray-netlab --release -- probe --addr <host address>:47800 --token 
 ```
 
 `run` also takes `--rooms`, `--clients`, `--sleep-ms`, `--down-bytes`,
-`--down-hz`, `--up-bytes`, `--up-hz`, `--loss` and `--delay-ms`. Defaults are
+`--down-hz`, `--up-bytes`, `--up-hz`, `--loss`, `--delay-ms` and
+`--lossy-queue-bytes` (every end's `NetConfig::lossy_send_queue_bytes`; also on
+`baseline`, `host` and `probe`). Defaults are
 shooter-shaped: 1,000 bytes down and 100 bytes up, 60 a second each way, loops
 that sleep 4 ms.
 
@@ -65,6 +67,10 @@ One JSON line. For each direction (`down` is host to client, `up` the other way)
   time of the newest sequence number seen), sampled once per pass between the
   first arrival and the last send. This is the figure a player feels;
 - `stale`: datagrams handed over after a newer one.
+
+`host_links` and `client_links` hold Fray's own link statistics (`LinkStats`)
+for each end, read at the end of the run, plus the largest reading of the lossy
+send queue seen while it ran (`lossy_send_queue_bytes_peak`).
 
 Also `rtt_us` (round trip by echo), the shaper's own counters for the measured
 window (`forwarded`, `dropped_loss`, `dropped_queue`), and `disconnected`.
