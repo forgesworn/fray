@@ -180,6 +180,7 @@ fn wait_host(h: &fray_net::HostHandle) -> HostEvent {
 /// are: the host fails at start and a join fails, both naming the setting.
 #[test]
 fn a_queue_bound_outside_2048_to_1_mib_is_refused() {
+    let _g = serial();
     let dir = data_dir("range");
     for bad in [0usize, 1024, 2047, 1024 * 1024 + 1] {
         let c = config(&dir, bad);
@@ -220,6 +221,7 @@ fn a_queue_bound_outside_2048_to_1_mib_is_refused() {
 /// The two ends of the range are allowed.
 #[test]
 fn a_queue_bound_of_2048_and_of_1_mib_is_accepted() {
+    let _g = serial();
     let dir = data_dir("edges");
     for ok in [2048usize, 1024 * 1024] {
         let h = fray_net::host(&config(&dir, ok), &Identity::ephemeral(), room());
@@ -244,6 +246,7 @@ fn a_queue_bound_of_2048_and_of_1_mib_is_accepted() {
 /// queue full at 3,072 bytes and drops the oldest.
 #[test]
 fn a_listeners_bound_applies_to_its_rooms() {
+    let _g = serial();
     let dir = data_dir("listener");
     let listener = Listener::bind(ListenerConfig {
         lossy_send_queue_bytes: 3072,
@@ -288,11 +291,124 @@ fn a_listeners_bound_applies_to_its_rooms() {
         host.send_lossy(peer, message.clone());
     }
     let s = host.link_stats(peer).expect("the peer is connected");
-    assert!(s.lossy_send_overflows > 200, "{s:?}");
+    // Each overflow here drops exactly one 1,000-byte message, so the 300
+    // sends are accounted for by what went out, what overflowed and the (at
+    // most two) still queued, however fast the connection drained. Only a
+    // queue really bounded at 3,072 bytes satisfies this: at 256 KiB nothing
+    // overflows and most of the burst is still waiting.
+    assert!(s.lossy_send_overflows + s.lossy_sent + 3 >= 300, "{s:?}");
     assert!(s.lossy_send_queue_bytes <= 3072, "{s:?}");
     host.shutdown();
     client.shutdown();
     listener.shutdown();
     let _ = std::fs::remove_dir_all(&dir);
     let _ = std::fs::remove_dir_all(&client_dir);
+}
+
+/// A host and a client seated on a listener; the client has been told it is
+/// connected and the host knows the peer.
+fn seated(
+    tag: &str,
+) -> (
+    Listener,
+    fray_net::HostHandle,
+    fray_net::ClientHandle,
+    fray_net::PeerId,
+    [std::path::PathBuf; 2],
+) {
+    let host_dir = data_dir(&format!("{tag}-host"));
+    let client_dir = data_dir(&format!("{tag}-client"));
+    let listener = Listener::bind(ListenerConfig {
+        stun: Vec::new(),
+        upnp: false,
+        ..ListenerConfig::new()
+    })
+    .unwrap();
+    let addr = std::net::SocketAddr::new(
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        listener
+            .local_addr()
+            .expect("the listener has an address")
+            .port(),
+    );
+    let host = listener.host(
+        &config(&host_dir, 256 * 1024),
+        &Identity::ephemeral(),
+        room(),
+    );
+    assert!(matches!(wait_host(&host), HostEvent::Ready { .. }));
+    let client = fray_net::join_addr(
+        &config(&client_dir, 256 * 1024),
+        &Identity::ephemeral(),
+        addr,
+        &host.lan_token(),
+    );
+    let (mut connected, mut peer) = (false, None);
+    let end = Instant::now() + Duration::from_secs(10);
+    while !(connected && peer.is_some()) && Instant::now() < end {
+        while let Some(ev) = client.poll() {
+            connected |= matches!(ev, ClientEvent::Connected { .. });
+        }
+        while let Some(ev) = host.poll() {
+            if let HostEvent::PeerJoined { peer: p, .. } = ev {
+                peer = Some(p);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(2));
+    }
+    let peer = peer.expect("the client was not seated");
+    (listener, host, client, peer, [host_dir, client_dir])
+}
+
+/// A send over MAX_LOSSY_LEN is refused and counted as such, not as an
+/// overflow; one of exactly MAX_LOSSY_LEN is not refused.
+#[test]
+fn an_oversize_lossy_send_is_counted_as_refused_and_not_as_an_overflow() {
+    let _g = serial();
+    let (listener, host, client, peer, dirs) = seated("refused");
+    host.send_lossy(peer, fray_net::Bytes::from(vec![1u8; MAX_LOSSY_LEN + 1]));
+    let s = host.link_stats(peer).expect("the peer is connected");
+    assert_eq!(s.lossy_send_refused, 1, "{s:?}");
+    assert_eq!(s.lossy_send_overflows, 0, "{s:?}");
+    host.send_lossy(peer, fray_net::Bytes::from(vec![1u8; MAX_LOSSY_LEN]));
+    let s = host.link_stats(peer).expect("the peer is connected");
+    assert_eq!(
+        s.lossy_send_refused, 1,
+        "a full-size send is accepted: {s:?}"
+    );
+    assert_eq!(s.lossy_send_overflows, 0, "{s:?}");
+    host.shutdown();
+    client.shutdown();
+    listener.shutdown();
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
+}
+
+/// A client that stops polling lets its inbound lossy queue fill (128 on a
+/// client); what arrives after that is dropped and counted.
+#[test]
+fn lossy_messages_over_a_clients_inbound_cap_are_counted_as_dropped() {
+    let _g = serial();
+    let (listener, host, client, peer, dirs) = seated("inbound");
+    let message = fray_net::Bytes::from(vec![3u8; 100]);
+    let end = Instant::now() + Duration::from_secs(10);
+    let mut dropped = 0;
+    while dropped == 0 && Instant::now() < end {
+        for _ in 0..100 {
+            host.send_lossy(peer, message.clone());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+        dropped = client
+            .link_stats()
+            .expect("the client is connected")
+            .lossy_inbound_dropped;
+    }
+    assert!(dropped > 0, "nothing was dropped over the inbound cap");
+    host.shutdown();
+    client.shutdown();
+    listener.shutdown();
+    for d in dirs {
+        let _ = std::fs::remove_dir_all(d);
+    }
 }

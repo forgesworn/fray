@@ -1242,13 +1242,19 @@ impl Link {
         // quinn drops its oldest queued datagrams when this one does not fit.
         // A send fits exactly when its length is within the free space, so a
         // longer one is an overflow (judged just before the send, so another
-        // thread sending in between can shift the count by one).
-        if bytes.len() > self.conn.datagram_send_buffer_space() {
-            self.counters.send_overflows.fetch_add(1, Ordering::Relaxed);
-        }
-        if let Err(e) = self.conn.send_datagram(bytes) {
-            self.counters.send_refused.fetch_add(1, Ordering::Relaxed);
-            log::debug!("[net] datagram dropped: {}", send_datagram_error_text(&e));
+        // thread sending in between can shift the count by one). It is counted
+        // only once quinn has taken the send: a refused send dropped nothing.
+        let overflow = bytes.len() > self.conn.datagram_send_buffer_space();
+        match self.conn.send_datagram(bytes) {
+            Ok(()) => {
+                if overflow {
+                    self.counters.send_overflows.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                self.counters.send_refused.fetch_add(1, Ordering::Relaxed);
+                log::debug!("[net] datagram dropped: {}", send_datagram_error_text(&e));
+            }
         }
     }
 

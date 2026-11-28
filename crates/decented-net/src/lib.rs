@@ -139,7 +139,8 @@ pub struct LinkStats {
     pub lossy_received: u64,
     /// Bytes waiting in the lossy send queue now, each message counted as its
     /// length plus 32 bytes (on a 64-bit target). Never above
-    /// [`NetConfig::lossy_send_queue_bytes`]; a full queue reads that value.
+    /// [`NetConfig::lossy_send_queue_bytes`]; it reads that size when less than
+    /// one message's overhead is free.
     pub lossy_send_queue_bytes: u32,
     /// Sends that found the queue full, so that older messages were dropped to
     /// make room. Approximate: it is judged from the free space just before
@@ -318,8 +319,8 @@ pub struct NetConfig {
     /// oldest first, so at the default a game that sends faster than the link
     /// carries can leave state seconds old at the front. For state that only
     /// matters when fresh, give room for about two of the game's largest lossy
-    /// messages: with 1,000-byte snapshots, 3,072. Below 2,048 a full-size
-    /// message could not be queued at all. Nothing on the wire changes and
+    /// messages: with 1,000-byte snapshots, 3,072. At 2,048 there is room for
+    /// one full-size message. Nothing on the wire changes and
     /// each end sets its own. Checked where the config is first used, like
     /// the idle-timeout pair. A host opened on a [`Listener`] uses the
     /// listener's value ([`ListenerConfig::lossy_send_queue_bytes`]), one for
