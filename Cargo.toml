@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/decented-net", "crates/decented-relays", "crates/fray-session", "crates/fray-keep", "examples/starter"]
+members = ["crates/decented-net", "crates/decented-relays", "crates/fray-session", "crates/fray-keep", "examples/starter", "crates/fray-netlab"]
 
 [workspace.package]
 version = "0.1.0"

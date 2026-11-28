@@ -388,6 +388,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "fray-netlab"
+version = "0.1.0"
+dependencies = [
+ "bytes",
+ "fray-net",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "fray-relays"
 version = "0.1.0"
 dependencies = [
