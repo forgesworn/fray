@@ -4037,3 +4037,43 @@ mod advertise_tests {
         assert_eq!(punches_seen(true), 0, "an advertise-only host punched");
     }
 }
+
+#[cfg(test)]
+mod room_size_tests {
+    use super::*;
+
+    fn seats(cfg: &NetConfig, asked: u8, virtual_links: bool) -> (u8, usize) {
+        let room = RoomInfo {
+            name: "r".into(),
+            max_players: asked,
+        };
+        let h = if virtual_links {
+            let (_tx, rx) = crate::virtual_link_queue(4);
+            crate::host_virtual(cfg, &Identity::ephemeral(), room, rx)
+        } else {
+            host(cfg, &Identity::ephemeral(), room)
+        };
+        let out = (h.shared.max_players, h.shared.max_peers);
+        h.shutdown();
+        out
+    }
+
+    /// The room size kept in the shared state follows the ceiling, and a room
+    /// on virtual links never holds more than its 32 links.
+    #[test]
+    fn a_room_is_clamped_to_the_ceiling_and_a_virtual_room_to_its_32_links() {
+        let mut cfg = NetConfig::new(std::env::temp_dir(), "room-size-test").lan_only();
+        cfg.lan_port = 0;
+        cfg.host_has_player = false;
+        assert_eq!(seats(&cfg, 16, false), (8, 8));
+        assert_eq!(seats(&cfg, 16, true), (8, 8));
+        cfg.max_room_players = 255;
+        assert_eq!(seats(&cfg, 200, false), (200, 200));
+        assert_eq!(seats(&cfg, 1, false), (2, 2));
+        assert_eq!(seats(&cfg, 200, true), (32, 32));
+        assert_eq!(seats(&cfg, 20, true), (20, 20));
+        cfg.host_has_player = true;
+        assert_eq!(seats(&cfg, 255, true), (32, 31));
+        assert_eq!(seats(&cfg, 255, false), (255, 254));
+    }
+}
