@@ -352,8 +352,9 @@ pub struct NetConfig {
     /// larger room costs the host upload in proportion (one 1,000-byte
     /// datagram to each of N players 60 times a second is N x 480 kbit/s) and
     /// memory for each seat (about 3 MiB for a Fray client that floods or stops
-    /// reading, and far more for a hostile client, since Fray does not yet cap
-    /// QUIC's stream and window settings; see the getting-started guide); joins
+    /// reading; a hostile client can make QUIC hold about 1.25 MB of unread
+    /// stream data plus about 10 MB of sends it never acknowledges, since a
+    /// peer may open only Fray's one stream; see the getting-started guide); joins
     /// by room code or invite stay limited to 16 new sessions in 10 seconds.
     /// Read by hosts; an out-of-range value also fails a client's join, as
     /// other invalid settings do. Checked where the config is first used, like

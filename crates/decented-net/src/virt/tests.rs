@@ -1144,3 +1144,62 @@ fn a_door_welcome_withholds_the_persona_even_when_the_flag_sends_it() {
     assert!(inbox_relays.is_empty(), "and the inbox relays");
     h.shutdown();
 }
+
+/// E2: how many `(two-way, one-way)` streams `conn` may open towards the
+/// other end of its virtual link.
+fn stream_budget(conn: &quinn::Connection) -> (usize, usize) {
+    let (bi, uni) = crate::runtime().block_on(quic::open_until_blocked(
+        conn,
+        8,
+        Duration::from_millis(300),
+    ));
+    (bi.len(), uni.len())
+}
+
+const CAPPED: (usize, usize) = (
+    quic::PEER_BIDI_STREAMS as usize,
+    quic::PEER_UNI_STREAMS as usize,
+);
+
+#[test]
+fn e2_a_virtual_host_lets_a_joiner_open_one_two_way_stream_and_no_one_way_stream() {
+    let (h, links) = ready_host(&Identity::ephemeral(), 4);
+    let mut link = dial(&links, "stream cap");
+    let (_ep, conn) = crate::runtime().block_on(async {
+        read_preframe(&mut link).await.expect("pre-frame");
+        let ep = client_endpoint(link, "test-app", quic::Liveness::DEFAULT).unwrap();
+        let conn = ep
+            .connect(HOST_ADDR, quic::SERVER_NAME)
+            .unwrap()
+            .await
+            .unwrap();
+        (ep, conn)
+    });
+    assert_eq!(stream_budget(&conn), CAPPED);
+    h.shutdown();
+}
+
+#[test]
+fn e2_a_virtual_joiner_lets_the_host_open_one_two_way_stream_and_no_one_way_stream() {
+    let (links_tx, links_rx) = virtual_link_queue(4);
+    let token: TokenFn = Arc::new(|| [5u8; 32]);
+    let (ep, _socket) = crate::runtime()
+        .block_on(async { host_endpoint(links_rx, token, "test-app", quic::Liveness::DEFAULT) })
+        .unwrap();
+    // Fray's own joiner. This end answers nothing, so the join never
+    // finishes, but its connection is up and its limits are known.
+    let cl = join_virtual(
+        &cfg(),
+        &Identity::ephemeral(),
+        dial(&links_tx, "stream cap"),
+    );
+    let conn = crate::runtime().block_on(async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            ep.accept().await.expect("a joiner arrives").await.unwrap()
+        })
+        .await
+        .expect("the joiner connected")
+    });
+    assert_eq!(stream_budget(&conn), CAPPED);
+    drop(cl);
+}

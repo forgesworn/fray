@@ -13,6 +13,7 @@ use crate::*;
 mod large_rooms;
 mod listener;
 mod reliable_limits;
+mod stream_cap;
 mod waiter;
 
 /// The app tag the room-code vectors were made with.
