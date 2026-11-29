@@ -471,6 +471,7 @@ impl Listener {
             return host::start_host(
                 &id,
                 room,
+                cfg.max_room_players,
                 cfg.host_has_player,
                 relays_total,
                 None,
@@ -509,6 +510,7 @@ impl Listener {
         let handle = host::start_host_with(
             &id,
             room,
+            cfg.max_room_players,
             cfg.host_has_player,
             relays_total,
             None,

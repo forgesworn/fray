@@ -23,7 +23,7 @@ use fray_net::{
     ClientEvent, ClientHandle, EventWaiter, HostEvent, HostHandle, Identity, LinkStats, Listener,
     ListenerConfig, NetConfig, PeerId, RoomInfo,
 };
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::shaper::{Profile, Rng, Shaper, ShaperStats};
 
@@ -101,6 +101,10 @@ pub struct ProbeConfig {
     /// Every end's `NetConfig::lossy_send_queue_bytes` (a listener's too).
     /// `None` leaves Fray's default.
     pub lossy_send_queue_bytes: Option<usize>,
+    /// Read each link's statistics at most this often (milliseconds) for the
+    /// queue's peak. 0 (the default) reads them after every send; a large room
+    /// should read them less often, as each read takes the room's peer lock.
+    pub link_stats_every_ms: u64,
 }
 
 impl Default for ProbeConfig {
@@ -120,12 +124,13 @@ impl Default for ProbeConfig {
             profile: Profile::CLEAN,
             seed: 1,
             lossy_send_queue_bytes: None,
+            link_stats_every_ms: 0,
         }
     }
 }
 
 /// p50, p95, p99 and max of a set of samples, in microseconds.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Quant {
     pub p50: u64,
     pub p95: u64,
@@ -135,7 +140,7 @@ pub struct Quant {
 }
 
 impl Quant {
-    fn of(values: &mut [u32]) -> Quant {
+    pub(crate) fn of(values: &mut [u32]) -> Quant {
         if values.is_empty() {
             return Quant::default();
         }
@@ -155,7 +160,7 @@ impl Quant {
 }
 
 /// What one direction looked like at its receiving end.
-#[derive(Clone, Debug, Default, Serialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct DirReport {
     pub sent: u64,
     pub delivered: u64,
@@ -220,12 +225,24 @@ impl LinkReport {
 
 /// Keeps an end's last link statistics and the largest queue reading.
 #[derive(Default)]
-struct LinkWatch {
+pub(crate) struct LinkWatch {
     last: Option<LinkStats>,
     peak_queue: u32,
+    /// When the last reading was taken (the run's clock), if any.
+    read_at_us: Option<u64>,
 }
 
 impl LinkWatch {
+    /// Whether a reading is due at `now_us`, at most one every `every_us`
+    /// (0: always). Marks it taken.
+    fn due(&mut self, now_us: u64, every_us: u64) -> bool {
+        if every_us > 0 && self.read_at_us.is_some_and(|at| now_us < at + every_us) {
+            return false;
+        }
+        self.read_at_us = Some(now_us);
+        true
+    }
+
     fn sample(&mut self, s: Option<LinkStats>) {
         if let Some(s) = s {
             self.peak_queue = self.peak_queue.max(s.lossy_send_queue_bytes);
@@ -329,10 +346,10 @@ impl Header {
 }
 
 #[derive(Clone, Copy)]
-struct Clock(Instant);
+pub(crate) struct Clock(pub(crate) Instant);
 
 impl Clock {
-    fn now_us(&self) -> u64 {
+    pub(crate) fn now_us(&self) -> u64 {
         self.0.elapsed().as_micros() as u64
     }
 }
@@ -373,8 +390,8 @@ impl Sender {
 
 /// What one end has received from one other end.
 #[derive(Default)]
-struct Recv {
-    delivered: u64,
+pub(crate) struct Recv {
+    pub(crate) delivered: u64,
     stale: u64,
     newest: Option<(u64, u64, u64)>, // seq, sent_us, recv_us
     prev: Option<(u64, u64)>,        // recv_us, sent_us of the last in-order arrival
@@ -382,7 +399,7 @@ struct Recv {
     /// The other end's last report of how many it has seen of ours:
     /// (our newest sequence number it had seen, the count it had seen).
     peer_view: Option<(u64, u64)>,
-    delays: Vec<u32>,
+    pub(crate) delays: Vec<u32>,
     jitters: Vec<u32>,
     ages: Vec<u32>,
     rtts: Vec<u32>,
@@ -455,34 +472,46 @@ impl Recv {
 /// half a sleep. To keep the ends out of step, the host's sleeps are 2% short
 /// and each client's are 1% to 4% long (fixed for the run, from the seed). The
 /// phases then drift through each other within a fraction of a second.
-const fn host_skew() -> f64 {
+pub(crate) const fn host_skew() -> f64 {
     0.98
 }
 
-fn client_skew(seed: u64, index: usize) -> f64 {
+pub(crate) fn client_skew(seed: u64, index: usize) -> f64 {
     let mut rng = Rng::new(seed ^ (index as u64 + 1).wrapping_mul(0xD6E8_FEB8_6659_FD93));
     1.01 + 0.03 * rng.f64()
 }
 
 #[derive(Clone, Copy)]
-struct Timing {
-    clock: Clock,
+pub(crate) struct Timing {
+    pub(crate) clock: Clock,
     /// Sends stop and age sampling stops here.
-    send_end_us: u64,
+    pub(crate) send_end_us: u64,
     /// Receiving stops here.
-    stop_us: u64,
-    mode: LoopMode,
-    shared_clock: bool,
+    pub(crate) stop_us: u64,
+    pub(crate) mode: LoopMode,
+    pub(crate) shared_clock: bool,
+    /// Sample the age of the newest state at each pass (off in a capacity
+    /// run: with many peers and waiting loops it would be most of the work).
+    pub(crate) sample_age: bool,
+    /// Read link statistics at most this often (microseconds); 0 after
+    /// every send.
+    pub(crate) stats_every_us: u64,
 }
 
-struct ClientOut {
-    recv: Recv,
-    sent: u64,
-    disconnected: bool,
+pub(crate) struct ClientOut {
+    pub(crate) recv: Recv,
+    pub(crate) sent: u64,
+    pub(crate) disconnected: bool,
     link: Option<LinkReport>,
 }
 
-fn client_loop(handle: ClientHandle, t: Timing, size: usize, hz: u32, skew: f64) -> ClientOut {
+pub(crate) fn client_loop(
+    handle: ClientHandle,
+    t: Timing,
+    size: usize,
+    hz: u32,
+    skew: f64,
+) -> ClientOut {
     let mut recv = Recv::default();
     let mut sender = Sender::new(size, hz);
     let mut disconnected = false;
@@ -508,10 +537,14 @@ fn client_loop(handle: ClientHandle, t: Timing, size: usize, hz: u32, skew: f64)
         }
         let now = t.clock.now_us();
         if now <= t.send_end_us {
-            recv.sample_age(now);
+            if t.sample_age {
+                recv.sample_age(now);
+            }
             if let Some(seq) = sender.due(now) {
                 handle.send_lossy(recv.header(seq, now).encode(sender.size));
-                watch.sample(handle.link_stats());
+                if watch.due(now, t.stats_every_us) {
+                    watch.sample(handle.link_stats());
+                }
             }
         }
         t.mode.pause(skew, &waiter, disconnected);
@@ -526,20 +559,36 @@ fn client_loop(handle: ClientHandle, t: Timing, size: usize, hz: u32, skew: f64)
     }
 }
 
-struct PeerOut {
-    recv: Recv,
-    sent: u64,
+pub(crate) struct PeerOut {
+    pub(crate) recv: Recv,
+    pub(crate) sent: u64,
     gone: bool,
     watch: LinkWatch,
     link: Option<LinkReport>,
 }
 
-struct HostOut {
-    peers: HashMap<PeerId, PeerOut>,
+pub(crate) struct HostOut {
+    pub(crate) peers: HashMap<PeerId, PeerOut>,
 }
 
+/// [`host_passes`], then shut the host down.
 fn host_loop(
     host: HostHandle,
+    initial: Vec<PeerId>,
+    t: Timing,
+    size: usize,
+    hz: u32,
+    skew: f64,
+) -> HostOut {
+    let out = host_passes(&host, initial, t, size, hz, skew);
+    host.shutdown();
+    out
+}
+
+/// The host's loop until `t.stop_us`: poll, send to every peer what is due,
+/// pause. Leaves the host running.
+pub(crate) fn host_passes(
+    host: &HostHandle,
     initial: Vec<PeerId>,
     t: Timing,
     size: usize,
@@ -581,10 +630,14 @@ fn host_loop(
                 if p.gone {
                     continue;
                 }
-                p.recv.sample_age(now);
+                if t.sample_age {
+                    p.recv.sample_age(now);
+                }
                 if let Some(seq) = sender.due(now) {
                     host.send_lossy(*id, p.recv.header(seq, now).encode(sender.size));
-                    p.watch.sample(host.link_stats(*id));
+                    if p.watch.due(now, t.stats_every_us) {
+                        p.watch.sample(host.link_stats(*id));
+                    }
                 }
             }
         }
@@ -598,7 +651,6 @@ fn host_loop(
             (id, p)
         })
         .collect();
-    host.shutdown();
     HostOut { peers }
 }
 
@@ -619,10 +671,10 @@ fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
 
 /// A directory under the system temporary directory, removed on drop. Its
 /// path is never printed.
-struct TempDir(PathBuf);
+pub(crate) struct TempDir(PathBuf);
 
 impl TempDir {
-    fn new() -> std::io::Result<TempDir> {
+    pub(crate) fn new() -> std::io::Result<TempDir> {
         static NEXT: AtomicU32 = AtomicU32::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
         let dir = std::env::temp_dir().join(format!(
@@ -659,7 +711,10 @@ impl Dirs {
     }
 }
 
-fn net_config(dir: &TempDir, host: bool, queue: Option<usize>) -> NetConfig {
+/// A probe end's config. A host is dedicated (no seat of its own) and may
+/// open rooms of up to 255 seats (`NetConfig::max_room_players`); the room
+/// itself asks for its own size ([`room_info`]).
+pub(crate) fn net_config(dir: &TempDir, host: bool, queue: Option<usize>) -> NetConfig {
     let mut c = NetConfig::new(dir.path(), APP_TAG).lan_only();
     c.lan_beacon = false;
     if let Some(bytes) = queue {
@@ -667,14 +722,20 @@ fn net_config(dir: &TempDir, host: bool, queue: Option<usize>) -> NetConfig {
     }
     if host {
         c.host_has_player = false;
+        c.max_room_players = MAX_ROOM;
     }
     c
 }
 
-fn room_info(clients: usize) -> RoomInfo {
+/// The largest room the probe opens: the most `NetConfig::max_room_players`
+/// allows.
+pub const MAX_ROOM: u8 = u8::MAX;
+
+/// A room of `clients` seats (the host is dedicated), 2 to [`MAX_ROOM`].
+pub(crate) fn room_info(clients: usize) -> RoomInfo {
     RoomInfo {
         name: "netlab".into(),
-        max_players: clients.clamp(2, usize::from(fray_net::MAX_PLAYERS)) as u8,
+        max_players: clients.clamp(2, usize::from(MAX_ROOM)) as u8,
     }
 }
 
@@ -683,7 +744,7 @@ fn loopback(addr: SocketAddr) -> SocketAddr {
 }
 
 /// Poll a host until it is ready, keeping the peers it seats meanwhile.
-fn wait_ready(host: &HostHandle, peers: &mut Vec<PeerId>) -> Result<(), String> {
+pub(crate) fn wait_ready(host: &HostHandle, peers: &mut Vec<PeerId>) -> Result<(), String> {
     let end = Instant::now() + SETUP_TIMEOUT;
     while Instant::now() < end {
         while let Some(ev) = host.poll() {
@@ -703,6 +764,9 @@ fn wait_ready(host: &HostHandle, peers: &mut Vec<PeerId>) -> Result<(), String> 
 pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     if cfg.rooms == 0 || cfg.clients_per_room == 0 {
         return Err("need at least one room and one client".into());
+    }
+    if cfg.clients_per_room > usize::from(MAX_ROOM) {
+        return Err(format!("a room holds at most {MAX_ROOM} clients"));
     }
     let io = |e: std::io::Error| e.to_string();
     let mut dirs = Dirs(Vec::new());
@@ -792,6 +856,8 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
         stop_us: send_end_us + drain_ms * 1000,
         mode: cfg.loop_mode,
         shared_clock: true,
+        sample_age: true,
+        stats_every_us: cfg.link_stats_every_ms * 1000,
     };
     let before = shaper.stats();
     let host_threads: Vec<_> = hosts
@@ -872,7 +938,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
 
 /// Samples from many receivers, pooled.
 #[derive(Default)]
-struct Collected {
+pub(crate) struct Collected {
     delivered: u64,
     stale: u64,
     delays: Vec<u32>,
@@ -881,7 +947,7 @@ struct Collected {
 }
 
 impl Collected {
-    fn take(&mut self, r: &mut Recv) {
+    pub(crate) fn take(&mut self, r: &mut Recv) {
         self.delivered += r.delivered;
         self.stale += r.stale;
         self.delays.append(&mut r.delays);
@@ -889,7 +955,7 @@ impl Collected {
         self.ages.append(&mut r.ages);
     }
 
-    fn report(mut self, sent: u64) -> DirReport {
+    pub(crate) fn report(mut self, sent: u64) -> DirReport {
         DirReport {
             sent,
             delivered: self.delivered,
@@ -967,6 +1033,8 @@ pub fn remote_host(
         stop_us,
         mode: cfg.loop_mode,
         shared_clock: false,
+        sample_age: true,
+        stats_every_us: 0,
     };
     let out = host_loop(host, peers, timing, cfg.down_bytes, cfg.down_hz, 1.0);
     Ok(RemoteHostReport {
@@ -1041,6 +1109,8 @@ pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport
         stop_us: send_end_us + 500_000,
         mode: cfg.loop_mode,
         shared_clock: false,
+        sample_age: true,
+        stats_every_us: 0,
     };
     let mut out = client_loop(client, timing, cfg.up_bytes, cfg.up_hz, 1.0);
     let newest = out.recv.newest.map(|(s, _, _)| s + 1).unwrap_or(0);

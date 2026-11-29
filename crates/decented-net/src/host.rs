@@ -143,6 +143,10 @@ pub(crate) struct Shared {
     invites: Mutex<HashMap<InviteId, [u8; 32]>>,
     open: AtomicBool,
     max_peers: usize,
+    /// The room's size in seats, the host's own included, as clamped at start
+    /// ([`room_seats`]). Above [`MAX_PLAYERS`] the room can never be armed for
+    /// host migration ([`Shared::check_armable`]).
+    max_players: u8,
     /// Shared by every room on one listener, so peer ids are unique on the
     /// endpoint.
     next_peer: Arc<AtomicU32>,
@@ -438,6 +442,12 @@ impl Shared {
         }
     }
 
+    /// Host migration protects rooms of at most [`MAX_PLAYERS`] seats: every
+    /// way of arming this room checks this first.
+    fn check_armable(&self) -> Result<(), String> {
+        check_armable_size(self.max_players)
+    }
+
     /// A room failed to start. On a listener that is already gone this is the
     /// listener's shutdown, told once like any other; otherwise `reason`.
     fn fail_start(&self, reason: String) {
@@ -523,6 +533,23 @@ pub struct HostHandle {
 /// listener shuts down (see [`HostHandle::closed_by_listener`]).
 pub const LISTENER_SHUTDOWN_REASON: &str = "the listener shut down";
 
+/// The seats a room asking for `asked` gets under the ceiling `ceiling`
+/// ([`NetConfig::max_room_players`], already lowered for the transport if it
+/// holds fewer): `asked` clamped to `2..=ceiling`. An out-of-range ceiling is
+/// refused where the config is checked; here it is only kept from panicking.
+pub(crate) fn room_seats(asked: u8, ceiling: u8) -> u8 {
+    asked.clamp(2, ceiling.max(2))
+}
+
+/// Refuse to arm a room of `seats` seats for host migration when it has more
+/// than [`MAX_PLAYERS`].
+pub(crate) fn check_armable_size(seats: u8) -> Result<(), String> {
+    if seats > MAX_PLAYERS {
+        return Err(crate::ARM_REFUSAL.into());
+    }
+    Ok(())
+}
+
 /// Start hosting. Watch [`HostHandle::poll`] for `Ready` or `Failed`.
 pub fn host(cfg: &NetConfig, id: &Identity, room: RoomInfo) -> HostHandle {
     let relay: Option<Box<dyn RendezvousRelay>> = if cfg.relays.is_empty() {
@@ -571,6 +598,7 @@ fn host_inner(
     start_host(
         id,
         room,
+        cfg.max_room_players,
         cfg.host_has_player,
         relays_total,
         None,
@@ -601,6 +629,9 @@ pub(crate) fn start_session_endpoint(
     policy: crate::migration::EndpointPolicy,
 ) -> Result<HostHandle, String> {
     cfg.checked()?;
+    // The room this endpoint would open, clamped as `start_host_with` clamps
+    // it: a successor's (or a standby's) room is armed from the start.
+    check_armable_size(room_seats(room.max_players, cfg.max_room_players))?;
     cfg.check_migration_cap()?;
     cfg.advertised()?;
     policy
@@ -637,6 +668,7 @@ pub(crate) fn start_session_endpoint(
     Ok(start_host(
         id,
         room,
+        cfg.max_room_players,
         has_player,
         relays_total,
         None,
@@ -658,14 +690,16 @@ pub(crate) fn start_session_endpoint(
 }
 
 /// Everything about a host but its transport: the room code, the shared state
-/// and the handle. `task` gets the code, the clamped room, the
-/// shared state and the command channel, and returns the transport's loop,
-/// which runs on the crate runtime (the UDP loop above, or `virt`'s).
+/// and the handle. `task` gets the code, the room clamped to
+/// `2..=max_room_players` ([`room_seats`]), the shared state and the command
+/// channel, and returns the transport's loop, which runs on the crate runtime
+/// (the UDP loop above, or `virt`'s).
 // Crate-private entry point; bundling the arguments would be a refactor of host start-up.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_host<F, Fut>(
     id: &Identity,
     room: RoomInfo,
+    max_room_players: u8,
     host_has_player: bool,
     relays_total: usize,
     path_override: Option<PathKind>,
@@ -682,6 +716,7 @@ where
     start_host_with(
         id,
         room,
+        max_room_players,
         host_has_player,
         relays_total,
         path_override,
@@ -702,6 +737,7 @@ where
 pub(crate) fn start_host_with<F, Fut>(
     id: &Identity,
     room: RoomInfo,
+    max_room_players: u8,
     host_has_player: bool,
     relays_total: usize,
     path_override: Option<PathKind>,
@@ -730,7 +766,14 @@ where
     };
     let (ev_tx, ev_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let max_players = room.max_players.clamp(2, MAX_PLAYERS);
+    let max_players = room_seats(room.max_players, max_room_players);
+    // Only `start_session_endpoint` passes a pinned policy, and it refuses a
+    // room above MAX_PLAYERS before it gets here. An invariant, not a check:
+    // never install a policy on such a room.
+    assert!(
+        pinned.is_none() || check_armable_size(max_players).is_ok(),
+        "a pinned room above MAX_PLAYERS"
+    );
     let shared = Arc::new(Shared {
         peers: Mutex::new(HashMap::new()),
         session_policy: Mutex::new(pinned.as_ref().map(|(_, p)| p.clone())),
@@ -755,6 +798,7 @@ where
         invites: Mutex::new(HashMap::new()),
         open: AtomicBool::new(pinned.is_none()),
         max_peers: max_players as usize - usize::from(host_has_player),
+        max_players,
         next_peer,
         retired: AtomicBool::new(false),
         listener_closed: AtomicBool::new(false),
@@ -876,7 +920,14 @@ impl HostHandle {
     /// (`CLOSED`) and frees its slot, since pinning closes the room to
     /// ordinary joins anyway. Otherwise any LAN host could hold the pin off
     /// by opening a bare QUIC connection every few seconds.
+    ///
+    /// A room of more than [`MAX_PLAYERS`] seats ([`NetConfig::max_room_players`])
+    /// is refused, whatever the descriptor: host migration does not protect it.
+    /// The refusal comes here, after the session has been armed with a standby
+    /// and the ordinary players have been drained for the pin; nothing earlier
+    /// checks the size of the original room.
     pub fn pin_session(&self, descriptor: crate::migration::Descriptor) -> Result<(), String> {
+        self.shared.check_armable()?;
         if self.shared.seat.is_some() {
             // Admission of a pinned room (pending-handshake cap, refusals
             // before the hello) is built on the room owning its endpoint; a
@@ -946,6 +997,9 @@ impl HostHandle {
         &self,
         certificate: crate::migration::MembershipCertificate,
     ) -> Result<(), String> {
+        // Only a pinned room gets this far, and no room above MAX_PLAYERS is
+        // ever pinned; checked here too so no path installs a policy on one.
+        self.shared.check_armable()?;
         let mut peers = self.shared.peers.lock().map_err(|_| "host peer lock")?;
         let mut current = self
             .shared
@@ -3984,5 +4038,45 @@ mod advertise_tests {
     fn an_advertise_only_host_sends_no_punch() {
         assert!(punches_seen(false) > 0, "control: an ordinary host punches");
         assert_eq!(punches_seen(true), 0, "an advertise-only host punched");
+    }
+}
+
+#[cfg(test)]
+mod room_size_tests {
+    use super::*;
+
+    fn seats(cfg: &NetConfig, asked: u8, virtual_links: bool) -> (u8, usize) {
+        let room = RoomInfo {
+            name: "r".into(),
+            max_players: asked,
+        };
+        let h = if virtual_links {
+            let (_tx, rx) = crate::virtual_link_queue(4);
+            crate::host_virtual(cfg, &Identity::ephemeral(), room, rx)
+        } else {
+            host(cfg, &Identity::ephemeral(), room)
+        };
+        let out = (h.shared.max_players, h.shared.max_peers);
+        h.shutdown();
+        out
+    }
+
+    /// The room size kept in the shared state follows the ceiling, and a room
+    /// on virtual links never holds more than its 32 links.
+    #[test]
+    fn a_room_is_clamped_to_the_ceiling_and_a_virtual_room_to_its_32_links() {
+        let mut cfg = NetConfig::new(std::env::temp_dir(), "room-size-test").lan_only();
+        cfg.lan_port = 0;
+        cfg.host_has_player = false;
+        assert_eq!(seats(&cfg, 16, false), (8, 8));
+        assert_eq!(seats(&cfg, 16, true), (8, 8));
+        cfg.max_room_players = 255;
+        assert_eq!(seats(&cfg, 200, false), (200, 200));
+        assert_eq!(seats(&cfg, 1, false), (2, 2));
+        assert_eq!(seats(&cfg, 200, true), (32, 32));
+        assert_eq!(seats(&cfg, 20, true), (20, 20));
+        cfg.host_has_player = true;
+        assert_eq!(seats(&cfg, 255, true), (32, 31));
+        assert_eq!(seats(&cfg, 255, false), (255, 254));
     }
 }

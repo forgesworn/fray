@@ -58,9 +58,49 @@ the run, from the seed). Waits are not skewed. The remote mode, where the ends
 are on different machines, sleeps exactly as asked. Sends are scheduled from deadlines, so the
 rate does not drift with the sleep.
 
+Rooms: the probe's host is dedicated and sets `NetConfig::max_room_players` to
+255, and each room asks for exactly as many seats as it has clients, so one room
+can hold up to 255 clients (`run --clients 64`). `--stats-every-ms N` (on `run`)
+reads each link's statistics at most every N ms instead of after every send:
+each read takes the room's peer lock, which matters in a large room.
+
 `cargo test -p fray-netlab --locked` runs the shaper's own tests and the probe's
 acceptance tests (about two minutes). The tests are timing tests and run one at a
 time.
+
+## Capacity
+
+```sh
+# N = 8, 16, 32, 64 and 128, 20 s each, once with loops that sleep 4 ms and
+# once with both ends waiting (timeout 4 ms). One JSON object.
+cargo run -p fray-netlab --release -- capacity
+cargo run -p fray-netlab --release -- capacity --sizes 16,64 --modes wait --seconds 10
+```
+
+What one room of N clients costs its host. In one process the clients would
+share Fray's two network threads with the host, so `capacity` runs the host in a
+child process of the same binary (`capacity-host`, which only `capacity`
+starts) and the N clients in its own process, on loopback with no shaper: each
+client dials the host directly, all at once. The two processes agree on one
+moment on the system clock and both count from it, so delays are still one way.
+Traffic is as in `run` (1,000 bytes down, 100 up, 60 a second each way); link
+statistics are read once a second, and age is not sampled (with many peers it
+would be most of the loop's work). Each row reports:
+
+- `joined`, `all_joined`, `join_ms` (first dial to the last client connected),
+  the first few `join_failures` and `host_peers` (peers the host's loop saw);
+- `down` and `up`, pooled over every client, as in `run` (`age_us` is empty);
+- `host`: the child's processor time over the window as a share of one core
+  (`cpu_share_of_one_core`; 1.0 is one core busy, and Fray's two network
+  threads alone can reach 2.0), its peak resident memory (`peak_rss_kib`, over
+  its whole life) and its thread count; `clients_process`, the same for this
+  process, which ran every client;
+- `error`, when the row could not run; the run goes on with the next row.
+
+Processor time comes from `/proc/self/stat` and memory from `/proc/self/status`,
+so they are Linux only (zero and `null` elsewhere). The child stops when its
+standard input closes, after a hard deadline, and is killed and waited for by
+the parent on every way out of a row.
 
 ## What the report means
 

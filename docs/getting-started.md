@@ -254,7 +254,7 @@ Use whatever encoding suits your game. Version it, and treat every inbound frame
 
 | Limit | Value | What happens past it |
 |---|---|---|
-| `MAX_PLAYERS` | 8 seats | `RoomInfo::max_players` is clamped to 2 through 8 and includes the host's own seat. A joiner who arrives when every seat is taken fails with `FailReason::RoomFull`. The host's own seat counts while `host_has_player` is true. |
+| `MAX_PLAYERS` | 8 seats | `RoomInfo::max_players` is clamped to 2 through 8 (or through `NetConfig::max_room_players`, below) and includes the host's own seat. A joiner who arrives when every seat is taken fails with `FailReason::RoomFull`. The host's own seat counts while `host_has_player` is true. |
 | `MAX_RELIABLE_LEN` | 1024 bytes by default | A larger `send_reliable` is dropped and logged; nothing is returned. A larger frame from a peer ends the connection. |
 | `MAX_LOSSY_LEN` | 1024 bytes | A larger `send_lossy` is dropped and logged. |
 | `MAX_DISCONNECT_REASON` | 200 bytes | A longer reason given to `disconnect_with_reason` is cut. |
@@ -265,6 +265,19 @@ An app that needs bigger reliable messages can set `NetConfig::max_reliable_len`
 Datagrams give no promise of arrival, order or uniqueness. Send state you can afford to lose, and send a fresh copy soon.
 
 Inbound queues are bounded. A host keeps up to 256 reliable messages (and 256 KiB) from each peer waiting for `poll`; a client keeps up to 1024 (and 1 MiB). One more disconnects the sender, so a game that stops polling loses its peers. Waiting datagrams are dropped once a host has 64 from a peer, or a client has 128.
+
+### Rooms above eight
+
+A game that needs a larger room asks for it: set `NetConfig::max_room_players` (2 to 255, default 8) on the host, and ask for that many seats in `RoomInfo::max_players`. A game that does not set it sees no change. 255 is the ceiling because the room size travels as one byte in the LAN beacon. What a larger room costs and rules out:
+
+- **No host migration above 8.** A room of more than 8 seats can never be pinned for migration: `HostHandle::pin_session` refuses it with "a room of more than 8 players cannot be protected by host migration". If the host stops, the session ends. `MAX_PLAYERS` stays 8 and is still the largest room migration protects. `resume_host` applies the same check to the room it is asked to open, so a successor of 8 seats resumes whatever the size of the room it replaces.
+- **Limitation: the refusal comes late.** `pin_session` is the only place a large room is refused, and by then the session has been armed with a standby and the game has drained its ordinary players, which the pin requires. The standby has the signed root, the full initial session image and the players' acknowledgements, and its watch on the original host is running. Fray stores none of it. If the game then stops replicating without telling the standby, the standby promotes, and a successor of 8 seats can resume the session. Nothing checks the size of the original room before arming. A game must not offer a migration descriptor for a room of more than 8 seats.
+- **The host's upload grows with the room.** Fray has no broadcast for datagrams: the host sends each player its own. A 1,000-byte snapshot to each of N players 60 times a second is N times 480 kbit/s before packet overheads: 7.7 Mbit/s at 16 players, 61 Mbit/s at 128. That is past most home uplinks and phones well before 128. One datagram is at most 1,024 bytes, so a large room's game sends each player only what it needs to see, or several datagrams.
+- **Memory for each seat.** A Fray client that sends floods or stops reading can make the host hold about 3 MiB for its seat, at the default bounds: 256 KiB of reliable and 64 KiB of datagrams waiting for `poll`, 1 MiB of reliable data waiting to send, and the QUIC stream and datagram buffers. A hostile client can make QUIC buffer far more than that. It can withhold acknowledgements so that up to about 10 MB of sends stay in QUIC, and it can open up to 200 streams and fill each, which holds 1.25 MB on each, about 260 MB in all. This is because Fray does not yet cap QUIC's stream and window settings. It applies to rooms of every size, including 8, and every seat can do it, so the cost of a room is not bounded by its size. Until that is capped, seat only people you have reason to trust. Typical use is far less than 3 MiB.
+- **Joining by room code or invite is rate limited.** A host answers at most 16 new joiners by room code or invite in any 10 seconds and ignores the rest, who fail with `NoAnswer` and must try again. A 128-seat room filled by code takes over a minute. Joins by LAN beacon or address are not limited.
+- **Two network threads.** Every connection in the process shares Fray's two network threads, so the host's processor time grows with the room.
+- **A room on virtual links** (`host_virtual`) holds at most 32 links, so it is clamped to 32 seats whatever `max_room_players` says.
+- **Measured here only.** Rooms above 8, 16 included, have been measured on one machine on loopback (the `capacity` command of `crates/fray-netlab`), not on real links.
 
 ### Low latency
 
@@ -341,7 +354,7 @@ An invite needs relays, so it does not work on a `lan_only()` host.
 
 **A player host.** This is the default. The host's device runs the game and holds one of the seats (`host_has_player = true`, so seven remote players at most). If the host's process stops, clients see `Disconnected` and the session ends. Host migration state machines exist in `fray-session`, but this guide does not cover them.
 
-**A dedicated host.** Set `NetConfig::host_has_player = false` and the host has no seat of its own. All eight seats are open to remote players, and an empty room advertises zero players. The code is otherwise the same. The starter's `host --dedicated` does this, and a test checks that no player 0 appears. A dedicated host still has to be reachable by one of the paths above.
+**A dedicated host.** Set `NetConfig::host_has_player = false` and the host has no seat of its own. All eight seats (or every seat of a larger room, see [Rooms above eight](#rooms-above-eight)) are open to remote players, and an empty room advertises zero players. The code is otherwise the same. The starter's `host --dedicated` does this, and a test checks that no player 0 appears. A dedicated host still has to be reachable by one of the paths above.
 
 **A Keep, hosted through Ingle.** Ingle is the reference runtime for hosting a game's authority in a Keep, a host run by a person or a community. It is still in qualification, and this guide promises nothing about it. What Fray has today is the joining side: `fray-keep` reads an invite link into the secret and host key that `join_invite` takes, and holds the saved-Keeps list. The README says where the Keep work stands.
 
