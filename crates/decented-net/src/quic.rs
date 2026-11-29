@@ -157,7 +157,51 @@ pub(crate) fn base_transport(live: Liveness) -> quinn::TransportConfig {
     t.datagram_receive_buffer_size(Some(256 * 1024));
     // quinn drops the oldest queued datagram first when this is full.
     t.datagram_send_buffer_size(live.lossy_send_queue_bytes);
+    // Fray uses one two-way stream per connection: the joiner opens it for
+    // the hello, and the welcome and every reliable message after them ride
+    // on it. quinn buffers what a peer sends on any stream it opens, read or
+    // not, so the peer may open that one and nothing else (quinn's default is
+    // 100 of each kind). A quinn peer at the limit waits for credit that never
+    // comes; a peer that sends on a stream past it is closed with
+    // STREAM_LIMIT_ERROR.
+    t.max_concurrent_bidi_streams(PEER_BIDI_STREAMS.into());
+    t.max_concurrent_uni_streams(PEER_UNI_STREAMS.into());
     t
+}
+
+/// Two-way streams the peer of any Fray endpoint may have open at once.
+pub(crate) const PEER_BIDI_STREAMS: u32 = 1;
+/// One-way streams the peer of any Fray endpoint may open.
+pub(crate) const PEER_UNI_STREAMS: u32 = 0;
+
+/// Tests: open two-way, then one-way, streams towards the peer until its
+/// advertised limit stops them, at most `upto` of each, and return the
+/// streams opened (held open, so nothing is finished or sent). quinn opens a
+/// stream at once while the peer's credit allows and otherwise waits for more,
+/// so an open that has not resolved within `wait` counts as refused.
+#[cfg(test)]
+pub(crate) async fn open_until_blocked(
+    conn: &quinn::Connection,
+    upto: usize,
+    wait: std::time::Duration,
+) -> (
+    Vec<(quinn::SendStream, quinn::RecvStream)>,
+    Vec<quinn::SendStream>,
+) {
+    let (mut bi, mut uni) = (Vec::new(), Vec::new());
+    while bi.len() < upto {
+        match tokio::time::timeout(wait, conn.open_bi()).await {
+            Ok(Ok(s)) => bi.push(s),
+            _ => break,
+        }
+    }
+    while uni.len() < upto {
+        match tokio::time::timeout(wait, conn.open_uni()).await {
+            Ok(Ok(s)) => uni.push(s),
+            _ => break,
+        }
+    }
+    (bi, uni)
 }
 
 fn transport_config(live: Liveness) -> Arc<quinn::TransportConfig> {
