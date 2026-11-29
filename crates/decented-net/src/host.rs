@@ -410,16 +410,31 @@ impl Shared {
     /// its handle did) says nothing more: the handle has already heard
     /// `Failed`, or asked for the close. Checked under the peer lock, as
     /// [`Shared::retire`] sets the flag, so nothing slips between the two.
-    /// A room of its own always emits, as before.
-    fn emit_start(&self, ev: HostEvent) {
+    /// A room of its own always emits, as before. True if it emitted.
+    fn emit_start(&self, ev: HostEvent) -> bool {
         if self.seat.is_some() {
             let _held = self.peers.lock();
             if self.is_retired() {
-                return;
+                return false;
             }
             self.emit(ev);
         } else {
             self.emit(ev);
+        }
+        true
+    }
+
+    /// A room on a listener, retired while it was still starting: if the
+    /// listener is shutting down (or gone), queue its `Failed` now, before
+    /// the room's waiters close, rather than leave it to the listener a
+    /// moment later. Told once, whichever side comes first.
+    fn tell_if_listener_closing(&self) {
+        let closing = self
+            .seat
+            .as_ref()
+            .is_some_and(|seat| seat.listener().is_none_or(|l| l.is_shutting_down()));
+        if closing {
+            self.tell_listener_closed();
         }
     }
 
@@ -434,8 +449,11 @@ impl Shared {
                 return;
             }
         }
-        self.emit_start(HostEvent::Failed { reason });
+        let told = self.emit_start(HostEvent::Failed { reason });
         self.retire();
+        if !told {
+            self.tell_if_listener_closing();
+        }
         self.close_waiters();
     }
 
@@ -1648,6 +1666,9 @@ impl HostTask {
         if self.shared.seat.is_some() && self.shared.is_retired() {
             // Closed while starting (the listener went, or the handle did):
             // no `Ready`, and the loop below would only close what is closed.
+            // The listener's `Failed` goes first, so it is queued before the
+            // task's end closes the waiters.
+            self.shared.tell_if_listener_closing();
             return;
         }
         self.shared.emit_start(HostEvent::Ready {

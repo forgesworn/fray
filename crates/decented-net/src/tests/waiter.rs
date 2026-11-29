@@ -395,3 +395,38 @@ fn once_the_waiter_reads_closed_a_clients_disconnect_is_queued() {
         );
     }
 }
+
+/// A listener that shuts down while its room is still starting, many times
+/// over: whether the room was still starting, failed to start, or had just
+/// become ready, a thread that sees its waiter closed and then drains `poll`
+/// always finds the room's `Failed`. Which of those a pass hits depends on
+/// timing, so the passes spread the shutdown over the room's start-up. The
+/// window it guards is too narrow to hit on demand: this is a regression
+/// guard, not proof.
+#[test]
+fn once_the_waiter_reads_closed_a_room_closed_while_starting_has_its_failed_queued() {
+    for rep in 0..200u64 {
+        let l = Listener::bind(ListenerConfig {
+            stun: Vec::new(),
+            upnp: false,
+            ..ListenerConfig::new()
+        })
+        .unwrap();
+        let h = Arc::new(l.host(&cfg(), &Identity::ephemeral(), room(4)));
+        let t = {
+            let h = Arc::clone(&h);
+            drain_after_close(
+                h.waiter(),
+                rep % 2 == 0,
+                move || h.poll(),
+                |e| matches!(e, HostEvent::Failed { .. }),
+            )
+        };
+        thread::sleep(Duration::from_micros(rep % 40 * 25));
+        l.shutdown();
+        assert!(
+            t.join().unwrap(),
+            "pass {rep}: closed, but no Failed to poll"
+        );
+    }
+}
