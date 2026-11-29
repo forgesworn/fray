@@ -2,6 +2,7 @@
 //! down or whose room or host has gone wakes a thread blocked in `wait`.
 
 use super::*;
+use std::sync::Arc;
 use std::thread;
 
 /// How soon a blocked waiter must wake once its handle ends.
@@ -305,4 +306,92 @@ fn an_idle_waiter_uses_under_one_percent_of_a_core() {
     assert!(share < 0.01, "{:.3}% of a core", share * 100.0);
     assert!(wakes <= 32, "{wakes} waits in 3 s: it is not waiting");
     while h.poll().is_some() {}
+}
+
+/// A thread that waits until its waiter reads closed, then drains `poll`
+/// once, and reports whether `is_final` matched any event it polled. Every
+/// other pass spins on `is_closed` instead of blocking, so it sees the close
+/// the moment it happens.
+fn drain_after_close<E: Send + 'static>(
+    w: EventWaiter,
+    spin: bool,
+    poll: impl Fn() -> Option<E> + Send + 'static,
+    is_final: fn(&E) -> bool,
+) -> thread::JoinHandle<bool> {
+    thread::spawn(move || {
+        let mut found = false;
+        let end = Instant::now() + Duration::from_secs(10);
+        while !w.is_closed() && Instant::now() < end {
+            if spin {
+                std::hint::spin_loop();
+                continue;
+            }
+            w.wait(Duration::from_secs(1));
+            while let Some(ev) = poll() {
+                found |= is_final(&ev);
+            }
+        }
+        assert!(w.is_closed(), "the waiter never closed");
+        while let Some(ev) = poll() {
+            found |= is_final(&ev);
+        }
+        found
+    })
+}
+
+/// A room whose listener shuts down, many times over: a thread that sees its
+/// waiter closed and then drains `poll` always finds the room's `Failed`.
+#[test]
+fn once_the_waiter_reads_closed_a_listener_closed_rooms_failed_is_queued() {
+    for rep in 0..40 {
+        let l = Listener::bind(ListenerConfig {
+            stun: Vec::new(),
+            upnp: false,
+            ..ListenerConfig::new()
+        })
+        .unwrap();
+        let h = Arc::new(l.host(&cfg(), &Identity::ephemeral(), room(4)));
+        wait_host(&h, 10, |e| matches!(e, HostEvent::Ready { .. }));
+        while h.poll().is_some() {}
+        let t = {
+            let h = Arc::clone(&h);
+            drain_after_close(
+                h.waiter(),
+                rep % 2 == 0,
+                move || h.poll(),
+                |e| matches!(e, HostEvent::Failed { .. }),
+            )
+        };
+        thread::sleep(Duration::from_millis(20));
+        l.shutdown();
+        assert!(
+            t.join().unwrap(),
+            "pass {rep}: closed, but no Failed to poll"
+        );
+    }
+}
+
+/// A client whose host shuts down, many times over: a thread that sees its
+/// waiter closed and then drains `poll` always finds the `Disconnected`.
+#[test]
+fn once_the_waiter_reads_closed_a_clients_disconnect_is_queued() {
+    for rep in 0..20 {
+        let (h, cl) = quiet_pair();
+        let cl = Arc::new(cl);
+        let t = {
+            let cl = Arc::clone(&cl);
+            drain_after_close(
+                cl.waiter(),
+                rep % 2 == 0,
+                move || cl.poll(),
+                |e| matches!(e, ClientEvent::Disconnected { .. }),
+            )
+        };
+        thread::sleep(Duration::from_millis(20));
+        h.shutdown();
+        assert!(
+            t.join().unwrap(),
+            "pass {rep}: closed, but no Disconnected to poll"
+        );
+    }
 }

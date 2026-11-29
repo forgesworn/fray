@@ -188,11 +188,15 @@ impl EventWaiter {
     ///   threads wake, and every later `wait` returns true at once, whether
     ///   or not events are still queued, as a closed socket reads as ready.
     ///   So the end is never taken for a timeout, and a loop that paces
-    ///   itself on `wait` must notice the end and stop (on the room's
-    ///   `Failed`, the client's `Disconnected` or `Failed`, or `is_closed`),
-    ///   or it will spin. Drain `poll` once more after the end: the final
-    ///   `Failed`, `PeerLeft` or `Disconnected` can be queued just after the
-    ///   waiter wakes.
+    ///   itself on `wait` must notice the end and stop, or it will spin.
+    /// - Once the waiter reads closed, the handle's final event (the room's
+    ///   `Failed`, the client's `Disconnected` or `Failed`) is already
+    ///   queued: poll until `poll` returns nothing, then leave. A shutdown or
+    ///   drop by the game itself has no final event.
+    /// - A loop that watches [`crate::HostHandle::is_closed`] instead stops
+    ///   on the `Failed` event or on
+    ///   [`crate::HostHandle::closed_by_listener`]: the handle can read
+    ///   closed a moment before that event is queued.
     /// - A zero `timeout` only checks.
     pub fn wait(&self, timeout: Duration) -> bool {
         self.signal.wait(timeout)
@@ -201,9 +205,9 @@ impl EventWaiter {
     /// Whether the handle has closed: it was shut down or dropped, or its room
     /// or connection has ended. Once true it stays true, and
     /// [`EventWaiter::wait`] returns true at once from then on. A thread that
-    /// holds only the waiter tells an ended handle from an event with it. The
-    /// handle's final event can be queued just after this turns true, so the
-    /// thread that polls drains `poll` once more.
+    /// holds only the waiter tells an ended handle from an event with it. By
+    /// the time this reads true, the handle's final event is already queued,
+    /// so polling until `poll` returns nothing finds it.
     ///
     /// A virtual-link host ([`crate::host_virtual`]) reports its end by its
     /// [`crate::HostEvent::Failed`] event only, not by

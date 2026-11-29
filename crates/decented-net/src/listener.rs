@@ -481,6 +481,7 @@ impl Listener {
                     } else {
                         shared.emit(HostEvent::Failed { reason });
                     }
+                    shared.close_waiters();
                 },
             );
         }
@@ -815,6 +816,7 @@ async fn run_listener(
         room.close_all(close::HOST_SHUTDOWN, b"host left");
         // Once: a room whose task already said so does not say it twice.
         room.tell_listener_closed();
+        room.close_waiters();
     }
     endpoint.close(close::HOST_SHUTDOWN.into(), b"host left");
     if let Some(ep) = &online_ep {
