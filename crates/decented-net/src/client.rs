@@ -367,6 +367,13 @@ impl ClientHandle {
         self.link().map(|l| l.rtt_ms())
     }
 
+    /// The statistics of the link to the host, read now; `None` while not
+    /// connected. See [`crate::LinkStats`]. The counters belong to the
+    /// connection.
+    pub fn link_stats(&self) -> Option<crate::LinkStats> {
+        self.link().map(|l| l.link_stats())
+    }
+
     pub fn is_connected(&self) -> bool {
         self.link().is_some()
     }
@@ -748,12 +755,14 @@ async fn run(
     let (s1, s2) = (Arc::clone(&shared), Arc::clone(&shared));
     let (reliable_q, lossy_q) = (Arc::new(Inbound::default()), Arc::new(Inbound::default()));
     let inbound = cfg.client_inbound;
+    let counters = Arc::clone(&link.counters);
     let ended = quic::pump(
         conn,
         send,
         recv,
         out_rx,
         Arc::clone(&link.queued),
+        Arc::clone(&counters),
         link.max_reliable_len,
         move |b| {
             s1.emit_counted(
@@ -764,12 +773,14 @@ async fn run(
             )
         },
         move |b| {
-            s2.emit_counted(
+            if !s2.emit_counted(
                 ClientEvent::Lossy(b),
                 &lossy_q,
                 MAX_QUEUED_LOSSY,
                 usize::MAX,
-            );
+            ) {
+                counters.inbound_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         },
     )
     .await;

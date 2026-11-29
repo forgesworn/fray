@@ -265,8 +265,10 @@ fn run_join(o: &Options) -> Result<(), String> {
     let end = o.seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let mut next_position = Instant::now();
     let (mut sent, mut states) = (0u32, 0u32);
+    let mut last_link = None;
     let result = loop {
         let now = Instant::now();
+        last_link = session.link_stats().or(last_link);
         for note in session.poll() {
             match note {
                 ClientNote::Joining(stage) => println!("joining: {stage:?}"),
@@ -300,6 +302,22 @@ fn run_join(o: &Options) -> Result<(), String> {
         std::thread::sleep(FRAME);
     };
     println!("sent {sent} positions, saw {states} states");
+    // Fray's view of the link: the last reading taken while it was up (the
+    // link is gone once the host has left).
+    if let Some(s) = last_link {
+        println!(
+            "link: round trip {:.1} ms, {} of {} packets lost, packet size {}, \
+             lossy queue {} bytes, {} overflows, {} refused, {} dropped on arrival",
+            f64::from(s.rtt_us) / 1000.0,
+            s.lost_packets,
+            s.sent_packets,
+            s.mtu,
+            s.lossy_send_queue_bytes,
+            s.lossy_send_overflows,
+            s.lossy_send_refused,
+            s.lossy_inbound_dropped,
+        );
+    }
     session.shutdown();
     result
 }

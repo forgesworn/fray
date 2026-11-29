@@ -8,7 +8,7 @@
 //! Adapted from Axe'n'Stax `network.rs` (MIT); datagrams re-enabled.
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use nostr::secp256k1::{schnorr::Signature, Message};
 use nostr::{Keys, PublicKey};
 use sha2::{Digest, Sha256};
 
-use crate::{PathKind, MAX_LOSSY_LEN, MAX_RELIABLE_LEN, NET_PROTOCOL_VERSION};
+use crate::{LinkStats, PathKind, MAX_LOSSY_LEN, MAX_RELIABLE_LEN, NET_PROTOCOL_VERSION};
 
 /// TLS server name. Certificates are self-signed and not verified: the trust
 /// anchors are the identity signatures in the hello (joiner) and the welcome
@@ -28,12 +28,25 @@ const EXPORTER_LABEL: &[u8] = b"EXPORTER-decented-net-hello-v2";
 /// Idle timeout: a peer that vanishes (kill -9, Wi-Fi off) is noticed this fast.
 pub(crate) const IDLE_TIMEOUT: Duration = Duration::from_secs(6);
 pub(crate) const KEEP_ALIVE: Duration = Duration::from_secs(1);
+/// The lossy send queue's default size, and the range an app may pick from
+/// ([`crate::NetConfig::lossy_send_queue_bytes`]). The floor leaves room for
+/// one full-size lossy message and its accounting; the ceiling is quinn's own
+/// default.
+pub(crate) const DEFAULT_LOSSY_SEND_QUEUE_BYTES: usize = 256 * 1024;
+pub(crate) const MIN_LOSSY_SEND_QUEUE_BYTES: usize = 2048;
+pub(crate) const MAX_LOSSY_SEND_QUEUE_BYTES: usize = 1024 * 1024;
+/// What quinn counts against the send queue for each waiting datagram, besides
+/// its payload: the size of its `Datagram` (one `Bytes`).
+const QUEUED_DATAGRAM_OVERHEAD: usize = std::mem::size_of::<Bytes>();
 
-/// A checked idle-timeout / keep-alive pair (see [`crate::NetConfig::idle_timeout`]).
+/// A checked idle-timeout / keep-alive pair (see [`crate::NetConfig::idle_timeout`]),
+/// with the lossy send queue's size, the one other setting the shared
+/// transport takes from a config.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Liveness {
     idle_timeout: Duration,
     keep_alive: Duration,
+    lossy_send_queue_bytes: usize,
 }
 
 impl Liveness {
@@ -42,6 +55,7 @@ impl Liveness {
     pub(crate) const DEFAULT: Liveness = Liveness {
         idle_timeout: IDLE_TIMEOUT,
         keep_alive: KEEP_ALIVE,
+        lossy_send_queue_bytes: DEFAULT_LOSSY_SEND_QUEUE_BYTES,
     };
 
     /// Both non-zero, and the keep-alive shorter than the idle timeout (or it
@@ -67,6 +81,22 @@ impl Liveness {
         Ok(Liveness {
             idle_timeout,
             keep_alive,
+            lossy_send_queue_bytes: DEFAULT_LOSSY_SEND_QUEUE_BYTES,
+        })
+    }
+
+    /// The same, with the lossy send queue at `bytes`, which must be in
+    /// 2,048 ..= 1 MiB.
+    pub(crate) fn with_lossy_send_queue(self, bytes: usize) -> Result<Liveness, String> {
+        if !(MIN_LOSSY_SEND_QUEUE_BYTES..=MAX_LOSSY_SEND_QUEUE_BYTES).contains(&bytes) {
+            return Err(format!(
+                "lossy_send_queue_bytes {bytes} is outside \
+                 {MIN_LOSSY_SEND_QUEUE_BYTES}..={MAX_LOSSY_SEND_QUEUE_BYTES}"
+            ));
+        }
+        Ok(Liveness {
+            lossy_send_queue_bytes: bytes,
+            ..self
         })
     }
 }
@@ -125,7 +155,8 @@ pub(crate) fn base_transport(live: Liveness) -> quinn::TransportConfig {
     ));
     t.keep_alive_interval(Some(live.keep_alive));
     t.datagram_receive_buffer_size(Some(256 * 1024));
-    t.datagram_send_buffer_size(256 * 1024);
+    // quinn drops the oldest queued datagram first when this is full.
+    t.datagram_send_buffer_size(live.lossy_send_queue_bytes);
     t
 }
 
@@ -1084,6 +1115,19 @@ pub(crate) struct Link {
     pub max_reliable_len: usize,
     /// Reliable bytes that may queue before the link is closed as too slow.
     pub outbound_queue_bytes: usize,
+    /// The lossy send queue's size, as the transport was set up with.
+    pub lossy_send_queue_bytes: usize,
+    /// What Fray counts about this connection's lossy messages.
+    pub counters: Arc<LinkCounters>,
+}
+
+/// The link statistics Fray counts itself, because quinn counts no drops.
+/// Shared by every clone of one connection's [`Link`] and by its pump.
+#[derive(Default)]
+pub(crate) struct LinkCounters {
+    pub send_overflows: AtomicU64,
+    pub send_refused: AtomicU64,
+    pub inbound_dropped: AtomicU64,
 }
 
 /// Received messages waiting for the app to `poll`, counted in messages and
@@ -1161,6 +1205,8 @@ impl Link {
                 queued: Arc::new(AtomicUsize::new(0)),
                 max_reliable_len: limits.max_len,
                 outbound_queue_bytes: limits.outbound_bytes,
+                lossy_send_queue_bytes: limits.lossy_send_queue_bytes,
+                counters: Arc::new(LinkCounters::default()),
             },
             rx,
         )
@@ -1190,10 +1236,60 @@ impl Link {
                 "[net] dropping a {}-byte lossy message (cap {MAX_LOSSY_LEN})",
                 bytes.len()
             );
+            self.counters.send_refused.fetch_add(1, Ordering::Relaxed);
             return;
         }
-        if let Err(e) = self.conn.send_datagram(bytes) {
-            log::debug!("[net] datagram dropped: {}", send_datagram_error_text(&e));
+        // quinn drops its oldest queued datagrams when this one does not fit.
+        // A send fits exactly when its length is within the free space, so a
+        // longer one is an overflow (judged just before the send, so another
+        // thread sending in between can shift the count by one). It is counted
+        // only once quinn has taken the send: a refused send dropped nothing.
+        let overflow = bytes.len() > self.conn.datagram_send_buffer_space();
+        match self.conn.send_datagram(bytes) {
+            Ok(()) => {
+                if overflow {
+                    self.counters.send_overflows.fetch_add(1, Ordering::Relaxed);
+                }
+            }
+            Err(e) => {
+                self.counters.send_refused.fetch_add(1, Ordering::Relaxed);
+                log::debug!("[net] datagram dropped: {}", send_datagram_error_text(&e));
+            }
+        }
+    }
+
+    /// This link's statistics, read now.
+    pub fn link_stats(&self) -> LinkStats {
+        let s = self.conn.stats();
+        // quinn's free space is the queue size less what is queued and less
+        // one datagram's overhead, and reads zero when that is not positive.
+        let space = self.conn.datagram_send_buffer_space();
+        let queued = if space > 0 {
+            self.lossy_send_queue_bytes
+                .saturating_sub(space)
+                .saturating_sub(QUEUED_DATAGRAM_OVERHEAD)
+        } else {
+            self.lossy_send_queue_bytes
+        };
+        LinkStats {
+            rtt_us: s.path.rtt.as_micros().min(u32::MAX as u128) as u32,
+            cwnd_bytes: s.path.cwnd,
+            congestion_events: s.path.congestion_events,
+            sent_packets: s.path.sent_packets,
+            lost_packets: s.path.lost_packets,
+            bytes_sent: s.udp_tx.bytes,
+            bytes_received: s.udp_rx.bytes,
+            mtu: s.path.current_mtu,
+            max_lossy_len: self
+                .conn
+                .max_datagram_size()
+                .map_or(0, |m| m.min(MAX_LOSSY_LEN)) as u16,
+            lossy_sent: s.frame_tx.datagram,
+            lossy_received: s.frame_rx.datagram,
+            lossy_send_queue_bytes: queued.min(u32::MAX as usize) as u32,
+            lossy_send_overflows: self.counters.send_overflows.load(Ordering::Relaxed),
+            lossy_send_refused: self.counters.send_refused.load(Ordering::Relaxed),
+            lossy_inbound_dropped: self.counters.inbound_dropped.load(Ordering::Relaxed),
         }
     }
 
@@ -1323,6 +1419,7 @@ pub(crate) async fn pump(
     mut recv: quinn::RecvStream,
     mut out: tokio::sync::mpsc::UnboundedReceiver<Bytes>,
     queued: Arc<AtomicUsize>,
+    counters: Arc<LinkCounters>,
     max_reliable_len: usize,
     on_reliable: impl Fn(Bytes) -> bool + Send,
     on_lossy: impl Fn(Bytes) + Send,
@@ -1360,6 +1457,8 @@ pub(crate) async fn pump(
         while let Ok(d) = conn.read_datagram().await {
             if d.len() <= MAX_LOSSY_LEN {
                 on_lossy(d);
+            } else {
+                counters.inbound_dropped.fetch_add(1, Ordering::Relaxed);
             }
         }
     };

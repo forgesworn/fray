@@ -2,13 +2,15 @@
 //! probe.
 //!
 //! ```text
-//! fray-netlab baseline [--seconds N] [--only P0,P1,...]
+//! fray-netlab baseline [--seconds N] [--only P0,P1,...] [--lossy-queue-bytes N]
 //! fray-netlab run [--profile NAME] [--seconds N] [--rooms N] [--clients N]
 //!                 [--sleep-ms N] [--down-bytes N] [--down-hz N]
 //!                 [--up-bytes N] [--up-hz N] [--loss F] [--delay-ms N]
+//!                 [--lossy-queue-bytes N]
 //! fray-netlab host [--port N] [--down-bytes N] [--down-hz N] [--sleep-ms N] [--seconds N]
+//!                  [--lossy-queue-bytes N]
 //! fray-netlab probe --addr HOST:PORT --token HEX [--seconds N] [--up-bytes N]
-//!                   [--up-hz N] [--sleep-ms N]
+//!                   [--up-hz N] [--sleep-ms N] [--lossy-queue-bytes N]
 //! ```
 
 use std::collections::HashMap;
@@ -86,8 +88,10 @@ fn print_json(v: &impl serde::Serialize) -> Result<(), String> {
 fn baseline(args: &Args) -> Result<(), String> {
     let seconds = args.or("seconds", 20.0)?;
     let only: Option<String> = args.get("only")?;
+    let queue: Option<usize> = args.get("lossy-queue-bytes")?;
     let mut results = Vec::new();
-    for s in baseline_scenarios(seconds) {
+    for mut s in baseline_scenarios(seconds) {
+        s.config.lossy_send_queue_bytes = queue;
         if let Some(only) = &only {
             if !only.split(',').any(|o| s.id.starts_with(o)) {
                 continue;
@@ -98,7 +102,12 @@ fn baseline(args: &Args) -> Result<(), String> {
         results.push(json!({"id": s.id, "shows": s.shows, "report": report}));
     }
     let cores = std::thread::available_parallelism().map_or(0, |n| n.get());
-    print_json(&json!({"cores": cores, "seconds": seconds, "scenarios": results}))
+    print_json(&json!({
+        "cores": cores,
+        "seconds": seconds,
+        "lossy_send_queue_bytes": queue,
+        "scenarios": results,
+    }))
 }
 
 fn run(args: &Args) -> Result<(), String> {
@@ -130,6 +139,7 @@ fn run(args: &Args) -> Result<(), String> {
         up_hz: args.or("up-hz", d.up_hz)?,
         seconds: args.or("seconds", d.seconds)?,
         loop_mode: LoopMode::Sleep(args.or("sleep-ms", 4)?),
+        lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
         profile,
         ..d
     };
@@ -143,6 +153,7 @@ fn host(args: &Args) -> Result<(), String> {
         down_hz: args.or("down-hz", 60)?,
         loop_mode: LoopMode::Sleep(args.or("sleep-ms", 4)?),
         seconds: args.get("seconds")?,
+        lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
     };
     let report = probe::remote_host(&cfg, |port, token| {
         println!("port: {port}");
@@ -164,6 +175,7 @@ fn remote_probe(args: &Args) -> Result<(), String> {
         up_hz: args.or("up-hz", 60)?,
         loop_mode: LoopMode::Sleep(args.or("sleep-ms", 4)?),
         seconds: args.or("seconds", 10.0)?,
+        lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
     };
     print_json(&probe::remote_probe(&dial, &cfg)?)
 }

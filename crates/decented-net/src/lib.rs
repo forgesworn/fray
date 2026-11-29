@@ -95,6 +95,65 @@ pub const MAX_LOSSY_LEN: usize = 1024;
 /// Most player seats in a room. A playing host occupies one seat.
 pub const MAX_PLAYERS: u8 = 8;
 
+/// A link's statistics, from [`HostHandle::link_stats`] and
+/// [`ClientHandle::link_stats`]. A snapshot taken when asked; each call reads
+/// the connection afresh.
+///
+/// The fields up to `lossy_received` come from QUIC's own bookkeeping for this
+/// connection. The last four are counted by Fray and are per connection: a
+/// peer that reconnects starts again at zero. Loss of messages on the way in,
+/// and jitter, are for the game to work out from its own sequence numbers;
+/// Fray does not number the game's messages.
+///
+/// New fields may be added, so build one only with `LinkStats::default()`.
+#[non_exhaustive]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct LinkStats {
+    /// Smoothed round trip, in microseconds.
+    pub rtt_us: u32,
+    /// The congestion window: how many bytes may be in flight now.
+    pub cwnd_bytes: u64,
+    /// Times congestion control has cut the window.
+    pub congestion_events: u64,
+    /// Packets this end has sent (path-probe packets included).
+    pub sent_packets: u64,
+    /// Packets this end sent and has judged lost. A packet judged lost late
+    /// may still have arrived, so this can run a little above the true loss.
+    pub lost_packets: u64,
+    /// Bytes this end has sent in UDP datagrams, headers and all.
+    pub bytes_sent: u64,
+    /// Bytes this end has received in UDP datagrams, headers and all.
+    pub bytes_received: u64,
+    /// The path's current packet size, in bytes (at least 1,200 once the
+    /// connection is up).
+    pub mtu: u16,
+    /// The largest lossy message that fits a packet now, capped at
+    /// [`MAX_LOSSY_LEN`]. Information only: the limit that
+    /// [`HostHandle::send_lossy`] and [`ClientHandle::send_lossy`] enforce is
+    /// [`MAX_LOSSY_LEN`], whatever this says.
+    pub max_lossy_len: u16,
+    /// Lossy messages this end has put on the wire. A message dropped from the
+    /// send queue (see `lossy_send_overflows`) is never counted here.
+    pub lossy_sent: u64,
+    /// Lossy messages that have arrived at this end, before Fray's inbound cap.
+    pub lossy_received: u64,
+    /// Bytes waiting in the lossy send queue now, each message counted as its
+    /// length plus 32 bytes (on a 64-bit target). Never above
+    /// [`NetConfig::lossy_send_queue_bytes`]; it reads that size when less than
+    /// one message's overhead is free.
+    pub lossy_send_queue_bytes: u32,
+    /// Sends that found the queue full, so that older messages were dropped to
+    /// make room. Approximate: it is judged from the free space just before
+    /// the send, and a send from another thread in between can shift it by one.
+    pub lossy_send_overflows: u64,
+    /// Lossy sends that were refused: over [`MAX_LOSSY_LEN`], or rejected by
+    /// the connection (for example once it has closed).
+    pub lossy_send_refused: u64,
+    /// Lossy messages dropped on arrival: over [`MAX_LOSSY_LEN`], or over the
+    /// cap on messages waiting for `poll` (the newest is dropped).
+    pub lossy_inbound_dropped: u64,
+}
+
 /// A bound on reliable messages waiting for the app to `poll`: at most
 /// `messages` of them and `bytes` of payload. One more of either disconnects
 /// the sender (it is flooding, or the app has stalled). Both must be non-zero.
@@ -116,6 +175,9 @@ pub(crate) struct ReliableLimits {
     pub inbound: QueueBound,
     /// Reliable bytes queued to send before the link is closed as too slow.
     pub outbound_bytes: usize,
+    /// The lossy send queue's size. The transport applies it; the link reads
+    /// it to report how full the queue is.
+    pub lossy_send_queue_bytes: usize,
 }
 
 /// Everything the transport needs to know about this install.
@@ -250,6 +312,20 @@ pub struct NetConfig {
     /// peer is not reading). Default 1 MiB; at least `max_reliable_len` and
     /// non-zero (checked where the config is first used).
     pub outbound_queue_bytes: usize,
+    /// How many bytes of lossy messages may wait in this end's send queue
+    /// before the oldest are dropped to make room for the newest. Allowed
+    /// range 2,048 ..= 1 MiB; default 256 KiB. Each waiting message counts as
+    /// its length plus 32 bytes (on a 64-bit target), and the queue is sent
+    /// oldest first, so at the default a game that sends faster than the link
+    /// carries can leave state seconds old at the front. For state that only
+    /// matters when fresh, give room for about two of the game's largest lossy
+    /// messages: with 1,000-byte snapshots, 3,072. At 2,048 there is room for
+    /// one full-size message. Nothing on the wire changes and
+    /// each end sets its own. Checked where the config is first used, like
+    /// the idle-timeout pair. A host opened on a [`Listener`] uses the
+    /// listener's value ([`ListenerConfig::lossy_send_queue_bytes`]), one for
+    /// every room.
+    pub lossy_send_queue_bytes: usize,
     /// Tests only: whether the hooked LAN endpoint treats loopback sources as
     /// local (always so outside tests: loopback is this device).
     #[cfg(test)]
@@ -289,6 +365,7 @@ impl NetConfig {
                 bytes: client::MAX_QUEUED_RELIABLE * MAX_RELIABLE_LEN,
             },
             outbound_queue_bytes: quic::MAX_OUTBOUND_QUEUE_BYTES,
+            lossy_send_queue_bytes: quic::DEFAULT_LOSSY_SEND_QUEUE_BYTES,
             #[cfg(test)]
             lan_allow_loopback: true,
         }
@@ -297,7 +374,8 @@ impl NetConfig {
     /// The checked idle-timeout / keep-alive pair: both non-zero and
     /// `keep_alive < idle_timeout`. Checked where the config is first used.
     pub(crate) fn liveness(&self) -> Result<quic::Liveness, String> {
-        quic::Liveness::new(self.idle_timeout, self.keep_alive)
+        quic::Liveness::new(self.idle_timeout, self.keep_alive)?
+            .with_lossy_send_queue(self.lossy_send_queue_bytes)
     }
 
     /// The reliable limits: the cap in range, no zero bound, and every byte
@@ -364,6 +442,7 @@ impl NetConfig {
             max_len: self.max_reliable_len,
             inbound: self.host_inbound,
             outbound_bytes: self.outbound_queue_bytes,
+            lossy_send_queue_bytes: self.lossy_send_queue_bytes,
         }
     }
 
@@ -373,6 +452,7 @@ impl NetConfig {
             max_len: self.max_reliable_len,
             inbound: self.client_inbound,
             outbound_bytes: self.outbound_queue_bytes,
+            lossy_send_queue_bytes: self.lossy_send_queue_bytes,
         }
     }
 
