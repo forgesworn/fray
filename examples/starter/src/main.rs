@@ -155,6 +155,9 @@ fn run_host(o: &Options) -> Result<(), String> {
     let mut next_state = started;
     let mut next_report = started + Duration::from_secs(1);
     let mut ever_joined = false;
+    // A dedicated host has no display to pace it: it waits for the next event
+    // or the end of the frame, whichever comes first, so it answers at once.
+    let waiter = session.handle().waiter();
     let result = loop {
         let now = Instant::now();
         let mut failed = None;
@@ -201,7 +204,11 @@ fn run_host(o: &Options) -> Result<(), String> {
             println!("Everyone has left; closing the room.");
             break Ok(());
         }
-        std::thread::sleep(FRAME);
+        if o.dedicated {
+            waiter.wait(FRAME);
+        } else {
+            std::thread::sleep(FRAME);
+        }
     };
     session.shutdown();
     result

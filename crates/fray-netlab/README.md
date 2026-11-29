@@ -25,7 +25,8 @@ shaper and probe are std threads and std UDP sockets.
 # One run, one JSON line. Profiles: clean lan wifi mobile_mild mobile capped.
 cargo run -p fray-netlab --release -- run --profile capped --seconds 10
 
-# The baseline scenarios (P0, P1, P2, P5, P6), 20 s each, one JSON object.
+# The baseline scenarios (P0, P0-wait, P1, P2, P5, P6), 20 s each, one JSON
+# object. `--only` matches ids by prefix, so `--only P0` runs P0-wait too.
 cargo run -p fray-netlab --release -- baseline
 cargo run -p fray-netlab --release -- baseline --only P0,P2 --seconds 5
 
@@ -35,19 +36,26 @@ cargo run -p fray-netlab --release -- host --port 47800
 cargo run -p fray-netlab --release -- probe --addr <host address>:47800 --token <token> --seconds 30
 ```
 
-`run` also takes `--rooms`, `--clients`, `--sleep-ms`, `--down-bytes`,
+`run` also takes `--rooms`, `--clients`, `--sleep-ms` or `--wait-ms`, `--down-bytes`,
 `--down-hz`, `--up-bytes`, `--up-hz`, `--loss`, `--delay-ms` and
 `--lossy-queue-bytes` (every end's `NetConfig::lossy_send_queue_bytes`; also on
 `baseline`, `host` and `probe`). Defaults are
 shooter-shaped: 1,000 bytes down and 100 bytes up, 60 a second each way, loops
 that sleep 4 ms.
 
+`--wait-ms N` (on `run`, `host` and `probe`; P0-wait in the baseline) makes every
+end block in Fray's `EventWaiter::wait` for at most N ms in place of sleeping, so
+a pass starts as soon as an event is ready. The report's `loop_mode` says which
+(`sleep` or `wait`) and `loop_ms` gives the sleep or the timeout. In wait mode a
+pass follows each arrival, so `age_us` is sampled mostly just after one and reads
+lower than in sleep mode; compare delays between the two, not ages.
+
 Loop pacing: every end of an in-process run starts at the same instant, and two
 loops with the same sleep then stay in step, so a datagram would always wait
 nearly a whole sleep for the other end's next pass. To keep the ends out of step
 the host's sleeps are 2% short and each client's are 1% to 4% long (fixed for
-the run, from the seed). The remote mode, where the ends are on different
-machines, sleeps exactly as asked. Sends are scheduled from deadlines, so the
+the run, from the seed). Waits are not skewed. The remote mode, where the ends
+are on different machines, sleeps exactly as asked. Sends are scheduled from deadlines, so the
 rate does not drift with the sleep.
 
 `cargo test -p fray-netlab --locked` runs the shaper's own tests and the probe's

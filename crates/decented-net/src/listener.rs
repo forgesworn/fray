@@ -193,6 +193,11 @@ impl ListenerShared {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
     }
 
+    /// The listener is shutting down: set before it retires any room.
+    pub(crate) fn is_shutting_down(&self) -> bool {
+        self.lock().closed
+    }
+
     /// Register `tag`'s protocol on the endpoint if it is new.
     fn ensure_app<'a>(&self, st: &'a mut State, tag: &str) -> Result<&'a mut App, String> {
         if st.app(tag).is_none() {
@@ -481,6 +486,7 @@ impl Listener {
                     } else {
                         shared.emit(HostEvent::Failed { reason });
                     }
+                    shared.close_waiters();
                 },
             );
         }
@@ -815,6 +821,7 @@ async fn run_listener(
         room.close_all(close::HOST_SHUTDOWN, b"host left");
         // Once: a room whose task already said so does not say it twice.
         room.tell_listener_closed();
+        room.close_waiters();
     }
     endpoint.close(close::HOST_SHUTDOWN.into(), b"host left");
     if let Some(ep) = &online_ep {

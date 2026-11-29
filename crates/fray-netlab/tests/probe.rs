@@ -3,7 +3,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
-use fray_netlab::probe::{self, ProbeConfig, Report};
+use fray_netlab::probe::{self, LoopMode, ProbeConfig, Report};
 use fray_netlab::shaper::{DirProfile, Profile};
 
 static SERIAL: Mutex<()> = Mutex::new(());
@@ -146,4 +146,36 @@ fn rooms_on_one_listener_all_deliver() {
     assert_eq!(r.clients, 4);
     assert!(r.down.delivered_share > 0.99, "{:?}", r.down);
     assert!(r.up.delivered_share > 0.99, "{:?}", r.up);
+}
+
+/// Both ends wait for an event (timeout 4 ms) in place of sleeping 4 ms: a
+/// datagram is handed to the game as soon as it arrives, not at the next pass.
+/// (If this ever fails, report the numbers; do not tune it.)
+#[test]
+fn wait_mode_on_a_clean_link_puts_one_way_p50_under_1_5ms_and_p99_under_3ms() {
+    let _g = serial();
+    let r = run(&ProbeConfig {
+        label: "wait".into(),
+        seconds: 6.0,
+        loop_mode: LoopMode::Wait(4),
+        ..ProbeConfig::default()
+    });
+    assert_eq!(r.loop_mode, "wait");
+    for (name, d) in [("down", &r.down), ("up", &r.up)] {
+        assert!(
+            d.delivered_share > 0.99,
+            "{name}: delivered {:.4}",
+            d.delivered_share
+        );
+        assert!(
+            d.delay_us.p50 < 1_500,
+            "{name}: one-way p50 {} us",
+            d.delay_us.p50
+        );
+        assert!(
+            d.delay_us.p99 < 3_000,
+            "{name}: one-way p99 {} us",
+            d.delay_us.p99
+        );
+    }
 }

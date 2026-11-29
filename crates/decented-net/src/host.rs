@@ -17,6 +17,7 @@ use crate::rendezvous::{open_offer, seal_answer, Answer, Candidate, KIND_JOIN_OF
 use crate::room::{
     derive_days, derive_invite_days, utc_today, InviteId, RoomSecrets, ROOM_TAG_LETTER,
 };
+use crate::wait::{CloseOnDrop, EventSignal, EventWaiter};
 use crate::{
     Admission, HostEvent, Identity, LeaveReason, NetConfig, PathKind, PeerId, RoomInfo,
     MAX_PLAYERS, NET_PROTOCOL_VERSION,
@@ -151,6 +152,9 @@ pub(crate) struct Shared {
     /// The room's listener has told its handle that it closed the room
     /// (once; see [`Shared::tell_listener_closed`]).
     listener_closed: AtomicBool,
+    /// Held while [`Shared::tell_listener_closed`] says so, so that a second
+    /// caller returns only once the first one's `Failed` is queued.
+    telling_listener_closed: Mutex<()>,
     /// The current room code ([`HostHandle::rotate_code`] changes it). Lock
     /// this before `tokens` when holding both.
     code: Mutex<String>,
@@ -158,7 +162,13 @@ pub(crate) struct Shared {
     announced: Mutex<Vec<Candidate>>,
     /// The listener this room shares, if any, and the room's id on it.
     pub(crate) seat: Option<crate::listener::Seat>,
+    /// The room's event queue. Every send on it goes through `signal`
+    /// ([`EventSignal::push`]), so a thread in [`EventWaiter::wait`] cannot
+    /// miss an event.
     ev_tx: Mutex<mpsc::Sender<Queued<HostEvent>>>,
+    /// The count of queued events and the condition variable behind
+    /// [`HostHandle::waiter`].
+    signal: Arc<EventSignal>,
     relays_up: AtomicUsize,
     relays_total: AtomicUsize,
     /// The LAN endpoint's address (the only endpoint's, without a LAN hook).
@@ -235,7 +245,8 @@ impl Shared {
     }
     fn emit_at(&self, ev: HostEvent, generation: u64) {
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((ev, None, generation, None));
+            self.signal
+                .push(|| tx.send((ev, None, generation, None)).is_ok());
         }
     }
     fn emit_registered(&self, peer: PeerId, generation: u64, ev: HostEvent) -> bool {
@@ -250,12 +261,9 @@ impl Shared {
             return false;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((
-                ev,
-                None,
-                generation,
-                Some(PeerEventFence::new(&peers[&peer])),
-            ));
+            let fence = PeerEventFence::new(&peers[&peer]);
+            self.signal
+                .push(|| tx.send((ev, None, generation, Some(fence))).is_ok());
         }
         true
     }
@@ -289,12 +297,13 @@ impl Shared {
             return Emitted::Full;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((
+            let item = (
                 ev,
                 Some((Arc::clone(counter), len)),
                 generation,
                 Some(PeerEventFence::new(&peers[&peer])),
-            ));
+            );
+            self.signal.push(|| tx.send(item).is_ok());
         }
         Emitted::Queued
     }
@@ -374,6 +383,13 @@ impl Shared {
     /// The room's listener closed it, not its own handle: say so once, so a
     /// game or status page polling the handle learns the room is gone ([`HostEvent::Failed`]).
     pub(crate) fn tell_listener_closed(&self) {
+        // The room's task and the listener can both get here: whichever comes
+        // second waits until the `Failed` is queued, as each closes the
+        // waiters ([`Shared::close_waiters`]) next.
+        let _telling = self
+            .telling_listener_closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.listener_closed.swap(true, Ordering::AcqRel) {
             self.emit(HostEvent::Failed {
                 reason: LISTENER_SHUTDOWN_REASON.into(),
@@ -381,21 +397,44 @@ impl Shared {
         }
     }
 
+    /// The room has ended and its last event is queued: wake its waiters,
+    /// which read as closed from here ([`EventWaiter::is_closed`]). Called
+    /// after the final `Failed`, never before, so a thread that sees the
+    /// waiter closed and then drains `poll` finds it.
+    pub(crate) fn close_waiters(&self) {
+        self.signal.close();
+    }
+
     /// A start-up event (`Ready`, or a failure before the room is up). A room
     /// on a listener that has been retired since (its listener shut down, or
     /// its handle did) says nothing more: the handle has already heard
     /// `Failed`, or asked for the close. Checked under the peer lock, as
     /// [`Shared::retire`] sets the flag, so nothing slips between the two.
-    /// A room of its own always emits, as before.
-    fn emit_start(&self, ev: HostEvent) {
+    /// A room of its own always emits, as before. True if it emitted.
+    fn emit_start(&self, ev: HostEvent) -> bool {
         if self.seat.is_some() {
             let _held = self.peers.lock();
             if self.is_retired() {
-                return;
+                return false;
             }
             self.emit(ev);
         } else {
             self.emit(ev);
+        }
+        true
+    }
+
+    /// A room on a listener, retired while it was still starting: if the
+    /// listener is shutting down (or gone), queue its `Failed` now, before
+    /// the room's waiters close, rather than leave it to the listener a
+    /// moment later. Told once, whichever side comes first.
+    fn tell_if_listener_closing(&self) {
+        let closing = self
+            .seat
+            .as_ref()
+            .is_some_and(|seat| seat.listener().is_none_or(|l| l.is_shutting_down()));
+        if closing {
+            self.tell_listener_closed();
         }
     }
 
@@ -406,11 +445,16 @@ impl Shared {
             if seat.listener().is_none() {
                 self.retire();
                 self.tell_listener_closed();
+                self.close_waiters();
                 return;
             }
         }
-        self.emit_start(HostEvent::Failed { reason });
+        let told = self.emit_start(HostEvent::Failed { reason });
         self.retire();
+        if !told {
+            self.tell_if_listener_closing();
+        }
+        self.close_waiters();
     }
 
     /// The current room code.
@@ -714,10 +758,12 @@ where
         next_peer,
         retired: AtomicBool::new(false),
         listener_closed: AtomicBool::new(false),
+        telling_listener_closed: Mutex::new(()),
         code: Mutex::new(code.clone()),
         announced: Mutex::new(Vec::new()),
         seat,
         ev_tx: Mutex::new(ev_tx),
+        signal: EventSignal::new(),
         relays_up: AtomicUsize::new(0),
         relays_total: AtomicUsize::new(relays_total),
         local_addr: Mutex::new(None),
@@ -740,8 +786,13 @@ where
         cmd_rx,
     );
     let s = Arc::clone(&shared);
+    let closer = CloseOnDrop(Arc::clone(&shared.signal));
     crate::runtime().spawn(async move {
         use futures_util::FutureExt;
+        // However the room's task ends, its waiters wake (a room that ends on
+        // its own closes them after its last event, and a virtual host's
+        // task does not retire the room).
+        let _closer = closer;
         // Backstop: nothing a peer sends should panic the host task, but if it
         // ever does, tell everyone the host is gone instead of leaving them
         // connected to a room that no longer answers.
@@ -757,6 +808,7 @@ where
             s.emit(HostEvent::Failed {
                 reason: "internal error".into(),
             });
+            s.close_waiters();
         }
     });
     HostHandle {
@@ -771,6 +823,10 @@ where
 impl HostHandle {
     /// Whether the room has ended: shut down, closed by its listener, or its
     /// task failed. Nobody is seated in a closed room and it never recovers.
+    ///
+    /// A virtual-link host ([`crate::host_virtual`]) reports its end by its
+    /// [`HostEvent::Failed`] event only: stop its loop on that event, not on
+    /// this.
     pub fn is_closed(&self) -> bool {
         self.shared.is_retired()
     }
@@ -1189,7 +1245,8 @@ impl HostHandle {
     pub fn poll(&self) -> Option<HostEvent> {
         let receiver = self.events.lock().ok()?;
         loop {
-            let (ev, counter, generation, session_live) = receiver.try_recv().ok()?;
+            let (ev, counter, generation, session_live) =
+                self.shared.signal.pop(|| receiver.try_recv().ok())?;
             if let Some((c, len)) = counter {
                 c.release(len);
             }
@@ -1376,7 +1433,17 @@ impl HostHandle {
         self.shutdown_inner(Duration::from_millis(1000));
     }
 
+    /// Something to block a thread on until this room has an event for
+    /// [`HostHandle::poll`]: see [`EventWaiter::wait`]. For a dedicated host
+    /// or a game's network thread; a game paced by its display polls once a
+    /// frame instead.
+    pub fn waiter(&self) -> EventWaiter {
+        EventWaiter::new(&self.shared.signal)
+    }
+
     fn shutdown_inner(&self, wait: Duration) {
+        // Wake the room's waiters now, not after the close has flushed.
+        self.shared.signal.close();
         if self.shut.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -1402,6 +1469,8 @@ impl HostHandle {
 impl Drop for HostHandle {
     fn drop(&mut self) {
         self.shutdown_inner(Duration::from_millis(200));
+        // The queue goes with the handle: a waiter left behind has nothing to wait for.
+        self.shared.signal.detach();
     }
 }
 
@@ -1597,6 +1666,9 @@ impl HostTask {
         if self.shared.seat.is_some() && self.shared.is_retired() {
             // Closed while starting (the listener went, or the handle did):
             // no `Ready`, and the loop below would only close what is closed.
+            // The listener's `Failed` goes first, so it is queued before the
+            // task's end closes the waiters.
+            self.shared.tell_if_listener_closing();
             return;
         }
         self.shared.emit_start(HostEvent::Ready {
@@ -1791,6 +1863,7 @@ impl HostTask {
         if by_listener {
             self.shared.tell_listener_closed();
         }
+        self.shared.close_waiters();
         if let Some(ep) = &endpoint {
             ep.close(close::HOST_SHUTDOWN.into(), b"host left");
         }

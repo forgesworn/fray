@@ -4,13 +4,14 @@
 //! ```text
 //! fray-netlab baseline [--seconds N] [--only P0,P1,...] [--lossy-queue-bytes N]
 //! fray-netlab run [--profile NAME] [--seconds N] [--rooms N] [--clients N]
-//!                 [--sleep-ms N] [--down-bytes N] [--down-hz N]
+//!                 [--sleep-ms N | --wait-ms N] [--down-bytes N] [--down-hz N]
 //!                 [--up-bytes N] [--up-hz N] [--loss F] [--delay-ms N]
 //!                 [--lossy-queue-bytes N]
-//! fray-netlab host [--port N] [--down-bytes N] [--down-hz N] [--sleep-ms N] [--seconds N]
+//! fray-netlab host [--port N] [--down-bytes N] [--down-hz N] [--sleep-ms N | --wait-ms N]
+//!                  [--seconds N]
 //!                  [--lossy-queue-bytes N]
 //! fray-netlab probe --addr HOST:PORT --token HEX [--seconds N] [--up-bytes N]
-//!                   [--up-hz N] [--sleep-ms N] [--lossy-queue-bytes N]
+//!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
 //! ```
 
 use std::collections::HashMap;
@@ -54,6 +55,16 @@ impl Args {
 
     fn or<T: FromStr>(&self, name: &str, default: T) -> Result<T, String> {
         Ok(self.get(name)?.unwrap_or(default))
+    }
+
+    /// `--wait-ms N` waits for an event for at most N ms after each pass;
+    /// otherwise each pass sleeps `--sleep-ms` (default 4).
+    fn loop_mode(&self) -> Result<LoopMode, String> {
+        match (self.get("wait-ms")?, self.get("sleep-ms")?) {
+            (Some(_), Some(_)) => Err("give --sleep-ms or --wait-ms, not both".into()),
+            (Some(ms), None) => Ok(LoopMode::Wait(ms)),
+            (None, ms) => Ok(LoopMode::Sleep(ms.unwrap_or(4))),
+        }
     }
 }
 
@@ -138,7 +149,7 @@ fn run(args: &Args) -> Result<(), String> {
         up_bytes: args.or("up-bytes", d.up_bytes)?,
         up_hz: args.or("up-hz", d.up_hz)?,
         seconds: args.or("seconds", d.seconds)?,
-        loop_mode: LoopMode::Sleep(args.or("sleep-ms", 4)?),
+        loop_mode: args.loop_mode()?,
         lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
         profile,
         ..d
@@ -151,7 +162,7 @@ fn host(args: &Args) -> Result<(), String> {
         port: args.or("port", 0)?,
         down_bytes: args.or("down-bytes", 1000)?,
         down_hz: args.or("down-hz", 60)?,
-        loop_mode: LoopMode::Sleep(args.or("sleep-ms", 4)?),
+        loop_mode: args.loop_mode()?,
         seconds: args.get("seconds")?,
         lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
     };
@@ -173,7 +184,7 @@ fn remote_probe(args: &Args) -> Result<(), String> {
     let cfg = RemoteProbeConfig {
         up_bytes: args.or("up-bytes", 100)?,
         up_hz: args.or("up-hz", 60)?,
-        loop_mode: LoopMode::Sleep(args.or("sleep-ms", 4)?),
+        loop_mode: args.loop_mode()?,
         seconds: args.or("seconds", 10.0)?,
         lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
     };
