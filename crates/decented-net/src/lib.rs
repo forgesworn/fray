@@ -341,15 +341,23 @@ pub struct NetConfig {
     /// Allowed range 2 ..= 255 (the room size travels as one byte in the LAN
     /// beacon); default [`MAX_PLAYERS`] (8), so a game that does not set it
     /// sees no change. A room of more than 8 seats can never be protected by
-    /// host migration: [`HostHandle::pin_session`] and [`resume_host`] refuse
-    /// it ("a room of more than 8 players cannot be protected by host
-    /// migration"). A room on virtual links ([`host_virtual`])
-    /// holds at most 32 seats whatever this says. A larger room costs the
-    /// host upload in proportion (one 1,000-byte datagram to each of N players
-    /// 60 times a second is N x 480 kbit/s) and memory for each seat; joins by
-    /// room code or invite stay limited to 16 new sessions in 10 seconds.
-    /// Read by hosts only. Checked where the config is first used, like the
-    /// idle-timeout pair.
+    /// host migration: [`HostHandle::pin_session`] refuses it ("a room of more
+    /// than 8 players cannot be protected by host migration"), and so does
+    /// [`resume_host`] for the room it is asked to open. The refusal comes at
+    /// `pin_session`, after the session has been armed with a standby and the
+    /// ordinary players have been drained for the pin, and a successor of 8
+    /// seats can still resume such a session: a game must not offer a
+    /// migration descriptor for a room of more than 8 seats. A room on virtual
+    /// links ([`host_virtual`]) holds at most 32 seats whatever this says. A
+    /// larger room costs the host upload in proportion (one 1,000-byte
+    /// datagram to each of N players 60 times a second is N x 480 kbit/s) and
+    /// memory for each seat (about 3 MiB for a Fray client that floods or stops
+    /// reading, and far more for a hostile client, since Fray does not yet cap
+    /// QUIC's stream and window settings; see the getting-started guide); joins
+    /// by room code or invite stay limited to 16 new sessions in 10 seconds.
+    /// Read by hosts; an out-of-range value also fails a client's join, as
+    /// other invalid settings do. Checked where the config is first used, like
+    /// the idle-timeout pair.
     pub max_room_players: u8,
     /// Tests only: whether the hooked LAN endpoint treats loopback sources as
     /// local (always so outside tests: loopback is this device).
@@ -593,7 +601,9 @@ pub fn host_standby(
 /// host() still generates a fresh code. Known roster links may authenticate
 /// while gameplay admission remains closed; the runner requires ResumeProof.
 /// `room` is clamped as [`host`] clamps it, and a room of more than
-/// [`MAX_PLAYERS`] seats is refused: host migration does not protect it.
+/// [`MAX_PLAYERS`] seats is refused: host migration does not protect it. The
+/// check is on this room only, not on the one it replaces (see
+/// [`NetConfig::max_room_players`]).
 pub fn resume_host(
     cfg: &NetConfig,
     id: &Identity,

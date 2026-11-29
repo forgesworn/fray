@@ -923,6 +923,9 @@ impl HostHandle {
     ///
     /// A room of more than [`MAX_PLAYERS`] seats ([`NetConfig::max_room_players`])
     /// is refused, whatever the descriptor: host migration does not protect it.
+    /// The refusal comes here, after the session has been armed with a standby
+    /// and the ordinary players have been drained for the pin; nothing earlier
+    /// checks the size of the original room.
     pub fn pin_session(&self, descriptor: crate::migration::Descriptor) -> Result<(), String> {
         self.shared.check_armable()?;
         if self.shared.seat.is_some() {

@@ -188,6 +188,34 @@ fn sixteen_clients_join_a_dedicated_host_and_exchange_lossy_messages() {
     }
 }
 
+/// A room of twelve seats opened on a `Listener` (the likeliest first home of
+/// a large room) seats twelve clients and refuses the thirteenth as full.
+#[test]
+fn a_twelve_seat_room_on_a_listener_seats_twelve_and_refuses_the_thirteenth() {
+    const N: usize = 12;
+    let c = dedicated(N as u8);
+    let l = Listener::bind(ListenerConfig {
+        stun: Vec::new(),
+        upnp: false,
+        ..ListenerConfig::new()
+    })
+    .unwrap();
+    let addr = std::net::SocketAddr::new(
+        std::net::Ipv4Addr::LOCALHOST.into(),
+        l.local_addr().expect("bound").port(),
+    );
+    let h = l.host(&c, &Identity::ephemeral(), room(N as u8));
+    wait_ready(&h);
+    let (clients, _) = join_n(&c, &h, addr, N);
+    assert_next_is_refused_full(&c, &h, addr);
+    assert_eq!(h.peer_count(), N);
+    h.shutdown();
+    for client in clients {
+        client.shutdown();
+    }
+    l.shutdown();
+}
+
 /// A migration descriptor for room `h`, as the original `host` with the
 /// consenting `standby` and one player.
 fn descriptor_for(
