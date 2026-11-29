@@ -1,6 +1,6 @@
 # Fray
 
-> Poll-driven Rust transport and session state machines for small realtime multiplayer games. The current wire supports up to eight player seats.
+> Poll-driven Rust transport and session state machines for small realtime multiplayer games. Rooms hold up to eight player seats by default; a host can opt in to up to 255 (`NetConfig::max_room_players`), with no host migration above eight.
 
 ## Documentation
 

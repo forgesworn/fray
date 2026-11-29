@@ -3,6 +3,7 @@
 //! A development tool, not published. It uses Fray's public API only and
 //! changes no behaviour of Fray. See the crate's README.
 
+pub mod capacity;
 pub mod probe;
 pub mod shaper;
 

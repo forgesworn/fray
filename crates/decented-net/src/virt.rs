@@ -141,6 +141,9 @@ pub fn virtual_pair(a_label: &str, b_label: &str, capacity: usize) -> (VirtualLi
 /// range can get as far as the welcome, so it carries only the key. With
 /// [`NetConfig::virtual_door_key`] on, that key is this handle's own door key
 /// ([`HostHandle::door_key`]), not the runtime key.
+///
+/// The host holds at most 32 links at once, so the room is clamped to at
+/// most 32 seats, whatever [`NetConfig::max_room_players`] allows.
 pub fn host_virtual(
     cfg: &NetConfig,
     id: &Identity,
@@ -153,6 +156,7 @@ pub fn host_virtual(
     start_host_with(
         &id,
         room,
+        cfg.max_room_players.min(MAX_LINKS as u8),
         cfg.host_has_player,
         0,
         Some(PathKind::Virtual),

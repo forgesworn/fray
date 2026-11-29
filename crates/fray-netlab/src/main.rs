@@ -6,7 +6,10 @@
 //! fray-netlab run [--profile NAME] [--seconds N] [--rooms N] [--clients N]
 //!                 [--sleep-ms N | --wait-ms N] [--down-bytes N] [--down-hz N]
 //!                 [--up-bytes N] [--up-hz N] [--loss F] [--delay-ms N]
-//!                 [--lossy-queue-bytes N]
+//!                 [--lossy-queue-bytes N] [--stats-every-ms N]
+//! fray-netlab capacity [--sizes 8,16,32,64,128] [--modes sleep,wait] [--ms N]
+//!                      [--seconds N] [--down-bytes N] [--down-hz N] [--up-bytes N]
+//!                      [--up-hz N] [--join-timeout-s N] [--stats-every-ms N]
 //! fray-netlab host [--port N] [--down-bytes N] [--down-hz N] [--sleep-ms N | --wait-ms N]
 //!                  [--seconds N]
 //!                  [--lossy-queue-bytes N]
@@ -19,6 +22,7 @@ use std::process::ExitCode;
 use std::str::FromStr;
 
 use fray_netlab::baseline_scenarios;
+use fray_netlab::capacity::{self, CapacityConfig, HostArgs};
 use fray_netlab::probe::{self, Dial, LoopMode, ProbeConfig, RemoteHostConfig, RemoteProbeConfig};
 use fray_netlab::shaper::{DirProfile, Profile, PROFILE_NAMES};
 use serde_json::json;
@@ -68,7 +72,7 @@ impl Args {
     }
 }
 
-const USAGE: &str = "usage: fray-netlab baseline | run | host | probe  (see the README)";
+const USAGE: &str = "usage: fray-netlab baseline | run | capacity | host | probe  (see the README)";
 
 fn main() -> ExitCode {
     match real_main() {
@@ -85,6 +89,9 @@ fn real_main() -> Result<(), String> {
     match args.command.as_str() {
         "baseline" => baseline(&args),
         "run" => run(&args),
+        "capacity" => capacity_run(&args),
+        // The capacity run's host, started by `capacity` itself.
+        "capacity-host" => capacity_host(&args),
         "host" => host(&args),
         "probe" => remote_probe(&args),
         other => Err(format!("unknown command {other}")),
@@ -151,10 +158,74 @@ fn run(args: &Args) -> Result<(), String> {
         seconds: args.or("seconds", d.seconds)?,
         loop_mode: args.loop_mode()?,
         lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
+        link_stats_every_ms: args.or("stats-every-ms", d.link_stats_every_ms)?,
         profile,
         ..d
     };
     print_json(&probe::run(&cfg)?)
+}
+
+/// A list of values, comma-separated.
+fn list<T: FromStr>(name: &str, v: &str) -> Result<Vec<T>, String> {
+    v.split(',')
+        .map(|s| {
+            s.trim()
+                .parse()
+                .map_err(|_| format!("--{name}: cannot read {s:?}"))
+        })
+        .collect()
+}
+
+fn mode_named(name: &str, ms: u64) -> Result<LoopMode, String> {
+    match name {
+        "sleep" => Ok(LoopMode::Sleep(ms)),
+        "wait" => Ok(LoopMode::Wait(ms)),
+        other => Err(format!("unknown loop mode {other:?}; known: sleep, wait")),
+    }
+}
+
+fn capacity_run(args: &Args) -> Result<(), String> {
+    let d = CapacityConfig::default();
+    let ms = args.or("ms", 4)?;
+    let modes: Vec<LoopMode> = match args.get::<String>("modes")? {
+        Some(v) => v
+            .split(',')
+            .map(|m| mode_named(m.trim(), ms))
+            .collect::<Result<_, _>>()?,
+        None => vec![LoopMode::Sleep(ms), LoopMode::Wait(ms)],
+    };
+    let cfg = CapacityConfig {
+        sizes: match args.get::<String>("sizes")? {
+            Some(v) => list("sizes", &v)?,
+            None => d.sizes.clone(),
+        },
+        modes,
+        seconds: args.or("seconds", d.seconds)?,
+        down_bytes: args.or("down-bytes", d.down_bytes)?,
+        down_hz: args.or("down-hz", d.down_hz)?,
+        up_bytes: args.or("up-bytes", d.up_bytes)?,
+        up_hz: args.or("up-hz", d.up_hz)?,
+        join_timeout: std::time::Duration::from_secs_f64(
+            args.or("join-timeout-s", d.join_timeout.as_secs_f64())?,
+        ),
+        link_stats_every_ms: args.or("stats-every-ms", d.link_stats_every_ms)?,
+        ..d
+    };
+    let exe = std::env::current_exe().map_err(|e| format!("cannot find this binary: {e}"))?;
+    print_json(&capacity::capacity(&exe, &cfg))
+}
+
+fn capacity_host(args: &Args) -> Result<(), String> {
+    let ms = args.or("ms", 4)?;
+    let mode: String = args.or("mode", "sleep".to_string())?;
+    capacity::host_child(&HostArgs {
+        clients: args.get("clients")?.ok_or("--clients is required")?,
+        mode: mode_named(&mode, ms)?,
+        seconds: args.or("seconds", 20.0)?,
+        down_bytes: args.or("down-bytes", 1000)?,
+        down_hz: args.or("down-hz", 60)?,
+        link_stats_every_ms: args.or("stats-every-ms", 1000)?,
+    })
 }
 
 fn host(args: &Args) -> Result<(), String> {

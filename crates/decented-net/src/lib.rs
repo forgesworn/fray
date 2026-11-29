@@ -94,8 +94,16 @@ pub(crate) const MAX_RELIABLE_LEN_CEILING: usize = 1024 * 1024;
 /// Largest lossy message `send_lossy` will carry (always fits a QUIC datagram
 /// at the minimum 1200-byte path MTU).
 pub const MAX_LOSSY_LEN: usize = 1024;
-/// Most player seats in a room. A playing host occupies one seat.
+/// The default room size ceiling ([`NetConfig::max_room_players`]) and the
+/// largest room host migration protects. A playing host occupies one seat.
 pub const MAX_PLAYERS: u8 = 8;
+/// The error every way of arming host migration returns for a room of more
+/// than [`MAX_PLAYERS`] seats.
+pub(crate) const ARM_REFUSAL: &str =
+    "a room of more than 8 players cannot be protected by host migration";
+/// The largest [`NetConfig::max_room_players`]: the room size travels as one
+/// byte in the LAN beacon.
+pub(crate) const MAX_ROOM_PLAYERS_CEILING: u8 = u8::MAX;
 
 /// A link's statistics, from [`HostHandle::link_stats`] and
 /// [`ClientHandle::link_stats`]. A snapshot taken when asked; each call reads
@@ -328,6 +336,21 @@ pub struct NetConfig {
     /// listener's value ([`ListenerConfig::lossy_send_queue_bytes`]), one for
     /// every room.
     pub lossy_send_queue_bytes: usize,
+    /// The largest room this install's hosts open, in seats, the host's own
+    /// seat included: [`RoomInfo::max_players`] is clamped to `2..=` this.
+    /// Allowed range 2 ..= 255 (the room size travels as one byte in the LAN
+    /// beacon); default [`MAX_PLAYERS`] (8), so a game that does not set it
+    /// sees no change. A room of more than 8 seats can never be protected by
+    /// host migration: [`HostHandle::pin_session`] and [`resume_host`] refuse
+    /// it ("a room of more than 8 players cannot be protected by host
+    /// migration"). A room on virtual links ([`host_virtual`])
+    /// holds at most 32 seats whatever this says. A larger room costs the
+    /// host upload in proportion (one 1,000-byte datagram to each of N players
+    /// 60 times a second is N x 480 kbit/s) and memory for each seat; joins by
+    /// room code or invite stay limited to 16 new sessions in 10 seconds.
+    /// Read by hosts only. Checked where the config is first used, like the
+    /// idle-timeout pair.
+    pub max_room_players: u8,
     /// Tests only: whether the hooked LAN endpoint treats loopback sources as
     /// local (always so outside tests: loopback is this device).
     #[cfg(test)]
@@ -368,6 +391,7 @@ impl NetConfig {
             },
             outbound_queue_bytes: quic::MAX_OUTBOUND_QUEUE_BYTES,
             lossy_send_queue_bytes: quic::DEFAULT_LOSSY_SEND_QUEUE_BYTES,
+            max_room_players: MAX_PLAYERS,
             #[cfg(test)]
             lan_allow_loopback: true,
         }
@@ -428,13 +452,25 @@ impl NetConfig {
         Ok(())
     }
 
+    /// The room size ceiling in range (2 ..= 255).
+    fn check_room_ceiling(&self) -> Result<(), String> {
+        let n = self.max_room_players;
+        if !(2..=MAX_ROOM_PLAYERS_CEILING).contains(&n) {
+            return Err(format!(
+                "max_room_players {n} is outside 2..={MAX_ROOM_PLAYERS_CEILING}"
+            ));
+        }
+        Ok(())
+    }
+
     /// Everything checked where the config is first used: the liveness pair,
-    /// the app's exporter label and the reliable limits.
+    /// the app's exporter label, the reliable limits and the room size ceiling.
     pub(crate) fn checked(&self) -> Result<quic::Liveness, String> {
         if let Some(label) = &self.app_binding_label {
             quic::check_app_label(label)?;
         }
         self.check_reliable_limits()?;
+        self.check_room_ceiling()?;
         self.liveness()
     }
 
@@ -556,6 +592,8 @@ pub fn host_standby(
 /// Resume exactly the signed promotion under the existing room code. Ordinary
 /// host() still generates a fresh code. Known roster links may authenticate
 /// while gameplay admission remains closed; the runner requires ResumeProof.
+/// `room` is clamped as [`host`] clamps it, and a room of more than
+/// [`MAX_PLAYERS`] seats is refused: host migration does not protect it.
 pub fn resume_host(
     cfg: &NetConfig,
     id: &Identity,
@@ -583,7 +621,9 @@ pub fn resume_host(
 #[derive(Clone, Debug)]
 pub struct RoomInfo {
     pub name: String,
-    /// Including the host. Clamped to `2..=MAX_PLAYERS`.
+    /// Including the host. Clamped to `2..=` [`NetConfig::max_room_players`]
+    /// (default [`MAX_PLAYERS`], 8; at most 32 on virtual links). A room of
+    /// more than [`MAX_PLAYERS`] seats cannot be armed for host migration.
     pub max_players: u8,
 }
 
