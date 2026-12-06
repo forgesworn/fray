@@ -9,11 +9,14 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use nostr::{Keys, PublicKey};
 
+use crate::discovery::{PublicOpening, PublicRoom, Scope};
 use crate::lan::{Beacon, BeaconSender};
 use crate::nat::candidates::{gather, punch_targets};
 use crate::quic::{self, close, Ended, Inbound, Link};
 use crate::relay::{MultiRelay, RendezvousRelay, TagFilter};
-use crate::rendezvous::{open_offer, seal_answer, Answer, Candidate, KIND_JOIN_OFFER};
+use crate::rendezvous::{
+    open_offer, seal_answer, seal_public_answer, Answer, Candidate, KIND_JOIN_OFFER,
+};
 use crate::room::{
     derive_days, derive_invite_days, utc_today, InviteId, RoomSecrets, ROOM_TAG_LETTER,
 };
@@ -104,6 +107,7 @@ struct Tokens {
     /// From each listener-level invite while this room is its app's invite
     /// target ([`crate::Listener::add_invite`]); empty otherwise.
     keep_invites: Vec<(InviteId, [u8; 32])>,
+    public_room: Option<Arc<PublicRoom>>,
 }
 
 fn random_token() -> [u8; 32] {
@@ -137,6 +141,7 @@ pub(crate) struct Shared {
     /// Identity keys kicked from this room; refused for the room's life.
     denied: Mutex<HashSet<PublicKey>>,
     tokens: Mutex<Tokens>,
+    public_discovery_available: AtomicBool,
     /// The live invites' secrets (at most [`MAX_INVITES`]). The handle edits
     /// this; the host task derives the tags and tokens from it. Lock this
     /// before `tokens` when holding both.
@@ -342,9 +347,18 @@ impl Shared {
                             .chain(t.keep_invites.iter())
                             .map(|(id, token)| (Admission::Invite(*id), *token)),
                     )
+                    .chain(
+                        t.public_room
+                            .iter()
+                            .map(|room| (Admission::Invite(room.admission_id()), room.token)),
+                    )
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    fn public_room(&self) -> Option<Arc<PublicRoom>> {
+        self.tokens.lock().ok()?.public_room.clone()
     }
 
     /// Detach and optionally ban in the same lock order as final admission.
@@ -511,6 +525,8 @@ pub(crate) enum Cmd {
     SetOpen(bool),
     /// The set of live invites changed: derive, subscribe, install.
     InvitesChanged,
+    /// The public offer key has been added or revoked.
+    PublicDiscoveryChanged,
     /// The room code changed ([`HostHandle::rotate_code`]): derive, subscribe,
     /// install the new one.
     CodeChanged,
@@ -794,7 +810,9 @@ where
             code: Vec::new(),
             invites: Vec::new(),
             keep_invites: Vec::new(),
+            public_room: None,
         }),
+        public_discovery_available: AtomicBool::new(false),
         invites: Mutex::new(HashMap::new()),
         open: AtomicBool::new(pinned.is_none()),
         max_peers: max_players as usize - usize::from(host_has_player),
@@ -865,6 +883,67 @@ where
 }
 
 impl HostHandle {
+    /// List this room on its configured rendezvous relays. Call after `Ready`
+    /// with relay fallback disabled. The runtime identity becomes public.
+    /// Renewals run while the room is open and has seats. The returned key
+    /// identifies this public opening, even on a shared listener.
+    pub fn enable_public_discovery(&self, scope: Scope) -> Result<PublicOpening, String> {
+        if !self
+            .shared
+            .public_discovery_available
+            .load(Ordering::Acquire)
+            || self.shared.is_retired()
+        {
+            return Err("public discovery needs a ready relay host with fallback disabled".into());
+        }
+        if !scope.matches_app(&self.shared.app_tag) {
+            return Err("public discovery scope belongs to another Fray app tag".into());
+        }
+        let policy = self
+            .shared
+            .session_policy
+            .lock()
+            .map_err(|_| "host policy lock")?;
+        if policy.is_some() {
+            return Err("a pinned game session cannot open public discovery".into());
+        }
+        let mut tokens = self.shared.tokens.lock().map_err(|_| "host token lock")?;
+        if let Some(room) = &tokens.public_room {
+            return if room.scope == scope {
+                Ok(room.opening())
+            } else {
+                Err("disable the existing public listing before changing scope".into())
+            };
+        }
+        let room = Arc::new(PublicRoom::new(scope));
+        let opening = room.opening();
+        tokens.public_room = Some(room);
+        if self.cmd_tx.send(Cmd::PublicDiscoveryChanged).is_err() {
+            tokens.public_room = None;
+            return Err("host has stopped".into());
+        }
+        Ok(opening)
+    }
+
+    /// Revoke the public admission token immediately. Existing peers stay
+    /// seated. On a later enable the room gets a fresh offer key and token.
+    pub fn disable_public_discovery(&self) {
+        // The seat check holds this lock until registration completes.
+        let Ok(_peers) = self.shared.peers.lock() else {
+            return;
+        };
+        self.revoke_public_discovery();
+    }
+
+    // Called under the peer lock, including when pinning a game session.
+    fn revoke_public_discovery(&self) {
+        if let Ok(mut tokens) = self.shared.tokens.lock() {
+            if tokens.public_room.take().is_some() {
+                let _ = self.cmd_tx.send(Cmd::PublicDiscoveryChanged);
+            }
+        }
+    }
+
     /// Whether the room has ended: shut down, closed by its listener, or its
     /// task failed. Nobody is seated in a closed room and it never recovers.
     ///
@@ -984,6 +1063,7 @@ impl HostHandle {
         // before this sees the change and is closed; one after sees the pin.
         self.shared.generation_tx.send_replace(previous + 1);
         self.shared.open.store(false, Ordering::Relaxed);
+        self.revoke_public_discovery();
         let _ = self.cmd_tx.send(Cmd::SetOpen(false));
         Ok(())
     }
@@ -1537,13 +1617,16 @@ pub(crate) struct HostTask {
     pub(crate) fixed_day: Option<u64>,
 }
 
-/// Answered offers, keyed by `(session, offer signer)`.
+/// Answered offers. Private retries share an entry across the UTC day tags;
+/// public retries are scoped to the public opening that answered them.
 #[derive(Default)]
 struct Offers {
-    sessions: HashMap<(String, PublicKey), Answered>,
+    sessions: HashMap<OfferKey, Answered>,
     /// When recent new sessions were answered (rate limit).
     recent: std::collections::VecDeque<Instant>,
 }
+
+type OfferKey = (String, PublicKey, Option<PublicKey>);
 
 struct Answered {
     event: nostr::Event,
@@ -1702,18 +1785,26 @@ impl HostTask {
             self.sync_invites(&mut invite_rooms, day);
         }
         let mut secrets = all_rooms(&code_secrets, &invite_rooms);
-        let mut filter = offer_filter(&secrets);
+        let mut filter = self.offer_filter(&secrets);
         // Before an offer takes a relay queue slot it must open with one of
         // our current room keys; anything else is junk.
         let accept_keys: Arc<Mutex<Vec<RoomSecrets>>> = Arc::new(Mutex::new(secrets.clone()));
+        let mut offer_subscription_ready = false;
         if let Some(r) = &relay {
             let k = Arc::clone(&accept_keys);
+            let shared = Arc::clone(&self.shared);
             r.set_accept(Some(Arc::new(move |ev: &nostr::Event| {
+                if let Some(room) = shared
+                    .public_room()
+                    .filter(|room| is_public_offer(ev, room))
+                {
+                    return open_offer(&room.keys, ev, crate::unix_now()).is_ok();
+                }
                 let Ok(rooms) = k.lock() else { return false };
                 room_for(ev, &rooms)
                     .is_some_and(|room| open_offer(&room.keys, ev, crate::unix_now()).is_ok())
             })));
-            let _ = r.subscribe(filter.clone());
+            offer_subscription_ready = r.subscribe(filter.clone()).is_ok();
         }
         let mut last_upnp_check = Instant::now();
         self.code = self.shared.current_code();
@@ -1725,6 +1816,10 @@ impl HostTask {
             self.shared.tell_if_listener_closing();
             return;
         }
+        self.shared.public_discovery_available.store(
+            relay.is_some() && !self.cfg.relay_fallback,
+            Ordering::Release,
+        );
         self.shared.emit_start(HostEvent::Ready {
             code: self.code.clone(),
         });
@@ -1734,6 +1829,7 @@ impl HostTask {
             .lan_beacon
             .then(|| BeaconSender::new(self.cfg.lan_port, self.cfg.lan_socket_hook.as_ref()));
         let mut last_beacon = Instant::now() - BEACON_EVERY;
+        let mut next_listing = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         let mut seen: HashSet<nostr::EventId> = HashSet::new();
@@ -1777,10 +1873,19 @@ impl HostTask {
                             if let Ok(mut k) = accept_keys.lock() {
                                 *k = secrets.clone();
                             }
-                            filter = offer_filter(&secrets);
+                            filter = self.offer_filter(&secrets);
                             if self.is_open() {
-                                let _ = r.subscribe(filter.clone());
+                                offer_subscription_ready = r.subscribe(filter.clone()).is_ok();
                             }
+                        }
+                    }
+                    Some(Cmd::PublicDiscoveryChanged) => {
+                        if let Some(r) = &relay {
+                            filter = self.offer_filter(&secrets);
+                            if self.is_open() {
+                                offer_subscription_ready = r.subscribe(filter.clone()).is_ok();
+                            }
+                            next_listing = Instant::now();
                         }
                     }
                     Some(Cmd::CodeChanged) => {
@@ -1797,9 +1902,9 @@ impl HostTask {
                                         if let Ok(mut k) = accept_keys.lock() {
                                             *k = secrets.clone();
                                         }
-                                        filter = offer_filter(&secrets);
+                                        filter = self.offer_filter(&secrets);
                                         if self.is_open() {
-                                            let _ = r.subscribe(filter.clone());
+                                            offer_subscription_ready = r.subscribe(filter.clone()).is_ok();
                                         }
                                         log::info!("[host] room code changed");
                                     }
@@ -1811,10 +1916,14 @@ impl HostTask {
                     }
                     Some(Cmd::SetOpen(open)) => {
                         if let Some(r) = &relay {
-                            let _ = if open { r.subscribe(filter.clone()) } else { r.unsubscribe() };
+                            offer_subscription_ready = open && r.subscribe(filter.clone()).is_ok();
+                            if !open {
+                                let _ = r.unsubscribe();
+                            }
                         }
                         if open {
                             last_beacon = Instant::now() - BEACON_EVERY;
+                            next_listing = Instant::now();
                         }
                     }
                     Some(Cmd::Shutdown(tx)) => { done = Some(tx); break; }
@@ -1845,9 +1954,9 @@ impl HostTask {
                                     if let Ok(mut k) = accept_keys.lock() {
                                         *k = secrets.clone();
                                     }
-                                    filter = offer_filter(&secrets);
+                                    filter = self.offer_filter(&secrets);
                                     if open {
-                                        let _ = r.subscribe(filter.clone());
+                                        offer_subscription_ready = r.subscribe(filter.clone()).is_ok();
                                     }
                                     log::info!("[host] rolled room tags to day {day}");
                                 }
@@ -1857,6 +1966,16 @@ impl HostTask {
                         let (up, total) = r.connected();
                         self.shared.relays_up.store(up, Ordering::Relaxed);
                         self.shared.relays_total.store(total, Ordering::Relaxed);
+                        if open && up > 0 && Instant::now() >= next_listing {
+                            if !offer_subscription_ready && self.shared.public_room().is_some() {
+                                offer_subscription_ready = r.subscribe(filter.clone()).is_ok();
+                            }
+                            next_listing = if offer_subscription_ready {
+                                self.publish_public_listing(r.as_ref(), &filter)
+                            } else {
+                                Instant::now() + Duration::from_secs(1)
+                            };
+                        }
                         while let Some(ev) = r.try_recv() {
                             if seen.len() > 4096 { seen.clear(); }
                             if !seen.insert(ev.id) { continue; }
@@ -2082,6 +2201,39 @@ impl HostTask {
         }
     }
 
+    fn offer_filter(&self, secrets: &[RoomSecrets]) -> TagFilter {
+        let mut filter = offer_filter(secrets);
+        if let Some(room) = self.shared.public_room() {
+            filter.values.push(room.tag.clone());
+        }
+        filter
+    }
+
+    fn publish_public_listing(&self, relay: &dyn RendezvousRelay, filter: &TagFilter) -> Instant {
+        let now = Instant::now();
+        let Some(room) = self
+            .shared
+            .public_room()
+            .filter(|room| filter.values.contains(&room.tag))
+        else {
+            return now + Duration::from_secs(1);
+        };
+        let seats = self
+            .shared
+            .peers
+            .lock()
+            .map(|peers| self.shared.max_peers.saturating_sub(peers.len()))
+            .unwrap_or(0);
+        if seats > 0 {
+            if let Ok(event) = room.announce(&self.shared.host_keys, seats) {
+                let _ = relay.publish(&event);
+            }
+        }
+        let key = room.keys.public_key().to_bytes();
+        let jitter = u64::from(u16::from_be_bytes([key[0], key[1]])) % 1000;
+        now + Duration::from_millis(2000 + jitter)
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn on_offer(
         &self,
@@ -2106,19 +2258,29 @@ impl HostTask {
             return;
         }
         let now = crate::unix_now();
-        // The offer's `#t` names the day it was derived for; open it with that key.
-        let Some(room) = room_for(ev, secrets) else {
-            log::debug!("[host] ignoring an offer for an unknown tag");
+        let public = self
+            .shared
+            .public_room()
+            .filter(|room| is_public_offer(ev, room));
+        if !open && public.is_some() {
             return;
+        }
+        let keys = match &public {
+            Some(room) => &room.keys,
+            None => match room_for(ev, secrets) {
+                Some(room) => &room.keys,
+                None => return,
+            },
         };
-        let offer = match open_offer(&room.keys, ev, now) {
+        let offer = match open_offer(keys, ev, now) {
             Ok(o) => o,
             Err(e) => {
                 log::info!("[host] ignoring an offer: {e:?}");
                 return;
             }
         };
-        let key = (offer.session.clone(), ev.pubkey);
+        let public_key = public.as_ref().map(|room| room.keys.public_key());
+        let key = (offer.session.clone(), ev.pubkey, public_key);
         // A re-sent offer: the joiner may have missed our answer. Re-send it.
         if let Some(a) = offers.sessions.get_mut(&key) {
             if a.last_sent.elapsed() >= REANSWER_EVERY && a.sends < 12 {
@@ -2168,26 +2330,35 @@ impl HostTask {
             // signed by this key (review-net-1 N1).
             host_pubkey: self.shared.host_keys.public_key().to_hex(),
         };
-        // Signed with a throwaway key made for this one session, never the
-        // host identity and never a key shared with another room, day or
-        // joiner: observers cannot tell from the author that two answers
-        // came from the same host. The welcome names this key.
-        let answer_keys = Keys::generate();
-        let Ok(event) = seal_answer(&answer_keys, &ev.pubkey, &answer) else {
+        // Private rooms use a throwaway answer signer. Public rooms can be
+        // identified by their listed key, which authenticates their answer.
+        // The welcome names the answer's signer in both cases.
+        let event = match public {
+            Some(room) => seal_public_answer(&room.keys, &ev.pubkey, answer, &room.token),
+            None => seal_answer(&Keys::generate(), &ev.pubkey, &answer),
+        };
+        let Ok(event) = event else {
             return;
         };
         if refusal.is_none() {
             // Before it goes out: the joiner dials only after it has the answer.
-            self.shared
-                .record_answer_key(&offer.session, answer_keys.public_key());
+            self.shared.record_answer_key(&offer.session, event.pubkey);
         }
         let _ = relay.publish(&event);
         let targets = punch_targets(&offer.candidates);
-        log::info!(
-            "[host] answered offer {} ({}), punch targets {targets:?}",
-            offer.session.get(..8).unwrap_or("?"),
-            refusal.unwrap_or("accepted")
-        );
+        if public_key.is_some() {
+            log::info!(
+                "[host] answered public offer ({}), {} punch candidates",
+                refusal.unwrap_or("accepted"),
+                targets.len()
+            );
+        } else {
+            log::info!(
+                "[host] answered offer {} ({}), punch targets {targets:?}",
+                offer.session.get(..8).unwrap_or("?"),
+                refusal.unwrap_or("accepted")
+            );
+        }
         if refusal.is_none() {
             self.punch(punchers, targets.clone(), offer.session.clone());
         }
@@ -2235,6 +2406,10 @@ fn room_for<'a>(ev: &nostr::Event, secrets: &'a [RoomSecrets]) -> Option<&'a Roo
             .then(|| secrets.iter().find(|r| r.tag == s[1]))
             .flatten()
     })
+}
+
+fn is_public_offer(ev: &nostr::Event, room: &PublicRoom) -> bool {
+    ev.tags.len() == 1 && ev.tags.iter().any(|tag| tag.as_slice() == ["t", &room.tag])
 }
 
 /// The offer subscription for the current room tags.
@@ -3444,7 +3619,7 @@ mod migration_transition_tests {
             host_pubkey: original.pubkey().to_hex(),
         };
         let answer_event = seal_answer(&relay_keys, &joiner.public_key(), &answer).unwrap();
-        let key = (offer.session.clone(), event.pubkey);
+        let key = (offer.session.clone(), event.pubkey, None);
         let mut offers = Offers::default();
         offers.sessions.insert(
             key.clone(),

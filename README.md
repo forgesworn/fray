@@ -70,6 +70,14 @@ link. `HostEvent::PeerJoined { admitted_by, .. }` says whether a peer came in by
 `Admission::Code`, `Lan`, `Invite(id)` or `Other`. A host holds at most 256
 invites; see the security notes for the design.
 
+## Public game discovery
+
+Games that offer public play can list open rooms on an operator-selected
+Nostr relay. The [draft discovery protocol](docs/public-discovery.md) and
+`fray_net::discovery` let several games and rooms share one relay. Listings
+are scoped to the game, its compatibility version and the Fray protocol.
+The starter game exercises the flow with `--public-relay URL` on both sides.
+
 ## Dedicated game host
 
 Set `NetConfig::host_has_player = false` when the game authority has no local

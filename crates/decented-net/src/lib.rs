@@ -20,6 +20,7 @@ pub use bytes::Bytes;
 pub use nostr::{Keys, PublicKey};
 
 mod client;
+pub mod discovery;
 #[cfg(test)]
 mod fake_ws;
 mod host;
