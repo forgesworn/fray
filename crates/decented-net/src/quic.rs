@@ -17,7 +17,9 @@ use nostr::secp256k1::{schnorr::Signature, Message};
 use nostr::{Keys, PublicKey};
 use sha2::{Digest, Sha256};
 
-use crate::{LinkStats, PathKind, MAX_LOSSY_LEN, MAX_RELIABLE_LEN, NET_PROTOCOL_VERSION};
+use crate::{
+    LinkStats, PathKind, UdpAddressFamily, MAX_LOSSY_LEN, MAX_RELIABLE_LEN, NET_PROTOCOL_VERSION,
+};
 
 /// TLS server name. Certificates are self-signed and not verified: the trust
 /// anchors are the identity signatures in the hello (joiner) and the welcome
@@ -1149,6 +1151,7 @@ pub(crate) struct Link {
     pub session_live: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub session_channel_claimed: std::sync::Arc<std::sync::atomic::AtomicBool>,
     pub conn: quinn::Connection,
+    virtual_path: bool,
     pub migration: Option<crate::migration::ConnectionBinding>,
     /// The app's exporter value for this connection ([`app_binding`]).
     pub app_binding: Option<[u8; 32]>,
@@ -1231,6 +1234,7 @@ impl Link {
     pub fn new(
         conn: quinn::Connection,
         limits: crate::ReliableLimits,
+        virtual_path: bool,
     ) -> (Link, tokio::sync::mpsc::UnboundedReceiver<Bytes>) {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         (
@@ -1238,6 +1242,7 @@ impl Link {
                 session_key: None,
                 session_player: None,
                 conn,
+                virtual_path,
                 migration: None,
                 app_binding: None,
                 generation: 0,
@@ -1316,6 +1321,12 @@ impl Link {
             self.lossy_send_queue_bytes
         };
         LinkStats {
+            udp_address_family: (!self.virtual_path).then(|| {
+                match self.conn.remote_address().ip().to_canonical() {
+                    std::net::IpAddr::V4(_) => UdpAddressFamily::Ipv4,
+                    std::net::IpAddr::V6(_) => UdpAddressFamily::Ipv6,
+                }
+            }),
             rtt_us: s.path.rtt.as_micros().min(u32::MAX as u128) as u32,
             cwnd_bytes: s.path.cwnd,
             congestion_events: s.path.congestion_events,

@@ -260,6 +260,8 @@ fn two_joiners_connect_over_virtual_links_with_identities_and_attestations() {
             "the host learns the joiner's proven key"
         );
         assert_eq!(path, PathKind::Virtual);
+        assert_eq!(cl.link_stats().unwrap().udp_address_family, None);
+        assert_eq!(h.link_stats(peer).unwrap().udp_address_family, None);
         assert_eq!(
             attestation,
             Some(format!("{{\"joiner\":{}}}", n + 1)),
