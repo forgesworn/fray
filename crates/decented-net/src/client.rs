@@ -15,7 +15,7 @@ use crate::relay::{MultiRelay, RendezvousRelay, TagFilter};
 use crate::rendezvous::{
     new_session_id, open_answer, open_public_answer, seal_offer, Answer, Offer, KIND_JOIN_ANSWER,
 };
-use crate::room::{derive_days, derive_invite_days, normalize_code, utc_today, RoomSecrets};
+use crate::room::{derive_days, derive_invite_days, normalize_code, utc_today};
 use crate::wait::{CloseOnDrop, EventSignal, EventWaiter};
 use crate::{
     ClientEvent, DisconnectReason, FailReason, Identity, JoinStage, LanRoom, NetConfig, PathKind,
