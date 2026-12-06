@@ -2450,7 +2450,18 @@ fn w3_a_joiner_reaches_a_dual_stack_host_over_ipv6_loopback() {
     });
     assert!(matches!(ev, ClientEvent::Connected { .. }), "{ev:?}");
     let ev = wait_host(&h, 5, |e| matches!(e, HostEvent::PeerJoined { .. }));
-    assert!(matches!(ev, HostEvent::PeerJoined { pubkey, .. } if pubkey == id.pubkey()));
+    let HostEvent::PeerJoined { pubkey, peer, .. } = ev else {
+        panic!("unexpected event: {ev:?}");
+    };
+    assert_eq!(pubkey, id.pubkey());
+    assert_eq!(
+        cl.link_stats().unwrap().udp_address_family,
+        Some(UdpAddressFamily::Ipv6)
+    );
+    assert_eq!(
+        h.link_stats(peer).unwrap().udp_address_family,
+        Some(UdpAddressFamily::Ipv6)
+    );
     cl.send_reliable(Bytes::from_static(b"over six"));
     wait_host(&h, 5, |e| matches!(e, HostEvent::Reliable { .. }));
     h.shutdown();
@@ -2478,6 +2489,18 @@ fn a_host_built_from_existing_keys_presents_those_keys() {
     assert!(
         matches!(ev, ClientEvent::Connected { host_pubkey, .. } if host_pubkey == expected),
         "{ev:?}"
+    );
+    assert_eq!(
+        cl.link_stats().unwrap().udp_address_family,
+        Some(UdpAddressFamily::Ipv4)
+    );
+    let ev = wait_host(&h, 5, |e| matches!(e, HostEvent::PeerJoined { .. }));
+    let HostEvent::PeerJoined { peer, .. } = ev else {
+        panic!("unexpected event: {ev:?}");
+    };
+    assert_eq!(
+        h.link_stats(peer).unwrap().udp_address_family,
+        Some(UdpAddressFamily::Ipv4)
     );
     h.shutdown();
 }

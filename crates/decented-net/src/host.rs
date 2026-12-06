@@ -3063,7 +3063,11 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
 
     drop(slot);
     // Seat under the lock so two simultaneous joiners can't both take the last seat.
-    let (mut link, out_rx) = Link::new(conn.clone(), shared.limits);
+    let (mut link, out_rx) = Link::new(
+        conn.clone(),
+        shared.limits,
+        shared.path_override == Some(PathKind::Virtual),
+    );
     link.migration = hello.migration.clone();
     link.app_binding = quic::app_binding(&conn, shared.app_binding_label.as_deref());
     link.generation = generation;

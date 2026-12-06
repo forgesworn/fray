@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use fray_net::{discovery, ClientHandle, Identity, LanRoom, NetConfig, RoomInfo};
+use fray_net::{discovery, ClientHandle, Identity, LanRoom, NetConfig, RoomInfo, UdpAddressFamily};
 use fray_starter::{ClientNote, ClientSession, HostNote, HostSession, APP_TAG};
 
 const USAGE: &str = "\
@@ -353,9 +353,14 @@ fn run_join(o: &Options) -> Result<(), String> {
     // Fray's view of the link: the last reading taken while it was up (the
     // link is gone once the host has left).
     if let Some(s) = last_link {
+        let path = match s.udp_address_family {
+            Some(UdpAddressFamily::Ipv4) => "IPv4 UDP",
+            Some(UdpAddressFamily::Ipv6) => "IPv6 UDP",
+            None => "virtual link",
+        };
         println!(
             "link: round trip {:.1} ms, {} of {} packets lost, packet size {}, \
-             lossy queue {} bytes, {} overflows, {} refused, {} dropped on arrival",
+             lossy queue {} bytes, {} overflows, {} refused, {} dropped on arrival, {path}",
             f64::from(s.rtt_us) / 1000.0,
             s.lost_packets,
             s.sent_packets,

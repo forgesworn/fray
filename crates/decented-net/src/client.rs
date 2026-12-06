@@ -789,7 +789,8 @@ async fn run(
     let quic::Opened {
         send, recv, proof, ..
     } = opened;
-    let (mut link, out_rx) = Link::new(conn.clone(), cfg.client_limits());
+    let (mut link, out_rx) =
+        Link::new(conn.clone(), cfg.client_limits(), path == PathKind::Virtual);
     link.migration = proof.migration.clone();
     link.app_binding = quic::app_binding(&conn, cfg.app_binding_label.as_deref());
     link.session_key = Some(proof.pubkey.to_bytes());

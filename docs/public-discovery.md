@@ -246,7 +246,9 @@ relay can retain observations even though these kinds are ephemeral. Use
 `./bin/forgesworn-node verify --fray-relay --public-host NODE_HOST` to check
 the Node WebSocket. Add `--public-ipv6 ADDRESS` to check WSS directly over
 IPv6. A direct IPv6 gameplay path requires dual-stack Fray sockets, a usable
-IPv6 route and UDP permitted by the peers' firewalls. IPv4 behind carrier-grade
+IPv6 route and UDP permitted by the peers' firewalls. Read
+`LinkStats::udp_address_family` after connecting to verify the live gameplay
+route. The starter prints it on the `link` line. IPv4 behind carrier-grade
 NAT may work via hole punching or an already reachable host. Test UDP from
 the player's actual network. Fray reports a connection failure when none of
 its candidates yields a path. The Nostr relay carries setup events only.

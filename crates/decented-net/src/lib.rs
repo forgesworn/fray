@@ -106,6 +106,15 @@ pub(crate) const ARM_REFUSAL: &str =
 /// byte in the LAN beacon.
 pub(crate) const MAX_ROOM_PLAYERS_CEILING: u8 = u8::MAX;
 
+/// The IP family used by a live game's UDP path.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UdpAddressFamily {
+    /// IPv4, including an IPv4 peer reached through a dual-stack socket.
+    Ipv4,
+    /// Native IPv6.
+    Ipv6,
+}
+
 /// A link's statistics, from [`HostHandle::link_stats`] and
 /// [`ClientHandle::link_stats`]. A snapshot taken when asked; each call reads
 /// the connection afresh.
@@ -120,6 +129,8 @@ pub(crate) const MAX_ROOM_PLAYERS_CEILING: u8 = u8::MAX;
 #[non_exhaustive]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct LinkStats {
+    /// The gameplay path's current IP family. Virtual links have no UDP path.
+    pub udp_address_family: Option<UdpAddressFamily>,
     /// Smoothed round trip, in microseconds.
     pub rtt_us: u32,
     /// The congestion window: how many bytes may be in flight now.
