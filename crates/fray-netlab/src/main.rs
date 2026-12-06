@@ -1,5 +1,5 @@
 //! `fray-netlab`: the baseline runner, a one-off run, and the remote host and
-//! probe.
+//! probe. `shape` applies the same link profiles to an external game.
 //!
 //! ```text
 //! fray-netlab baseline [--seconds N] [--only P0,P1,...] [--lossy-queue-bytes N]
@@ -15,6 +15,8 @@
 //!                  [--lossy-queue-bytes N]
 //! fray-netlab probe --addr HOST:PORT --token HEX [--seconds N] [--up-bytes N]
 //!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
+//! fray-netlab shape --addr LOOPBACK:PORT [--profile NAME] [--seed N]
+//!                   [--delay-ms N] [--down-kbit N]
 //! ```
 
 use std::collections::HashMap;
@@ -24,7 +26,7 @@ use std::str::FromStr;
 use fray_netlab::baseline_scenarios;
 use fray_netlab::capacity::{self, CapacityConfig, HostArgs};
 use fray_netlab::probe::{self, Dial, LoopMode, ProbeConfig, RemoteHostConfig, RemoteProbeConfig};
-use fray_netlab::shaper::{DirProfile, Profile, PROFILE_NAMES};
+use fray_netlab::shaper::{DirProfile, Profile, Shaper, PROFILE_NAMES};
 use serde_json::json;
 
 struct Args {
@@ -72,7 +74,8 @@ impl Args {
     }
 }
 
-const USAGE: &str = "usage: fray-netlab baseline | run | capacity | host | probe  (see the README)";
+const USAGE: &str =
+    "usage: fray-netlab baseline | run | capacity | host | probe | shape  (see the README)";
 
 fn main() -> ExitCode {
     match real_main() {
@@ -94,6 +97,7 @@ fn real_main() -> Result<(), String> {
         "capacity-host" => capacity_host(&args),
         "host" => host(&args),
         "probe" => remote_probe(&args),
+        "shape" => shape(&args),
         other => Err(format!("unknown command {other}")),
     }
 }
@@ -128,14 +132,18 @@ fn baseline(args: &Args) -> Result<(), String> {
     }))
 }
 
-fn run(args: &Args) -> Result<(), String> {
-    let name: String = args.or("profile", "clean".to_string())?;
-    let mut profile = Profile::named(&name).ok_or_else(|| {
+fn named_profile(name: &str) -> Result<Profile, String> {
+    Profile::named(name).ok_or_else(|| {
         format!(
             "unknown profile {name}; known: {}",
             PROFILE_NAMES.join(", ")
         )
-    })?;
+    })
+}
+
+fn run(args: &Args) -> Result<(), String> {
+    let name: String = args.or("profile", "clean".to_string())?;
+    let mut profile = named_profile(&name)?;
     if let Some(loss) = args.get::<f64>("loss")? {
         profile.up.loss = loss;
         profile.down.loss = loss;
@@ -260,4 +268,48 @@ fn remote_probe(args: &Args) -> Result<(), String> {
         lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
     };
     print_json(&probe::remote_probe(&dial, &cfg)?)
+}
+
+fn shape(args: &Args) -> Result<(), String> {
+    use std::{
+        io::{self, BufRead, Write},
+        net::SocketAddr,
+    };
+
+    let host: SocketAddr = args.get("addr")?.ok_or("--addr is required")?;
+    if !host.ip().is_loopback() || host.port() == 0 {
+        return Err("--addr must be a loopback address with a nonzero port".into());
+    }
+    let name: String = args.or("profile", "clean".to_string())?;
+    let mut profile = named_profile(&name)?;
+    if let Some(delay) = args.get("delay-ms")? {
+        profile.up.delay_ms = delay;
+        profile.down.delay_ms = delay;
+    }
+    if let Some(kbit) = args.get::<u64>("down-kbit")? {
+        profile.down.rate_bytes_per_s = kbit
+            .checked_mul(125)
+            .filter(|rate| *rate > 0)
+            .ok_or("--down-kbit must be a positive rate")?;
+        if profile.down.queue_bytes == 0 {
+            profile.down.queue_bytes = 4096;
+        }
+    }
+    let seed = args.or("seed", 1)?;
+    let shaper = Shaper::spawn(host, profile, seed).map_err(|e| e.to_string())?;
+    print_json(&json!({"addr": shaper.front_addr(), "profile": profile, "seed": seed}))?;
+    io::stdout().flush().map_err(|e| e.to_string())?;
+    for command in io::stdin().lock().lines() {
+        let command = command.map_err(|e| e.to_string())?;
+        let offline = match command.trim() {
+            "" => break,
+            "offline" => true,
+            "online" => false,
+            other => return Err(format!("unknown shape command {other:?}")),
+        };
+        shaper.set_offline(offline);
+        print_json(&json!({"offline": offline}))?;
+        io::stdout().flush().map_err(|e| e.to_string())?;
+    }
+    print_json(&shaper.stats())
 }

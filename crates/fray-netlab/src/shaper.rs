@@ -23,7 +23,7 @@
 use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -410,6 +410,7 @@ struct Inner {
     seed: u64,
     front: UdpSocket,
     stop: AtomicBool,
+    offline: AtomicBool,
     queue: Mutex<Queue>,
     wake: Condvar,
     up: DirCounters,
@@ -447,7 +448,12 @@ impl Inner {
         let (verdict, large) = {
             let mut l = link.lock().unwrap();
             let large = l.p.large_len > 0 && data.len() >= l.p.large_len;
-            (l.admit(now, data.len()), large)
+            let verdict = if self.offline.load(Ordering::Relaxed) {
+                Err(Dropped::Loss)
+            } else {
+                l.admit(now, data.len())
+            };
+            (verdict, large)
         };
         match verdict {
             Ok(when) => self.push(when, data, route),
@@ -463,6 +469,15 @@ impl Inner {
         } else {
             self.profile.down.large_len
         };
+        if self.offline.load(Ordering::Relaxed) {
+            let c = self.counters(up);
+            bump(
+                &c.dropped_loss,
+                &c.large_dropped_loss,
+                large_len > 0 && item.data.len() >= large_len,
+            );
+            return;
+        }
         let _ = match &item.route {
             Route::Up(sock) => sock.send(&item.data),
             Route::Down(addr) => self.front.send_to(&item.data, *addr),
@@ -487,11 +502,19 @@ pub struct Shaper {
     front_addr: SocketAddr,
 }
 
+fn bind_loopback(target: SocketAddr) -> io::Result<UdpSocket> {
+    let ip = match target {
+        SocketAddr::V4(_) => IpAddr::V4(Ipv4Addr::LOCALHOST),
+        SocketAddr::V6(_) => IpAddr::V6(Ipv6Addr::LOCALHOST),
+    };
+    UdpSocket::bind((ip, 0))
+}
+
 impl Shaper {
     /// Start a shaper in front of `host_addr`. `seed` makes loss and jitter
     /// repeatable (each client's links derive their own seeds from it).
     pub fn spawn(host_addr: SocketAddr, profile: Profile, seed: u64) -> io::Result<Shaper> {
-        let front = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0))?;
+        let front = bind_loopback(host_addr)?;
         front.set_read_timeout(Some(READ_TICK))?;
         let front_addr = front.local_addr()?;
         let inner = Arc::new(Inner {
@@ -500,6 +523,7 @@ impl Shaper {
             seed,
             front,
             stop: AtomicBool::new(false),
+            offline: AtomicBool::new(false),
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             up: DirCounters::default(),
@@ -525,6 +549,11 @@ impl Shaper {
     /// The address clients dial.
     pub fn front_addr(&self) -> SocketAddr {
         self.front_addr
+    }
+
+    /// Drop packets in both directions without closing the endpoint.
+    pub fn set_offline(&self, offline: bool) {
+        self.inner.offline.store(offline, Ordering::Relaxed);
     }
 
     /// The counters now.
@@ -624,7 +653,7 @@ fn new_flow(
     client: SocketAddr,
     index: u64,
 ) -> Option<(Arc<Flow>, Arc<UdpSocket>)> {
-    let upstream = UdpSocket::bind((Ipv4Addr::LOCALHOST, 0)).ok()?;
+    let upstream = bind_loopback(inner.host).ok()?;
     upstream.connect(inner.host).ok()?;
     upstream.set_read_timeout(Some(READ_TICK)).ok()?;
     let upstream = Arc::new(upstream);

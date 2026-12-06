@@ -7,7 +7,7 @@ behaviour of Fray.
 
 Two parts:
 
-- `shaper`: a UDP forwarder on `127.0.0.1`. A client dials its front address; it
+- `shaper`: a UDP forwarder on loopback. A client dials its front address; it
   keeps one upstream socket for each client, so the host sees distinct peers.
 - `probe`: a stand-in for a game. A dedicated host and N clients exchange lossy
   datagrams through the shaper and report what arrived and how old it was.
@@ -35,6 +35,25 @@ cargo run -p fray-netlab --release -- baseline --only P0,P2 --seconds 5
 cargo run -p fray-netlab --release -- host --port 47800
 cargo run -p fray-netlab --release -- probe --addr <host address>:47800 --token <token> --seconds 30
 ```
+
+To run a real native game under the same link profiles, start its host on
+this machine and put the shaper in front of its gameplay UDP port.
+
+```sh
+cargo run -p fray-netlab --release -- shape --addr 127.0.0.1:47800 --profile wifi
+cargo run -p fray-netlab --release -- shape --addr '[::1]:47800' --profile wifi
+```
+
+The first JSON line includes an `addr` for the game clients to join. Keep
+their original game credentials and use this address as the transport
+endpoint. The shaper uses the target's address family on both legs. It
+forwards each client's traffic separately and prints total packet counters
+on an empty line or EOF on stdin before exiting. Send an `offline` or
+`online` line to interrupt or restore traffic on the same sockets. Each
+command prints an acknowledgement. Interrupted packets count as loss.
+Use `--seed` to vary the link's random choices,
+`--delay-ms` to override the base delay in each direction, and
+`--down-kbit` to set the host-to-client rate cap per client.
 
 `run` also takes `--rooms`, `--clients`, `--sleep-ms` or `--wait-ms`, `--down-bytes`,
 `--down-hz`, `--up-bytes`, `--up-hz`, `--loss`, `--delay-ms` and
