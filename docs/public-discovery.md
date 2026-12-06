@@ -154,8 +154,8 @@ fray-v1:6f72672e6578616d706c652e6d792d67616d65:2:7:6d792d67616d652f6e65742d7632
 The `p` value is the room's 32-byte x-only public key in 64 lowercase hex
 characters. It identifies both the room opening and the offer recipient.
 The event `content` is one ASCII digit `1` to `8`, giving available remote
-player seats. It is an availability hint. The running host decides whether
-space remains when a join arrives.
+player seats. Use `8` when eight or more seats are free. The running host
+decides whether space remains when a join arrives.
 
 ## Browse and renew
 

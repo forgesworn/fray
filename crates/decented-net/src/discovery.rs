@@ -16,6 +16,7 @@ pub const KIND_ROOM_ANNOUNCEMENT: u16 = 24787;
 pub const MAX_AGE_SECONDS: u64 = 8;
 pub const MAX_CLOCK_LEAD_SECONDS: u64 = 5;
 const MAX_WAITING: u8 = 7;
+const MAX_ADVERTISED_SEATS: usize = 8;
 const MAX_LISTINGS: usize = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -300,8 +301,9 @@ impl PublicRoom {
         }
     }
 
-    pub(crate) fn announce(&self, host: &Keys, seats: u8) -> Result<Event, String> {
+    pub(crate) fn announce(&self, host: &Keys, seats: usize) -> Result<Event, String> {
         let topic = Tag::parse(["t", &self.scope.topic]).map_err(|e| e.to_string())?;
+        let seats = seats.min(MAX_ADVERTISED_SEATS);
         EventBuilder::new(Kind::Custom(KIND_ROOM_ANNOUNCEMENT), seats.to_string())
             .tags([topic, Tag::public_key(self.keys.public_key())])
             .sign_with_keys(host)
@@ -411,6 +413,7 @@ mod tests {
         let mut cfg = NetConfig::new(std::env::temp_dir(), "Mixed/Case").lan_only();
         cfg.lan_beacon = false;
         cfg.host_has_player = false;
+        cfg.max_room_players = 16;
         let listener = Listener::bind((&cfg).into()).unwrap();
         let scope = Scope::new("example.game", 1, &cfg).unwrap();
         let mut browser = Browser::with_relay(scope.clone(), Box::new(hub.client())).unwrap();
@@ -420,13 +423,13 @@ mod tests {
         )
         .unwrap();
         let identity = Identity::ephemeral();
-        let open = |name: &str| {
+        let open = |name: &str, max_players| {
             let handle = listener.host_with_relay(
                 &cfg,
                 &identity,
                 RoomInfo {
                     name: name.into(),
-                    max_players: 2,
+                    max_players,
                 },
                 Some(Box::new(hub.client())),
             );
@@ -437,8 +440,8 @@ mod tests {
             });
             handle
         };
-        let first = open("First room");
-        let second = open("Second room");
+        let first = open("First room", 16);
+        let second = open("Second room", 2);
         let first_opening = first.enable_public_discovery(scope.clone()).unwrap();
         let second_opening = second.enable_public_discovery(scope.clone()).unwrap();
         assert_ne!(first_opening.room_key, second_opening.room_key);
@@ -451,6 +454,11 @@ mod tests {
             (rooms.len() == 2).then_some(rooms)
         });
         assert!(other.poll().next().is_none());
+        let large = listings
+            .iter()
+            .find(|room| room.room_key() == first_opening.room_key)
+            .unwrap();
+        assert_eq!(large.seats(), 8);
         let listing = listings
             .iter()
             .find(|room| room.room_key() == second_opening.room_key)

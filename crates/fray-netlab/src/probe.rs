@@ -1,0 +1,1134 @@
+//! A stand-in for a game, on real loopback QUIC through the shaper.
+//!
+//! A dedicated host and N clients exchange lossy datagrams: the host sends each
+//! client one of `down_bytes` `down_hz` times a second, each client sends one
+//! of `up_bytes` `up_hz` times a second. Every end runs on its own thread, in a
+//! loop that polls, samples, sends what is due and then sleeps or waits for
+//! an event as its [`LoopMode`] says. Sends are scheduled from deadlines, not from the loop's
+//! sleep, and a datagram is stamped with the moment it is handed to Fray.
+//!
+//! In one process the ends share a clock, so delays are true one-way figures.
+//! In remote mode ([`remote_host`], [`remote_probe`]) there is no shared clock:
+//! only round trip by echo, delay variation and delivered share are reported.
+
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread;
+use std::time::{Duration, Instant};
+
+use bytes::Bytes;
+use fray_net::{
+    ClientEvent, ClientHandle, EventWaiter, HostEvent, HostHandle, Identity, LinkStats, Listener,
+    ListenerConfig, NetConfig, PeerId, RoomInfo,
+};
+use serde::{Deserialize, Serialize};
+
+use crate::shaper::{Profile, Rng, Shaper, ShaperStats};
+
+/// The app tag of every room the probe opens.
+pub const APP_TAG: &str = "fray-netlab";
+
+const SETUP_TIMEOUT: Duration = Duration::from_secs(25);
+
+/// How an end of the probe waits between passes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum LoopMode {
+    /// Sleep this many milliseconds after each pass.
+    Sleep(u64),
+    /// Block in Fray's [`EventWaiter::wait`] after each pass, for at most this
+    /// many milliseconds: the next pass starts as soon as an event is ready.
+    /// Once the end's handle has ended, sleep this long instead.
+    Wait(u64),
+}
+
+impl LoopMode {
+    /// One pause. `skew` stretches or shrinks a sleep a little (see
+    /// `host_skew`); a wait needs none, as it ends on the other end's sends.
+    /// `ended`: the end's handle is over, so a wait would return at once.
+    fn pause(&self, skew: f64, waiter: &EventWaiter, ended: bool) {
+        match *self {
+            LoopMode::Sleep(ms) => {
+                thread::sleep(Duration::from_secs_f64(ms as f64 / 1000.0 * skew))
+            }
+            LoopMode::Wait(ms) if ended => thread::sleep(Duration::from_millis(ms)),
+            LoopMode::Wait(ms) => {
+                waiter.wait(Duration::from_millis(ms));
+            }
+        }
+    }
+
+    /// The pause, or the wait's timeout, in milliseconds, for reports.
+    pub fn millis(&self) -> u64 {
+        match self {
+            LoopMode::Sleep(ms) | LoopMode::Wait(ms) => *ms,
+        }
+    }
+
+    /// `"sleep"` or `"wait"`, for reports.
+    pub fn name(&self) -> &'static str {
+        match self {
+            LoopMode::Sleep(_) => "sleep",
+            LoopMode::Wait(_) => "wait",
+        }
+    }
+}
+
+/// What to run.
+#[derive(Clone, Debug)]
+pub struct ProbeConfig {
+    /// A label for the report.
+    pub label: String,
+    pub rooms: usize,
+    pub clients_per_room: usize,
+    /// Open the rooms on one [`Listener`] even when there is only one. More
+    /// than one room always uses one.
+    pub use_listener: bool,
+    pub down_bytes: usize,
+    pub down_hz: u32,
+    pub up_bytes: usize,
+    pub up_hz: u32,
+    /// How long the ends send for.
+    pub seconds: f64,
+    /// How long the ends keep receiving after the last send. `None` allows the
+    /// profile's longest hold, twice, and 300 ms.
+    pub drain_ms: Option<u64>,
+    pub loop_mode: LoopMode,
+    pub profile: Profile,
+    pub seed: u64,
+    /// Every end's `NetConfig::lossy_send_queue_bytes` (a listener's too).
+    /// `None` leaves Fray's default.
+    pub lossy_send_queue_bytes: Option<usize>,
+    /// Read each link's statistics at most this often (milliseconds) for the
+    /// queue's peak. 0 (the default) reads them after every send; a large room
+    /// should read them less often, as each read takes the room's peer lock.
+    pub link_stats_every_ms: u64,
+}
+
+impl Default for ProbeConfig {
+    fn default() -> Self {
+        ProbeConfig {
+            label: "probe".into(),
+            rooms: 1,
+            clients_per_room: 1,
+            use_listener: false,
+            down_bytes: 1000,
+            down_hz: 60,
+            up_bytes: 100,
+            up_hz: 60,
+            seconds: 10.0,
+            drain_ms: None,
+            loop_mode: LoopMode::Sleep(4),
+            profile: Profile::CLEAN,
+            seed: 1,
+            lossy_send_queue_bytes: None,
+            link_stats_every_ms: 0,
+        }
+    }
+}
+
+/// p50, p95, p99 and max of a set of samples, in microseconds.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Quant {
+    pub p50: u64,
+    pub p95: u64,
+    pub p99: u64,
+    pub max: u64,
+    pub samples: u64,
+}
+
+impl Quant {
+    pub(crate) fn of(values: &mut [u32]) -> Quant {
+        if values.is_empty() {
+            return Quant::default();
+        }
+        values.sort_unstable();
+        let at = |p: f64| -> u64 {
+            let rank = (p * values.len() as f64).ceil() as usize;
+            values[rank.clamp(1, values.len()) - 1] as u64
+        };
+        Quant {
+            p50: at(0.50),
+            p95: at(0.95),
+            p99: at(0.99),
+            max: *values.last().unwrap() as u64,
+            samples: values.len() as u64,
+        }
+    }
+}
+
+/// What one direction looked like at its receiving end.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DirReport {
+    pub sent: u64,
+    pub delivered: u64,
+    pub delivered_share: f64,
+    /// One way, send to the pass that handed it over.
+    pub delay_us: Quant,
+    /// Delay variation between consecutive in-order arrivals.
+    pub jitter_us: Quant,
+    /// Age of the newest state, sampled at each loop pass between the first
+    /// arrival and the last send.
+    pub age_us: Quant,
+    /// Datagrams handed over after a newer one.
+    pub stale: u64,
+}
+
+/// Fray's link statistics for one end's link, read at the end of the run, with
+/// the largest queue reading seen while it ran (sampled after each send).
+/// Counts are for the whole connection, from when it came up.
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct LinkReport {
+    pub rtt_us: u32,
+    pub cwnd_bytes: u64,
+    pub congestion_events: u64,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub bytes_sent: u64,
+    pub bytes_received: u64,
+    pub mtu: u16,
+    pub max_lossy_len: u16,
+    pub lossy_sent: u64,
+    pub lossy_received: u64,
+    pub lossy_send_queue_bytes: u32,
+    /// The largest `lossy_send_queue_bytes` any sample read.
+    pub lossy_send_queue_bytes_peak: u32,
+    pub lossy_send_overflows: u64,
+    pub lossy_send_refused: u64,
+    pub lossy_inbound_dropped: u64,
+}
+
+impl LinkReport {
+    fn new(s: &LinkStats, peak: u32) -> LinkReport {
+        LinkReport {
+            rtt_us: s.rtt_us,
+            cwnd_bytes: s.cwnd_bytes,
+            congestion_events: s.congestion_events,
+            sent_packets: s.sent_packets,
+            lost_packets: s.lost_packets,
+            bytes_sent: s.bytes_sent,
+            bytes_received: s.bytes_received,
+            mtu: s.mtu,
+            max_lossy_len: s.max_lossy_len,
+            lossy_sent: s.lossy_sent,
+            lossy_received: s.lossy_received,
+            lossy_send_queue_bytes: s.lossy_send_queue_bytes,
+            lossy_send_queue_bytes_peak: peak.max(s.lossy_send_queue_bytes),
+            lossy_send_overflows: s.lossy_send_overflows,
+            lossy_send_refused: s.lossy_send_refused,
+            lossy_inbound_dropped: s.lossy_inbound_dropped,
+        }
+    }
+}
+
+/// Keeps an end's last link statistics and the largest queue reading.
+#[derive(Default)]
+pub(crate) struct LinkWatch {
+    last: Option<LinkStats>,
+    peak_queue: u32,
+    /// When the last reading was taken (the run's clock), if any.
+    read_at_us: Option<u64>,
+}
+
+impl LinkWatch {
+    /// Whether a reading is due at `now_us`, at most one every `every_us`
+    /// (0: always). Marks it taken.
+    fn due(&mut self, now_us: u64, every_us: u64) -> bool {
+        if every_us > 0 && self.read_at_us.is_some_and(|at| now_us < at + every_us) {
+            return false;
+        }
+        self.read_at_us = Some(now_us);
+        true
+    }
+
+    fn sample(&mut self, s: Option<LinkStats>) {
+        if let Some(s) = s {
+            self.peak_queue = self.peak_queue.max(s.lossy_send_queue_bytes);
+            self.last = Some(s);
+        }
+    }
+
+    /// One last reading (if the link is still up), then the report from the
+    /// newest reading there is.
+    fn finish(mut self, last: Option<LinkStats>) -> Option<LinkReport> {
+        self.sample(last);
+        self.last.map(|s| LinkReport::new(&s, self.peak_queue))
+    }
+}
+
+/// One run, as one JSON line.
+#[derive(Clone, Debug, Serialize)]
+pub struct Report {
+    pub label: String,
+    pub rooms: usize,
+    pub clients: usize,
+    pub seconds: f64,
+    /// `"sleep"` or `"wait"` ([`LoopMode`]).
+    pub loop_mode: &'static str,
+    /// The sleep, or the wait's timeout.
+    pub loop_ms: u64,
+    pub down_bytes: usize,
+    pub down_hz: u32,
+    pub up_bytes: usize,
+    pub up_hz: u32,
+    /// Host to client.
+    pub down: DirReport,
+    /// Client to host.
+    pub up: DirReport,
+    /// Round trip by echo, seen at the clients.
+    pub rtt_us: Quant,
+    /// The shaper's counts over the measured window.
+    pub shaper: ShaperStats,
+    /// Clients that were told they were disconnected during the run.
+    pub disconnected: usize,
+    /// The queue setting the run used (`null`: Fray's default).
+    pub lossy_send_queue_bytes: Option<usize>,
+    /// Fray's link statistics for the host's end of each client's link.
+    pub host_links: Vec<LinkReport>,
+    /// Fray's link statistics for each client's link.
+    pub client_links: Vec<LinkReport>,
+}
+
+// ---------------------------------------------------------------- payload
+
+const HDR: usize = 48;
+const NONE: u64 = u64::MAX;
+
+/// What every datagram carries: its own sequence number and send time, the
+/// newest sequence number and send time seen from the other end, how long ago
+/// that was seen (so a round trip can be measured with no shared clock), and
+/// how many datagrams this end has seen from the other in all.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Header {
+    seq: u64,
+    sent_us: u64,
+    echo_seq: u64,
+    echo_sent_us: u64,
+    echo_hold_us: u64,
+    recv_count: u64,
+}
+
+impl Header {
+    fn encode(&self, size: usize) -> Bytes {
+        let mut b = vec![0u8; size.max(HDR)];
+        for (i, v) in [
+            self.seq,
+            self.sent_us,
+            self.echo_seq,
+            self.echo_sent_us,
+            self.echo_hold_us,
+            self.recv_count,
+        ]
+        .iter()
+        .enumerate()
+        {
+            b[i * 8..i * 8 + 8].copy_from_slice(&v.to_le_bytes());
+        }
+        Bytes::from(b)
+    }
+
+    fn decode(b: &[u8]) -> Option<Header> {
+        if b.len() < HDR {
+            return None;
+        }
+        let f = |i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+        Some(Header {
+            seq: f(0),
+            sent_us: f(1),
+            echo_seq: f(2),
+            echo_sent_us: f(3),
+            echo_hold_us: f(4),
+            recv_count: f(5),
+        })
+    }
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Clock(pub(crate) Instant);
+
+impl Clock {
+    pub(crate) fn now_us(&self) -> u64 {
+        self.0.elapsed().as_micros() as u64
+    }
+}
+
+/// When to send, from deadlines.
+struct Sender {
+    size: usize,
+    interval_us: u64,
+    next_at_us: u64,
+    count: u64,
+}
+
+impl Sender {
+    fn new(size: usize, hz: u32) -> Sender {
+        Sender {
+            size,
+            interval_us: 1_000_000 / u64::from(hz.max(1)),
+            next_at_us: 0,
+            count: 0,
+        }
+    }
+
+    /// The sequence number to send now, if one is due. One send for each pass;
+    /// a pass that is late by whole intervals does not send a burst.
+    fn due(&mut self, now_us: u64) -> Option<u64> {
+        if now_us < self.next_at_us {
+            return None;
+        }
+        self.next_at_us += self.interval_us;
+        if self.next_at_us + self.interval_us <= now_us {
+            self.next_at_us = now_us;
+        }
+        let seq = self.count;
+        self.count += 1;
+        Some(seq)
+    }
+}
+
+/// What one end has received from one other end.
+#[derive(Default)]
+pub(crate) struct Recv {
+    pub(crate) delivered: u64,
+    stale: u64,
+    newest: Option<(u64, u64, u64)>, // seq, sent_us, recv_us
+    prev: Option<(u64, u64)>,        // recv_us, sent_us of the last in-order arrival
+    best_echo: Option<u64>,
+    /// The other end's last report of how many it has seen of ours:
+    /// (our newest sequence number it had seen, the count it had seen).
+    peer_view: Option<(u64, u64)>,
+    pub(crate) delays: Vec<u32>,
+    jitters: Vec<u32>,
+    ages: Vec<u32>,
+    rtts: Vec<u32>,
+}
+
+impl Recv {
+    fn on_datagram(&mut self, now_us: u64, h: &Header, shared_clock: bool) {
+        self.delivered += 1;
+        if h.echo_seq != NONE && self.best_echo.is_none_or(|b| h.echo_seq > b) {
+            self.best_echo = Some(h.echo_seq);
+            self.peer_view = Some((h.echo_seq, h.recv_count));
+            let rtt = now_us
+                .saturating_sub(h.echo_sent_us)
+                .saturating_sub(h.echo_hold_us);
+            self.rtts.push(rtt.min(u32::MAX as u64) as u32);
+        }
+        let in_order = self.newest.is_none_or(|(s, _, _)| h.seq > s);
+        if !in_order {
+            self.stale += 1;
+            return;
+        }
+        if shared_clock {
+            self.delays
+                .push(now_us.saturating_sub(h.sent_us).min(u32::MAX as u64) as u32);
+        }
+        if let Some((prev_recv, prev_sent)) = self.prev {
+            let gap_recv = now_us as i64 - prev_recv as i64;
+            let gap_sent = h.sent_us as i64 - prev_sent as i64;
+            self.jitters
+                .push((gap_recv - gap_sent).unsigned_abs().min(u32::MAX as u64) as u32);
+        }
+        self.prev = Some((now_us, h.sent_us));
+        self.newest = Some((h.seq, h.sent_us, now_us));
+    }
+
+    fn sample_age(&mut self, now_us: u64) {
+        if let Some((_, sent, _)) = self.newest {
+            self.ages
+                .push(now_us.saturating_sub(sent).min(u32::MAX as u64) as u32);
+        }
+    }
+
+    /// The echo fields of the next datagram to the other end.
+    fn echo(&self, now_us: u64) -> (u64, u64, u64) {
+        match self.newest {
+            Some((seq, sent, recv)) => (seq, sent, now_us.saturating_sub(recv)),
+            None => (NONE, 0, 0),
+        }
+    }
+
+    fn header(&self, seq: u64, now_us: u64) -> Header {
+        let (echo_seq, echo_sent_us, echo_hold_us) = self.echo(now_us);
+        Header {
+            seq,
+            sent_us: now_us,
+            echo_seq,
+            echo_sent_us,
+            echo_hold_us,
+            recv_count: self.delivered,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- threads
+
+/// Every end of a run starts its loop at the same instant, and two loops with
+/// the same sleep then stay in step: a datagram is sent just after the other
+/// end's pass and waits nearly a whole sleep, run after run, so the one-way
+/// median would be set by the start-up phase and not by the loops' average of
+/// half a sleep. To keep the ends out of step, the host's sleeps are 2% short
+/// and each client's are 1% to 4% long (fixed for the run, from the seed). The
+/// phases then drift through each other within a fraction of a second.
+pub(crate) const fn host_skew() -> f64 {
+    0.98
+}
+
+pub(crate) fn client_skew(seed: u64, index: usize) -> f64 {
+    let mut rng = Rng::new(seed ^ (index as u64 + 1).wrapping_mul(0xD6E8_FEB8_6659_FD93));
+    1.01 + 0.03 * rng.f64()
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct Timing {
+    pub(crate) clock: Clock,
+    /// Sends stop and age sampling stops here.
+    pub(crate) send_end_us: u64,
+    /// Receiving stops here.
+    pub(crate) stop_us: u64,
+    pub(crate) mode: LoopMode,
+    pub(crate) shared_clock: bool,
+    /// Sample the age of the newest state at each pass (off in a capacity
+    /// run: with many peers and waiting loops it would be most of the work).
+    pub(crate) sample_age: bool,
+    /// Read link statistics at most this often (microseconds); 0 after
+    /// every send.
+    pub(crate) stats_every_us: u64,
+}
+
+pub(crate) struct ClientOut {
+    pub(crate) recv: Recv,
+    pub(crate) sent: u64,
+    pub(crate) disconnected: bool,
+    link: Option<LinkReport>,
+}
+
+pub(crate) fn client_loop(
+    handle: ClientHandle,
+    t: Timing,
+    size: usize,
+    hz: u32,
+    skew: f64,
+) -> ClientOut {
+    let mut recv = Recv::default();
+    let mut sender = Sender::new(size, hz);
+    let mut disconnected = false;
+    let mut watch = LinkWatch::default();
+    let waiter = handle.waiter();
+    loop {
+        let now = t.clock.now_us();
+        if now >= t.stop_us {
+            break;
+        }
+        while let Some(ev) = handle.poll() {
+            match ev {
+                ClientEvent::Lossy(b) => {
+                    if let Some(h) = Header::decode(&b) {
+                        recv.on_datagram(t.clock.now_us(), &h, t.shared_clock);
+                    }
+                }
+                ClientEvent::Disconnected { .. } | ClientEvent::Failed { .. } => {
+                    disconnected = true;
+                }
+                _ => {}
+            }
+        }
+        let now = t.clock.now_us();
+        if now <= t.send_end_us {
+            if t.sample_age {
+                recv.sample_age(now);
+            }
+            if let Some(seq) = sender.due(now) {
+                handle.send_lossy(recv.header(seq, now).encode(sender.size));
+                if watch.due(now, t.stats_every_us) {
+                    watch.sample(handle.link_stats());
+                }
+            }
+        }
+        t.mode.pause(skew, &waiter, disconnected);
+    }
+    let link = watch.finish(handle.link_stats());
+    handle.shutdown();
+    ClientOut {
+        recv,
+        sent: sender.count,
+        disconnected,
+        link,
+    }
+}
+
+pub(crate) struct PeerOut {
+    pub(crate) recv: Recv,
+    pub(crate) sent: u64,
+    gone: bool,
+    watch: LinkWatch,
+    link: Option<LinkReport>,
+}
+
+pub(crate) struct HostOut {
+    pub(crate) peers: HashMap<PeerId, PeerOut>,
+}
+
+/// [`host_passes`], then shut the host down.
+fn host_loop(
+    host: HostHandle,
+    initial: Vec<PeerId>,
+    t: Timing,
+    size: usize,
+    hz: u32,
+    skew: f64,
+) -> HostOut {
+    let out = host_passes(&host, initial, t, size, hz, skew);
+    host.shutdown();
+    out
+}
+
+/// The host's loop until `t.stop_us`: poll, send to every peer what is due,
+/// pause. Leaves the host running.
+pub(crate) fn host_passes(
+    host: &HostHandle,
+    initial: Vec<PeerId>,
+    t: Timing,
+    size: usize,
+    hz: u32,
+    skew: f64,
+) -> HostOut {
+    let mut peers: HashMap<PeerId, (PeerOut, Sender)> = initial
+        .into_iter()
+        .map(|p| (p, new_peer(size, hz)))
+        .collect();
+    let waiter = host.waiter();
+    loop {
+        let now = t.clock.now_us();
+        if now >= t.stop_us {
+            break;
+        }
+        while let Some(ev) = host.poll() {
+            match ev {
+                HostEvent::PeerJoined { peer, .. } => {
+                    peers.entry(peer).or_insert_with(|| new_peer(size, hz));
+                }
+                HostEvent::PeerLeft { peer, .. } => {
+                    if let Some((p, _)) = peers.get_mut(&peer) {
+                        p.gone = true;
+                    }
+                }
+                HostEvent::Lossy { peer, bytes } => {
+                    if let (Some((p, _)), Some(h)) = (peers.get_mut(&peer), Header::decode(&bytes))
+                    {
+                        p.recv.on_datagram(t.clock.now_us(), &h, t.shared_clock);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let now = t.clock.now_us();
+        if now <= t.send_end_us {
+            for (id, (p, sender)) in peers.iter_mut() {
+                if p.gone {
+                    continue;
+                }
+                if t.sample_age {
+                    p.recv.sample_age(now);
+                }
+                if let Some(seq) = sender.due(now) {
+                    host.send_lossy(*id, p.recv.header(seq, now).encode(sender.size));
+                    if p.watch.due(now, t.stats_every_us) {
+                        p.watch.sample(host.link_stats(*id));
+                    }
+                }
+            }
+        }
+        t.mode.pause(skew, &waiter, host.is_closed());
+    }
+    let peers: HashMap<PeerId, PeerOut> = peers
+        .into_iter()
+        .map(|(id, (mut p, s))| {
+            p.sent = s.count;
+            p.link = std::mem::take(&mut p.watch).finish(host.link_stats(id));
+            (id, p)
+        })
+        .collect();
+    HostOut { peers }
+}
+
+fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
+    (
+        PeerOut {
+            recv: Recv::default(),
+            sent: 0,
+            gone: false,
+            watch: LinkWatch::default(),
+            link: None,
+        },
+        Sender::new(size, hz),
+    )
+}
+
+// ---------------------------------------------------------------- setup
+
+/// A directory under the system temporary directory, removed on drop. Its
+/// path is never printed.
+pub(crate) struct TempDir(PathBuf);
+
+impl TempDir {
+    pub(crate) fn new() -> std::io::Result<TempDir> {
+        static NEXT: AtomicU32 = AtomicU32::new(0);
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "fray-netlab-{}-{n}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.subsec_nanos())
+        ));
+        std::fs::create_dir_all(&dir)?;
+        Ok(TempDir(dir))
+    }
+    fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// The temporary data directories of one run, kept until it ends.
+struct Dirs(Vec<TempDir>);
+
+impl Dirs {
+    /// A config with a data directory of its own.
+    fn config(&mut self, host: bool, queue: Option<usize>) -> Result<NetConfig, String> {
+        let dir = TempDir::new().map_err(|e| e.to_string())?;
+        let c = net_config(&dir, host, queue);
+        self.0.push(dir);
+        Ok(c)
+    }
+}
+
+/// A probe end's config. A host is dedicated (no seat of its own) and may
+/// open rooms of up to 255 seats (`NetConfig::max_room_players`); the room
+/// itself asks for its own size ([`room_info`]).
+pub(crate) fn net_config(dir: &TempDir, host: bool, queue: Option<usize>) -> NetConfig {
+    let mut c = NetConfig::new(dir.path(), APP_TAG).lan_only();
+    c.lan_beacon = false;
+    if let Some(bytes) = queue {
+        c.lossy_send_queue_bytes = bytes;
+    }
+    if host {
+        c.host_has_player = false;
+        c.max_room_players = MAX_ROOM;
+    }
+    c
+}
+
+/// The largest room the probe opens: the most `NetConfig::max_room_players`
+/// allows.
+pub const MAX_ROOM: u8 = u8::MAX;
+
+/// A room of `clients` seats (the host is dedicated), 2 to [`MAX_ROOM`].
+pub(crate) fn room_info(clients: usize) -> RoomInfo {
+    RoomInfo {
+        name: "netlab".into(),
+        max_players: clients.clamp(2, usize::from(MAX_ROOM)) as u8,
+    }
+}
+
+fn loopback(addr: SocketAddr) -> SocketAddr {
+    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), addr.port())
+}
+
+/// Poll a host until it is ready, keeping the peers it seats meanwhile.
+pub(crate) fn wait_ready(host: &HostHandle, peers: &mut Vec<PeerId>) -> Result<(), String> {
+    let end = Instant::now() + SETUP_TIMEOUT;
+    while Instant::now() < end {
+        while let Some(ev) = host.poll() {
+            match ev {
+                HostEvent::Ready { .. } => return Ok(()),
+                HostEvent::Failed { reason } => return Err(format!("host failed: {reason}")),
+                HostEvent::PeerJoined { peer, .. } => peers.push(peer),
+                _ => {}
+            }
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    Err("host not ready in time".into())
+}
+
+/// Run the probe: set up, measure for `seconds`, drain, and report.
+pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
+    if cfg.rooms == 0 || cfg.clients_per_room == 0 {
+        return Err("need at least one room and one client".into());
+    }
+    if cfg.clients_per_room > usize::from(MAX_ROOM) {
+        return Err(format!("a room holds at most {MAX_ROOM} clients"));
+    }
+    let io = |e: std::io::Error| e.to_string();
+    let mut dirs = Dirs(Vec::new());
+
+    // Rooms.
+    let use_listener = cfg.use_listener || cfg.rooms > 1;
+    let mut host_peers: Vec<Vec<PeerId>> = vec![Vec::new(); cfg.rooms];
+    let mut hosts: Vec<HostHandle> = Vec::new();
+    let mut listener: Option<Listener> = None;
+    let target: SocketAddr;
+    if use_listener {
+        let base = dirs.config(true, cfg.lossy_send_queue_bytes)?;
+        let l = Listener::bind(ListenerConfig::from_net(&base))?;
+        target = loopback(l.local_addr().ok_or("listener has no address")?);
+        for _ in 0..cfg.rooms {
+            let c = dirs.config(true, cfg.lossy_send_queue_bytes)?;
+            hosts.push(l.host(&c, &Identity::ephemeral(), room_info(cfg.clients_per_room)));
+        }
+        listener = Some(l);
+        for (h, p) in hosts.iter().zip(host_peers.iter_mut()) {
+            wait_ready(h, p)?;
+        }
+    } else {
+        let c = dirs.config(true, cfg.lossy_send_queue_bytes)?;
+        let h = fray_net::host(&c, &Identity::ephemeral(), room_info(cfg.clients_per_room));
+        wait_ready(&h, &mut host_peers[0])?;
+        target = loopback(h.local_addr().ok_or("host has no address")?);
+        hosts.push(h);
+    }
+
+    // The shaper, and the clients through it.
+    let shaper = Shaper::spawn(target, cfg.profile, cfg.seed).map_err(io)?;
+    let mut clients: Vec<(usize, ClientHandle)> = Vec::new();
+    for (room, host) in hosts.iter().enumerate() {
+        let token = host.lan_token();
+        for _ in 0..cfg.clients_per_room {
+            let c = dirs.config(false, cfg.lossy_send_queue_bytes)?;
+            clients.push((
+                room,
+                fray_net::join_addr(&c, &Identity::ephemeral(), shaper.front_addr(), &token),
+            ));
+        }
+    }
+    let total = clients.len();
+    let mut connected = vec![false; total];
+    let end = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        for (i, (_, c)) in clients.iter().enumerate() {
+            while let Some(ev) = c.poll() {
+                match ev {
+                    ClientEvent::Connected { .. } => connected[i] = true,
+                    ClientEvent::Failed { stage, reason } => {
+                        return Err(format!("client {i} failed at {stage:?}: {reason}"))
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (h, p) in hosts.iter().zip(host_peers.iter_mut()) {
+            while let Some(ev) = h.poll() {
+                if let HostEvent::PeerJoined { peer, .. } = ev {
+                    p.push(peer);
+                }
+            }
+        }
+        let seated = host_peers.iter().all(|p| p.len() >= cfg.clients_per_room);
+        if seated && connected.iter().all(|c| *c) {
+            break;
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "setup timed out: {} of {total} clients connected",
+                connected.iter().filter(|c| **c).count()
+            ));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+
+    // The measured window.
+    let drain_ms = cfg
+        .drain_ms
+        .unwrap_or_else(|| 300 + 2 * cfg.profile.max_hold_ms());
+    let send_end_us = (cfg.seconds * 1e6) as u64;
+    let timing = Timing {
+        clock: Clock(Instant::now()),
+        send_end_us,
+        stop_us: send_end_us + drain_ms * 1000,
+        mode: cfg.loop_mode,
+        shared_clock: true,
+        sample_age: true,
+        stats_every_us: cfg.link_stats_every_ms * 1000,
+    };
+    let before = shaper.stats();
+    let host_threads: Vec<_> = hosts
+        .into_iter()
+        .zip(host_peers)
+        .map(|(h, peers)| {
+            let (size, hz) = (cfg.down_bytes, cfg.down_hz);
+            thread::spawn(move || host_loop(h, peers, timing, size, hz, host_skew()))
+        })
+        .collect();
+    let client_threads: Vec<_> = clients
+        .into_iter()
+        .enumerate()
+        .map(|(i, (_, c))| {
+            let (size, hz) = (cfg.up_bytes, cfg.up_hz);
+            let skew = client_skew(cfg.seed, i);
+            thread::spawn(move || client_loop(c, timing, size, hz, skew))
+        })
+        .collect();
+    let host_outs: Vec<HostOut> = host_threads
+        .into_iter()
+        .map(|t| t.join().map_err(|_| "a host thread panicked".to_string()))
+        .collect::<Result<_, _>>()?;
+    let client_outs: Vec<ClientOut> = client_threads
+        .into_iter()
+        .map(|t| t.join().map_err(|_| "a client thread panicked".to_string()))
+        .collect::<Result<_, _>>()?;
+    let after = shaper.stats();
+    if let Some(l) = listener {
+        l.shutdown();
+    }
+    drop(shaper);
+
+    // Down: host sent, clients received. Up: the other way.
+    let mut down_sent = 0;
+    let mut up_sent = 0;
+    let mut down = Collected::default();
+    let mut up = Collected::default();
+    let mut rtts = Vec::new();
+    let mut host_links = Vec::new();
+    let mut client_links = Vec::new();
+    for h in host_outs {
+        for (_, mut p) in h.peers {
+            down_sent += p.sent;
+            up.take(&mut p.recv);
+            host_links.extend(p.link);
+        }
+    }
+    let mut disconnected = 0;
+    for mut c in client_outs {
+        up_sent += c.sent;
+        disconnected += usize::from(c.disconnected);
+        rtts.append(&mut c.recv.rtts);
+        down.take(&mut c.recv);
+        client_links.extend(c.link);
+    }
+    Ok(Report {
+        label: cfg.label.clone(),
+        rooms: cfg.rooms,
+        clients: total,
+        seconds: cfg.seconds,
+        loop_mode: cfg.loop_mode.name(),
+        loop_ms: cfg.loop_mode.millis(),
+        down_bytes: cfg.down_bytes,
+        down_hz: cfg.down_hz,
+        up_bytes: cfg.up_bytes,
+        up_hz: cfg.up_hz,
+        down: down.report(down_sent),
+        up: up.report(up_sent),
+        rtt_us: Quant::of(&mut rtts),
+        shaper: after.since(&before),
+        disconnected,
+        lossy_send_queue_bytes: cfg.lossy_send_queue_bytes,
+        host_links,
+        client_links,
+    })
+}
+
+/// Samples from many receivers, pooled.
+#[derive(Default)]
+pub(crate) struct Collected {
+    delivered: u64,
+    stale: u64,
+    delays: Vec<u32>,
+    jitters: Vec<u32>,
+    ages: Vec<u32>,
+}
+
+impl Collected {
+    pub(crate) fn take(&mut self, r: &mut Recv) {
+        self.delivered += r.delivered;
+        self.stale += r.stale;
+        self.delays.append(&mut r.delays);
+        self.jitters.append(&mut r.jitters);
+        self.ages.append(&mut r.ages);
+    }
+
+    pub(crate) fn report(mut self, sent: u64) -> DirReport {
+        DirReport {
+            sent,
+            delivered: self.delivered,
+            delivered_share: if sent == 0 {
+                0.0
+            } else {
+                self.delivered as f64 / sent as f64
+            },
+            delay_us: Quant::of(&mut self.delays),
+            jitter_us: Quant::of(&mut self.jitters),
+            age_us: Quant::of(&mut self.ages),
+            stale: self.stale,
+        }
+    }
+}
+
+// ---------------------------------------------------------------- remote
+
+/// The host half of a remote run.
+#[derive(Clone, Debug)]
+pub struct RemoteHostConfig {
+    /// UDP port to bind; 0 picks one.
+    pub port: u16,
+    pub down_bytes: usize,
+    pub down_hz: u32,
+    pub loop_mode: LoopMode,
+    /// Stop after this long; `None` runs until killed.
+    pub seconds: Option<f64>,
+    /// The host's `NetConfig::lossy_send_queue_bytes`; `None` leaves the default.
+    pub lossy_send_queue_bytes: Option<usize>,
+}
+
+/// Where to reach a remote host.
+#[derive(Clone, Debug)]
+pub struct Dial {
+    pub addr: SocketAddr,
+    pub token: String,
+}
+
+/// What a remote host learned of one peer (no shared clock).
+#[derive(Clone, Debug, Serialize)]
+pub struct RemotePeerReport {
+    pub sent: u64,
+    pub delivered: u64,
+    pub jitter_us: Quant,
+    pub stale: u64,
+    /// Fray's link statistics for this peer's link, at the end.
+    pub link: Option<LinkReport>,
+}
+
+/// What a remote host prints when it stops.
+#[derive(Clone, Debug, Serialize)]
+pub struct RemoteHostReport {
+    pub peers: Vec<RemotePeerReport>,
+}
+
+/// Start a host for a remote probe: print where to reach it through `say`,
+/// then send to every peer that joins, until `seconds` have passed.
+pub fn remote_host(
+    cfg: &RemoteHostConfig,
+    say: impl FnOnce(u16, &str),
+) -> Result<RemoteHostReport, String> {
+    let dir = TempDir::new().map_err(|e| e.to_string())?;
+    let mut c = net_config(&dir, true, cfg.lossy_send_queue_bytes);
+    c.quic_port = cfg.port;
+    let host = fray_net::host(&c, &Identity::ephemeral(), room_info(8));
+    let mut peers = Vec::new();
+    wait_ready(&host, &mut peers)?;
+    let port = host.local_addr().ok_or("host has no address")?.port();
+    say(port, &host.lan_token());
+    let stop_us = cfg.seconds.map_or(u64::MAX / 2, |s| (s * 1e6) as u64);
+    let timing = Timing {
+        clock: Clock(Instant::now()),
+        send_end_us: stop_us,
+        stop_us,
+        mode: cfg.loop_mode,
+        shared_clock: false,
+        sample_age: true,
+        stats_every_us: 0,
+    };
+    let out = host_loop(host, peers, timing, cfg.down_bytes, cfg.down_hz, 1.0);
+    Ok(RemoteHostReport {
+        peers: out
+            .peers
+            .into_values()
+            .map(|mut p| RemotePeerReport {
+                sent: p.sent,
+                delivered: p.recv.delivered,
+                jitter_us: Quant::of(&mut p.recv.jitters),
+                stale: p.recv.stale,
+                link: p.link,
+            })
+            .collect(),
+    })
+}
+
+/// The probe half of a remote run.
+#[derive(Clone, Debug)]
+pub struct RemoteProbeConfig {
+    pub up_bytes: usize,
+    pub up_hz: u32,
+    pub loop_mode: LoopMode,
+    pub seconds: f64,
+    /// This end's `NetConfig::lossy_send_queue_bytes`; `None` leaves the default.
+    pub lossy_send_queue_bytes: Option<usize>,
+}
+
+/// What a remote probe prints.
+#[derive(Clone, Debug, Serialize)]
+pub struct RemoteReport {
+    pub seconds: f64,
+    /// Round trip by echo, microseconds.
+    pub rtt_us: Quant,
+    /// Delay variation of the host's datagrams at this end.
+    pub jitter_us: Quant,
+    /// Datagrams this end got of those the host sent, by sequence number.
+    pub down_delivered_share: f64,
+    /// Datagrams the host got of ours, as it last reported.
+    pub up_delivered_share: Option<f64>,
+    pub down_delivered: u64,
+    pub stale: u64,
+    /// Fray's link statistics for this end's link, at the end.
+    pub link: Option<LinkReport>,
+}
+
+/// Join a remote host and measure the path for `cfg.seconds`.
+pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport, String> {
+    let dir = TempDir::new().map_err(|e| e.to_string())?;
+    let c = net_config(&dir, false, cfg.lossy_send_queue_bytes);
+    let client = fray_net::join_addr(&c, &Identity::ephemeral(), dial.addr, &dial.token);
+    let end = Instant::now() + SETUP_TIMEOUT;
+    'wait: loop {
+        while let Some(ev) = client.poll() {
+            match ev {
+                ClientEvent::Connected { .. } => break 'wait,
+                ClientEvent::Failed { stage, reason } => {
+                    return Err(format!("join failed at {stage:?}: {reason}"))
+                }
+                _ => {}
+            }
+        }
+        if Instant::now() >= end {
+            return Err("join timed out".into());
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+    let send_end_us = (cfg.seconds * 1e6) as u64;
+    let timing = Timing {
+        clock: Clock(Instant::now()),
+        send_end_us,
+        stop_us: send_end_us + 500_000,
+        mode: cfg.loop_mode,
+        shared_clock: false,
+        sample_age: true,
+        stats_every_us: 0,
+    };
+    let mut out = client_loop(client, timing, cfg.up_bytes, cfg.up_hz, 1.0);
+    let newest = out.recv.newest.map(|(s, _, _)| s + 1).unwrap_or(0);
+    Ok(RemoteReport {
+        seconds: cfg.seconds,
+        rtt_us: Quant::of(&mut out.recv.rtts),
+        jitter_us: Quant::of(&mut out.recv.jitters),
+        down_delivered_share: if newest == 0 {
+            0.0
+        } else {
+            out.recv.delivered as f64 / newest as f64
+        },
+        up_delivered_share: out
+            .recv
+            .peer_view
+            .map(|(seen_seq, count)| count as f64 / (seen_seq + 1) as f64),
+        down_delivered: out.recv.delivered,
+        stale: out.recv.stale,
+        link: out.link,
+    })
+}

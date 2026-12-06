@@ -415,6 +415,11 @@ impl ClientSession {
         self.player
     }
 
+    /// What Fray knows of the link to the host (`None` while not connected).
+    pub fn link_stats(&self) -> Option<fray_net::LinkStats> {
+        self.client.link_stats()
+    }
+
     /// The join failed or the host went away. Nothing more will happen.
     pub fn is_finished(&self) -> bool {
         self.finished

@@ -1,0 +1,168 @@
+# fray-netlab
+
+A development tool, not published (`publish = false`). It puts delay, loss and a
+rate cap between two Fray peers on loopback, measures what a game would feel,
+and records baseline numbers. It uses Fray's public API only and changes no
+behaviour of Fray.
+
+Two parts:
+
+- `shaper`: a UDP forwarder on `127.0.0.1`. A client dials its front address; it
+  keeps one upstream socket for each client, so the host sees distinct peers.
+- `probe`: a stand-in for a game. A dedicated host and N clients exchange lossy
+  datagrams through the shaper and report what arrived and how old it was.
+
+The probe's host and clients are real Fray handles (`host`, `join_addr`, or a
+`Listener` for several rooms). The crate has no async runtime of its own: the
+shaper and probe are std threads and std UDP sockets.
+
+## Run it
+
+```sh
+# Each end keeps a temporary data directory; point TMPDIR somewhere with room
+# if the system temporary directory is small.
+
+# One run, one JSON line. Profiles: clean lan wifi mobile_mild mobile capped.
+cargo run -p fray-netlab --release -- run --profile capped --seconds 10
+
+# The baseline scenarios (P0, P0-wait, P1, P2, P5, P6), 20 s each, one JSON
+# object. `--only` matches ids by prefix, so `--only P0` runs P0-wait too.
+cargo run -p fray-netlab --release -- baseline
+cargo run -p fray-netlab --release -- baseline --only P0,P2 --seconds 5
+
+# Two machines: a host here, a probe there. Round trip by echo, delay
+# variation and delivered share; there is no shared clock, so no one-way figures.
+cargo run -p fray-netlab --release -- host --port 47800
+cargo run -p fray-netlab --release -- probe --addr <host address>:47800 --token <token> --seconds 30
+```
+
+`run` also takes `--rooms`, `--clients`, `--sleep-ms` or `--wait-ms`, `--down-bytes`,
+`--down-hz`, `--up-bytes`, `--up-hz`, `--loss`, `--delay-ms` and
+`--lossy-queue-bytes` (every end's `NetConfig::lossy_send_queue_bytes`; also on
+`baseline`, `host` and `probe`). Defaults are
+shooter-shaped: 1,000 bytes down and 100 bytes up, 60 a second each way, loops
+that sleep 4 ms.
+
+`--wait-ms N` (on `run`, `host` and `probe`; P0-wait in the baseline) makes every
+end block in Fray's `EventWaiter::wait` for at most N ms in place of sleeping, so
+a pass starts as soon as an event is ready. The report's `loop_mode` says which
+(`sleep` or `wait`) and `loop_ms` gives the sleep or the timeout. In wait mode a
+pass follows each arrival, so `age_us` is sampled mostly just after one and reads
+lower than in sleep mode; compare delays between the two, not ages.
+
+Loop pacing: every end of an in-process run starts at the same instant, and two
+loops with the same sleep then stay in step, so a datagram would always wait
+nearly a whole sleep for the other end's next pass. To keep the ends out of step
+the host's sleeps are 2% short and each client's are 1% to 4% long (fixed for
+the run, from the seed). Waits are not skewed. The remote mode, where the ends
+are on different machines, sleeps exactly as asked. Sends are scheduled from deadlines, so the
+rate does not drift with the sleep.
+
+Rooms: the probe's host is dedicated and sets `NetConfig::max_room_players` to
+255, and each room asks for exactly as many seats as it has clients, so one room
+can hold up to 255 clients (`run --clients 64`). `--stats-every-ms N` (on `run`)
+reads each link's statistics at most every N ms instead of after every send:
+each read takes the room's peer lock, which matters in a large room.
+
+`cargo test -p fray-netlab --locked` runs the shaper's own tests and the probe's
+acceptance tests (about two minutes). The tests are timing tests and run one at a
+time.
+
+## Capacity
+
+```sh
+# N = 8, 16, 32, 64 and 128, 20 s each, once with loops that sleep 4 ms and
+# once with both ends waiting (timeout 4 ms). One JSON object.
+cargo run -p fray-netlab --release -- capacity
+cargo run -p fray-netlab --release -- capacity --sizes 16,64 --modes wait --seconds 10
+```
+
+What one room of N clients costs its host. In one process the clients would
+share Fray's two network threads with the host, so `capacity` runs the host in a
+child process of the same binary (`capacity-host`, which only `capacity`
+starts) and the N clients in its own process, on loopback with no shaper: each
+client dials the host directly, all at once. The two processes agree on one
+moment on the system clock and both count from it, so delays are still one way.
+Traffic is as in `run` (1,000 bytes down, 100 up, 60 a second each way); link
+statistics are read once a second, and age is not sampled (with many peers it
+would be most of the loop's work). Each row reports:
+
+- `joined`, `all_joined`, `join_ms` (first dial to the last client connected),
+  the first few `join_failures` and `host_peers` (peers the host's loop saw);
+- `down` and `up`, pooled over every client, as in `run` (`age_us` is empty);
+- `host`: the child's processor time over the window as a share of one core
+  (`cpu_share_of_one_core`; 1.0 is one core busy, and Fray's two network
+  threads alone can reach 2.0), its peak resident memory (`peak_rss_kib`, over
+  its whole life) and its thread count; `clients_process`, the same for this
+  process, which ran every client;
+- `error`, when the row could not run; the run goes on with the next row.
+
+Processor time comes from `/proc/self/stat` and memory from `/proc/self/status`,
+so they are Linux only (zero and `null` elsewhere). The child stops when its
+standard input closes, after a hard deadline, and is killed and waited for by
+the parent on every way out of a row.
+
+## What the report means
+
+One JSON line. For each direction (`down` is host to client, `up` the other way):
+
+- `sent`, `delivered`, `delivered_share`;
+- `delay_us`: one way, from the moment the sender handed the datagram to Fray to
+  the loop pass that handed it to the game. It includes the receiving loop's own
+  wait. Reported as p50, p95, p99, max;
+- `jitter_us`: delay variation between consecutive in-order arrivals;
+- `age_us`: **the age of the newest state at each loop pass** (now minus the send
+  time of the newest sequence number seen), sampled once per pass between the
+  first arrival and the last send. This is the figure a player feels;
+- `stale`: datagrams handed over after a newer one.
+
+`host_links` and `client_links` hold Fray's own link statistics (`LinkStats`)
+for each end, read at the end of the run, plus the largest reading of the lossy
+send queue seen while it ran (`lossy_send_queue_bytes_peak`).
+
+Also `rtt_us` (round trip by echo), the shaper's own counters for the measured
+window (`forwarded`, `dropped_loss`, `dropped_queue`), and `disconnected`.
+
+Each datagram carries its sequence number and send time, the newest sequence
+number and send time seen from the other end, how long ago that was seen (so the
+round trip does not include the other end's wait), and how many datagrams the
+sender has seen in all (so a remote probe can work out the share the other end
+received, with no shared clock).
+
+The shaper counts UDP packets, and the probe counts game datagrams. They are not
+one to one: handshake, acknowledgements and keep-alives are packets too. When a
+test needs the packets that carried a datagram, it sets `large_len` on the
+profile, and the shaper also counts packets of at least that size in its
+`large_*` counters.
+
+## The shaper
+
+Per direction (`DirProfile`), in this order: `loss`; a rate cap
+(`rate_bytes_per_s`, `queue_bytes`, drop-tail); `delay_ms` plus a uniform extra
+of `0..=jitter_ms`, with order kept; a hold of `burst_hold_ms` once every
+`burst_period_ms`, then release at once. Rate, order and burst state are kept for
+each client and direction. A small seeded generator (splitmix64) drives loss and
+jitter. Timing: one blocking reader thread for each socket and one scheduler
+thread with a time-ordered heap and a condition variable. On a clean profile it
+adds about 0.03 ms at the median (a test checks it stays under 0.3 ms).
+
+### Named profiles
+
+`capped` is the down direction at 256 kbit/s with a 4 KiB queue, 20 ms each way.
+`lan`, `wifi`, `mobile_mild` and `mobile` come from the four path models in
+Stampede's race-session jitter harness. They do not map one to one, so:
+
+| Profile | Stampede's model | Here |
+|---|---|---|
+| `lan` | 1 +/- 1 ms | delay 0, extra 0 to 2 ms |
+| `wifi` | 15 +/- 8 ms, 0.2% loss | delay 7, extra 0 to 16 ms, 0.2% loss |
+| `mobile_mild` | 60 +/- 30 ms, 0.5% loss, hold 80 to 200 ms every 2 to 4 s | delay 30, extra 0 to 60 ms, 0.5% loss, hold 140 ms every 3,140 ms |
+| `mobile` | 80 +/- 60 ms, 1% loss, hold 120 to 300 ms every 0.7 to 2 s | delay 20, extra 0 to 120 ms, 1% loss, hold 210 ms every 1,560 ms |
+
+The mean delay is kept. Differences: the shaper's jitter is one-sided (base plus
+an extra), Stampede's is plus or minus; burst gaps and holds are the midpoints of
+Stampede's ranges, not random; and Stampede's "late" share (a few percent of
+packets late by another 100 to 250 ms) is left out, because it reorders and the
+shaper keeps order within a direction. Loss is applied to every packet, not only
+to lossy datagrams, so handshake and reliable data see it as well (QUIC repairs
+those).

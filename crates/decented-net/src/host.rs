@@ -20,6 +20,7 @@ use crate::rendezvous::{
 use crate::room::{
     derive_days, derive_invite_days, utc_today, InviteId, RoomSecrets, ROOM_TAG_LETTER,
 };
+use crate::wait::{CloseOnDrop, EventSignal, EventWaiter};
 use crate::{
     Admission, HostEvent, Identity, LeaveReason, NetConfig, PathKind, PeerId, RoomInfo,
     MAX_PLAYERS, NET_PROTOCOL_VERSION,
@@ -147,6 +148,10 @@ pub(crate) struct Shared {
     invites: Mutex<HashMap<InviteId, [u8; 32]>>,
     open: AtomicBool,
     max_peers: usize,
+    /// The room's size in seats, the host's own included, as clamped at start
+    /// ([`room_seats`]). Above [`MAX_PLAYERS`] the room can never be armed for
+    /// host migration ([`Shared::check_armable`]).
+    max_players: u8,
     /// Shared by every room on one listener, so peer ids are unique on the
     /// endpoint.
     next_peer: Arc<AtomicU32>,
@@ -156,6 +161,9 @@ pub(crate) struct Shared {
     /// The room's listener has told its handle that it closed the room
     /// (once; see [`Shared::tell_listener_closed`]).
     listener_closed: AtomicBool,
+    /// Held while [`Shared::tell_listener_closed`] says so, so that a second
+    /// caller returns only once the first one's `Failed` is queued.
+    telling_listener_closed: Mutex<()>,
     /// The current room code ([`HostHandle::rotate_code`] changes it). Lock
     /// this before `tokens` when holding both.
     code: Mutex<String>,
@@ -163,7 +171,13 @@ pub(crate) struct Shared {
     announced: Mutex<Vec<Candidate>>,
     /// The listener this room shares, if any, and the room's id on it.
     pub(crate) seat: Option<crate::listener::Seat>,
+    /// The room's event queue. Every send on it goes through `signal`
+    /// ([`EventSignal::push`]), so a thread in [`EventWaiter::wait`] cannot
+    /// miss an event.
     ev_tx: Mutex<mpsc::Sender<Queued<HostEvent>>>,
+    /// The count of queued events and the condition variable behind
+    /// [`HostHandle::waiter`].
+    signal: Arc<EventSignal>,
     relays_up: AtomicUsize,
     relays_total: AtomicUsize,
     /// The LAN endpoint's address (the only endpoint's, without a LAN hook).
@@ -240,7 +254,8 @@ impl Shared {
     }
     fn emit_at(&self, ev: HostEvent, generation: u64) {
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((ev, None, generation, None));
+            self.signal
+                .push(|| tx.send((ev, None, generation, None)).is_ok());
         }
     }
     fn emit_registered(&self, peer: PeerId, generation: u64, ev: HostEvent) -> bool {
@@ -255,12 +270,9 @@ impl Shared {
             return false;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((
-                ev,
-                None,
-                generation,
-                Some(PeerEventFence::new(&peers[&peer])),
-            ));
+            let fence = PeerEventFence::new(&peers[&peer]);
+            self.signal
+                .push(|| tx.send((ev, None, generation, Some(fence))).is_ok());
         }
         true
     }
@@ -294,12 +306,13 @@ impl Shared {
             return Emitted::Full;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((
+            let item = (
                 ev,
                 Some((Arc::clone(counter), len)),
                 generation,
                 Some(PeerEventFence::new(&peers[&peer])),
-            ));
+            );
+            self.signal.push(|| tx.send(item).is_ok());
         }
         Emitted::Queued
     }
@@ -388,6 +401,13 @@ impl Shared {
     /// The room's listener closed it, not its own handle: say so once, so a
     /// game or status page polling the handle learns the room is gone ([`HostEvent::Failed`]).
     pub(crate) fn tell_listener_closed(&self) {
+        // The room's task and the listener can both get here: whichever comes
+        // second waits until the `Failed` is queued, as each closes the
+        // waiters ([`Shared::close_waiters`]) next.
+        let _telling = self
+            .telling_listener_closed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         if !self.listener_closed.swap(true, Ordering::AcqRel) {
             self.emit(HostEvent::Failed {
                 reason: LISTENER_SHUTDOWN_REASON.into(),
@@ -395,22 +415,51 @@ impl Shared {
         }
     }
 
+    /// The room has ended and its last event is queued: wake its waiters,
+    /// which read as closed from here ([`EventWaiter::is_closed`]). Called
+    /// after the final `Failed`, never before, so a thread that sees the
+    /// waiter closed and then drains `poll` finds it.
+    pub(crate) fn close_waiters(&self) {
+        self.signal.close();
+    }
+
     /// A start-up event (`Ready`, or a failure before the room is up). A room
     /// on a listener that has been retired since (its listener shut down, or
     /// its handle did) says nothing more: the handle has already heard
     /// `Failed`, or asked for the close. Checked under the peer lock, as
     /// [`Shared::retire`] sets the flag, so nothing slips between the two.
-    /// A room of its own always emits, as before.
-    fn emit_start(&self, ev: HostEvent) {
+    /// A room of its own always emits, as before. True if it emitted.
+    fn emit_start(&self, ev: HostEvent) -> bool {
         if self.seat.is_some() {
             let _held = self.peers.lock();
             if self.is_retired() {
-                return;
+                return false;
             }
             self.emit(ev);
         } else {
             self.emit(ev);
         }
+        true
+    }
+
+    /// A room on a listener, retired while it was still starting: if the
+    /// listener is shutting down (or gone), queue its `Failed` now, before
+    /// the room's waiters close, rather than leave it to the listener a
+    /// moment later. Told once, whichever side comes first.
+    fn tell_if_listener_closing(&self) {
+        let closing = self
+            .seat
+            .as_ref()
+            .is_some_and(|seat| seat.listener().is_none_or(|l| l.is_shutting_down()));
+        if closing {
+            self.tell_listener_closed();
+        }
+    }
+
+    /// Host migration protects rooms of at most [`MAX_PLAYERS`] seats: every
+    /// way of arming this room checks this first.
+    fn check_armable(&self) -> Result<(), String> {
+        check_armable_size(self.max_players)
     }
 
     /// A room failed to start. On a listener that is already gone this is the
@@ -420,11 +469,16 @@ impl Shared {
             if seat.listener().is_none() {
                 self.retire();
                 self.tell_listener_closed();
+                self.close_waiters();
                 return;
             }
         }
-        self.emit_start(HostEvent::Failed { reason });
+        let told = self.emit_start(HostEvent::Failed { reason });
         self.retire();
+        if !told {
+            self.tell_if_listener_closing();
+        }
+        self.close_waiters();
     }
 
     /// The current room code.
@@ -495,6 +549,23 @@ pub struct HostHandle {
 /// listener shuts down (see [`HostHandle::closed_by_listener`]).
 pub const LISTENER_SHUTDOWN_REASON: &str = "the listener shut down";
 
+/// The seats a room asking for `asked` gets under the ceiling `ceiling`
+/// ([`NetConfig::max_room_players`], already lowered for the transport if it
+/// holds fewer): `asked` clamped to `2..=ceiling`. An out-of-range ceiling is
+/// refused where the config is checked; here it is only kept from panicking.
+pub(crate) fn room_seats(asked: u8, ceiling: u8) -> u8 {
+    asked.clamp(2, ceiling.max(2))
+}
+
+/// Refuse to arm a room of `seats` seats for host migration when it has more
+/// than [`MAX_PLAYERS`].
+pub(crate) fn check_armable_size(seats: u8) -> Result<(), String> {
+    if seats > MAX_PLAYERS {
+        return Err(crate::ARM_REFUSAL.into());
+    }
+    Ok(())
+}
+
 /// Start hosting. Watch [`HostHandle::poll`] for `Ready` or `Failed`.
 pub fn host(cfg: &NetConfig, id: &Identity, room: RoomInfo) -> HostHandle {
     let relay: Option<Box<dyn RendezvousRelay>> = if cfg.relays.is_empty() {
@@ -543,6 +614,7 @@ fn host_inner(
     start_host(
         id,
         room,
+        cfg.max_room_players,
         cfg.host_has_player,
         relays_total,
         None,
@@ -573,6 +645,9 @@ pub(crate) fn start_session_endpoint(
     policy: crate::migration::EndpointPolicy,
 ) -> Result<HostHandle, String> {
     cfg.checked()?;
+    // The room this endpoint would open, clamped as `start_host_with` clamps
+    // it: a successor's (or a standby's) room is armed from the start.
+    check_armable_size(room_seats(room.max_players, cfg.max_room_players))?;
     cfg.check_migration_cap()?;
     cfg.advertised()?;
     policy
@@ -609,6 +684,7 @@ pub(crate) fn start_session_endpoint(
     Ok(start_host(
         id,
         room,
+        cfg.max_room_players,
         has_player,
         relays_total,
         None,
@@ -630,14 +706,16 @@ pub(crate) fn start_session_endpoint(
 }
 
 /// Everything about a host but its transport: the room code, the shared state
-/// and the handle. `task` gets the code, the clamped room, the
-/// shared state and the command channel, and returns the transport's loop,
-/// which runs on the crate runtime (the UDP loop above, or `virt`'s).
+/// and the handle. `task` gets the code, the room clamped to
+/// `2..=max_room_players` ([`room_seats`]), the shared state and the command
+/// channel, and returns the transport's loop, which runs on the crate runtime
+/// (the UDP loop above, or `virt`'s).
 // Crate-private entry point; bundling the arguments would be a refactor of host start-up.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn start_host<F, Fut>(
     id: &Identity,
     room: RoomInfo,
+    max_room_players: u8,
     host_has_player: bool,
     relays_total: usize,
     path_override: Option<PathKind>,
@@ -654,6 +732,7 @@ where
     start_host_with(
         id,
         room,
+        max_room_players,
         host_has_player,
         relays_total,
         path_override,
@@ -674,6 +753,7 @@ where
 pub(crate) fn start_host_with<F, Fut>(
     id: &Identity,
     room: RoomInfo,
+    max_room_players: u8,
     host_has_player: bool,
     relays_total: usize,
     path_override: Option<PathKind>,
@@ -702,7 +782,14 @@ where
     };
     let (ev_tx, ev_rx) = mpsc::channel();
     let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel();
-    let max_players = room.max_players.clamp(2, MAX_PLAYERS);
+    let max_players = room_seats(room.max_players, max_room_players);
+    // Only `start_session_endpoint` passes a pinned policy, and it refuses a
+    // room above MAX_PLAYERS before it gets here. An invariant, not a check:
+    // never install a policy on such a room.
+    assert!(
+        pinned.is_none() || check_armable_size(max_players).is_ok(),
+        "a pinned room above MAX_PLAYERS"
+    );
     let shared = Arc::new(Shared {
         peers: Mutex::new(HashMap::new()),
         session_policy: Mutex::new(pinned.as_ref().map(|(_, p)| p.clone())),
@@ -729,13 +816,16 @@ where
         invites: Mutex::new(HashMap::new()),
         open: AtomicBool::new(pinned.is_none()),
         max_peers: max_players as usize - usize::from(host_has_player),
+        max_players,
         next_peer,
         retired: AtomicBool::new(false),
         listener_closed: AtomicBool::new(false),
+        telling_listener_closed: Mutex::new(()),
         code: Mutex::new(code.clone()),
         announced: Mutex::new(Vec::new()),
         seat,
         ev_tx: Mutex::new(ev_tx),
+        signal: EventSignal::new(),
         relays_up: AtomicUsize::new(0),
         relays_total: AtomicUsize::new(relays_total),
         local_addr: Mutex::new(None),
@@ -758,8 +848,13 @@ where
         cmd_rx,
     );
     let s = Arc::clone(&shared);
+    let closer = CloseOnDrop(Arc::clone(&shared.signal));
     crate::runtime().spawn(async move {
         use futures_util::FutureExt;
+        // However the room's task ends, its waiters wake (a room that ends on
+        // its own closes them after its last event, and a virtual host's
+        // task does not retire the room).
+        let _closer = closer;
         // Backstop: nothing a peer sends should panic the host task, but if it
         // ever does, tell everyone the host is gone instead of leaving them
         // connected to a room that no longer answers.
@@ -775,6 +870,7 @@ where
             s.emit(HostEvent::Failed {
                 reason: "internal error".into(),
             });
+            s.close_waiters();
         }
     });
     HostHandle {
@@ -850,6 +946,10 @@ impl HostHandle {
 
     /// Whether the room has ended: shut down, closed by its listener, or its
     /// task failed. Nobody is seated in a closed room and it never recovers.
+    ///
+    /// A virtual-link host ([`crate::host_virtual`]) reports its end by its
+    /// [`HostEvent::Failed`] event only: stop its loop on that event, not on
+    /// this.
     pub fn is_closed(&self) -> bool {
         self.shared.is_retired()
     }
@@ -899,7 +999,14 @@ impl HostHandle {
     /// (`CLOSED`) and frees its slot, since pinning closes the room to
     /// ordinary joins anyway. Otherwise any LAN host could hold the pin off
     /// by opening a bare QUIC connection every few seconds.
+    ///
+    /// A room of more than [`MAX_PLAYERS`] seats ([`NetConfig::max_room_players`])
+    /// is refused, whatever the descriptor: host migration does not protect it.
+    /// The refusal comes here, after the session has been armed with a standby
+    /// and the ordinary players have been drained for the pin; nothing earlier
+    /// checks the size of the original room.
     pub fn pin_session(&self, descriptor: crate::migration::Descriptor) -> Result<(), String> {
+        self.shared.check_armable()?;
         if self.shared.seat.is_some() {
             // Admission of a pinned room (pending-handshake cap, refusals
             // before the hello) is built on the room owning its endpoint; a
@@ -970,6 +1077,9 @@ impl HostHandle {
         &self,
         certificate: crate::migration::MembershipCertificate,
     ) -> Result<(), String> {
+        // Only a pinned room gets this far, and no room above MAX_PLAYERS is
+        // ever pinned; checked here too so no path installs a policy on one.
+        self.shared.check_armable()?;
         let mut peers = self.shared.peers.lock().map_err(|_| "host peer lock")?;
         let mut current = self
             .shared
@@ -1269,7 +1379,8 @@ impl HostHandle {
     pub fn poll(&self) -> Option<HostEvent> {
         let receiver = self.events.lock().ok()?;
         loop {
-            let (ev, counter, generation, session_live) = receiver.try_recv().ok()?;
+            let (ev, counter, generation, session_live) =
+                self.shared.signal.pop(|| receiver.try_recv().ok())?;
             if let Some((c, len)) = counter {
                 c.release(len);
             }
@@ -1420,6 +1531,13 @@ impl HostHandle {
         self.link(peer).map(|l| l.rtt_ms())
     }
 
+    /// The statistics of `peer`'s link, read now; `None` if `peer` is not
+    /// connected. See [`crate::LinkStats`]. The counters belong to the
+    /// connection, so a peer that reconnects starts again at zero.
+    pub fn link_stats(&self, peer: PeerId) -> Option<crate::LinkStats> {
+        self.link(peer).map(|l| l.link_stats())
+    }
+
     /// `(connected, configured)` relays.
     pub fn relays_connected(&self) -> (usize, usize) {
         (
@@ -1449,7 +1567,17 @@ impl HostHandle {
         self.shutdown_inner(Duration::from_millis(1000));
     }
 
+    /// Something to block a thread on until this room has an event for
+    /// [`HostHandle::poll`]: see [`EventWaiter::wait`]. For a dedicated host
+    /// or a game's network thread; a game paced by its display polls once a
+    /// frame instead.
+    pub fn waiter(&self) -> EventWaiter {
+        EventWaiter::new(&self.shared.signal)
+    }
+
     fn shutdown_inner(&self, wait: Duration) {
+        // Wake the room's waiters now, not after the close has flushed.
+        self.shared.signal.close();
         if self.shut.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -1475,6 +1603,8 @@ impl HostHandle {
 impl Drop for HostHandle {
     fn drop(&mut self) {
         self.shutdown_inner(Duration::from_millis(200));
+        // The queue goes with the handle: a waiter left behind has nothing to wait for.
+        self.shared.signal.detach();
     }
 }
 
@@ -1681,6 +1811,9 @@ impl HostTask {
         if self.shared.seat.is_some() && self.shared.is_retired() {
             // Closed while starting (the listener went, or the handle did):
             // no `Ready`, and the loop below would only close what is closed.
+            // The listener's `Failed` goes first, so it is queued before the
+            // task's end closes the waiters.
+            self.shared.tell_if_listener_closing();
             return;
         }
         self.shared.public_discovery_available.store(
@@ -1903,6 +2036,7 @@ impl HostTask {
         if by_listener {
             self.shared.tell_listener_closed();
         }
+        self.shared.close_waiters();
         if let Some(ep) = &endpoint {
             ep.close(close::HOST_SHUTDOWN.into(), b"host left");
         }
@@ -2091,7 +2225,7 @@ impl HostTask {
             .map(|peers| self.shared.max_peers.saturating_sub(peers.len()))
             .unwrap_or(0);
         if seats > 0 {
-            if let Ok(event) = room.announce(&self.shared.host_keys, seats as u8) {
+            if let Ok(event) = room.announce(&self.shared.host_keys, seats) {
                 let _ = relay.publish(&event);
             }
         }
@@ -3021,12 +3155,14 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
     let (s1, s2) = (Arc::clone(&shared), Arc::clone(&shared));
     let (reliable_q, lossy_q) = (Arc::new(Inbound::default()), Arc::new(Inbound::default()));
     let inbound = shared.limits.inbound;
+    let counters = Arc::clone(&link.counters);
     let ended = quic::pump(
         conn,
         send,
         recv,
         out_rx,
         Arc::clone(&link.queued),
+        Arc::clone(&counters),
         link.max_reliable_len,
         move |bytes| {
             // A detached peer's frames were on the way before its kick: drop
@@ -3042,7 +3178,7 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
         },
         move |bytes| {
             // Over the cap: dropped, as the network might have.
-            s2.emit_counted(
+            let emitted = s2.emit_counted(
                 peer,
                 generation,
                 HostEvent::Lossy { peer, bytes },
@@ -3050,6 +3186,9 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
                 MAX_QUEUED_LOSSY,
                 usize::MAX,
             );
+            if emitted == Emitted::Full {
+                counters.inbound_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         },
     )
     .await;
@@ -4074,5 +4213,45 @@ mod advertise_tests {
     fn an_advertise_only_host_sends_no_punch() {
         assert!(punches_seen(false) > 0, "control: an ordinary host punches");
         assert_eq!(punches_seen(true), 0, "an advertise-only host punched");
+    }
+}
+
+#[cfg(test)]
+mod room_size_tests {
+    use super::*;
+
+    fn seats(cfg: &NetConfig, asked: u8, virtual_links: bool) -> (u8, usize) {
+        let room = RoomInfo {
+            name: "r".into(),
+            max_players: asked,
+        };
+        let h = if virtual_links {
+            let (_tx, rx) = crate::virtual_link_queue(4);
+            crate::host_virtual(cfg, &Identity::ephemeral(), room, rx)
+        } else {
+            host(cfg, &Identity::ephemeral(), room)
+        };
+        let out = (h.shared.max_players, h.shared.max_peers);
+        h.shutdown();
+        out
+    }
+
+    /// The room size kept in the shared state follows the ceiling, and a room
+    /// on virtual links never holds more than its 32 links.
+    #[test]
+    fn a_room_is_clamped_to_the_ceiling_and_a_virtual_room_to_its_32_links() {
+        let mut cfg = NetConfig::new(std::env::temp_dir(), "room-size-test").lan_only();
+        cfg.lan_port = 0;
+        cfg.host_has_player = false;
+        assert_eq!(seats(&cfg, 16, false), (8, 8));
+        assert_eq!(seats(&cfg, 16, true), (8, 8));
+        cfg.max_room_players = 255;
+        assert_eq!(seats(&cfg, 200, false), (200, 200));
+        assert_eq!(seats(&cfg, 1, false), (2, 2));
+        assert_eq!(seats(&cfg, 200, true), (32, 32));
+        assert_eq!(seats(&cfg, 20, true), (20, 20));
+        cfg.host_has_player = true;
+        assert_eq!(seats(&cfg, 255, true), (32, 31));
+        assert_eq!(seats(&cfg, 255, false), (255, 254));
     }
 }

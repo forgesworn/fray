@@ -15,7 +15,8 @@ use crate::relay::{MultiRelay, RendezvousRelay, TagFilter};
 use crate::rendezvous::{
     new_session_id, open_answer, open_public_answer, seal_offer, Answer, Offer, KIND_JOIN_ANSWER,
 };
-use crate::room::{derive_days, derive_invite_days, normalize_code, utc_today};
+use crate::room::{derive_days, derive_invite_days, normalize_code, utc_today, RoomSecrets};
+use crate::wait::{CloseOnDrop, EventSignal, EventWaiter};
 use crate::{
     ClientEvent, DisconnectReason, FailReason, Identity, JoinStage, LanRoom, NetConfig, PathKind,
     NET_PROTOCOL_VERSION,
@@ -45,7 +46,13 @@ type Queued = (ClientEvent, Option<(Arc<Inbound>, usize)>);
 struct Shared {
     local_key: [u8; 32],
     link: Mutex<Option<Link>>,
+    /// The event queue. Every send on it goes through `signal`
+    /// ([`EventSignal::push`]), so a thread in [`EventWaiter::wait`] cannot
+    /// miss an event.
     ev_tx: Mutex<mpsc::Sender<Queued>>,
+    /// The count of queued events and the condition variable behind
+    /// [`ClientHandle::waiter`].
+    signal: Arc<EventSignal>,
     closing: AtomicBool,
     migration: Mutex<Option<crate::migration::ConnectionBinding>>,
 }
@@ -53,7 +60,7 @@ struct Shared {
 impl Shared {
     fn emit(&self, ev: ClientEvent) {
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((ev, None));
+            self.signal.push(|| tx.send((ev, None)).is_ok());
         }
     }
 
@@ -72,7 +79,8 @@ impl Shared {
             return false;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let _ = tx.send((ev, Some((Arc::clone(counter), len))));
+            let item = (ev, Some((Arc::clone(counter), len)));
+            self.signal.push(|| tx.send(item).is_ok());
         }
         true
     }
@@ -251,6 +259,7 @@ pub(crate) fn spawn(cfg: &NetConfig, id: &Identity, target: Target) -> ClientHan
         local_key: id.pubkey().to_bytes(),
         link: Mutex::new(None),
         ev_tx: Mutex::new(ev_tx),
+        signal: EventSignal::new(),
         closing: AtomicBool::new(false),
         migration: Mutex::new(None),
     });
@@ -259,8 +268,12 @@ pub(crate) fn spawn(cfg: &NetConfig, id: &Identity, target: Target) -> ClientHan
     let keys = id.keys().clone();
     let attestation = id.attestation().map(str::to_string);
     let inbox_relays = cfg.inbox_relays.clone();
+    let closer = CloseOnDrop(Arc::clone(&shared.signal));
     let task = crate::runtime().spawn(async move {
         use futures_util::FutureExt;
+        // The connection is over when this task ends, however it ends (it
+        // returns after its last event, panics, or is aborted): wake waiters.
+        let closer = closer;
         let run = std::panic::AssertUnwindSafe(run(
             cfg,
             keys,
@@ -279,6 +292,7 @@ pub(crate) fn spawn(cfg: &NetConfig, id: &Identity, target: Target) -> ClientHan
                 reason: DisconnectReason::Error("internal error".into()),
             });
         }
+        drop(closer);
         let _ = done_tx.send(());
     });
     ClientHandle {
@@ -352,7 +366,9 @@ impl ClientHandle {
     }
 
     pub fn poll(&self) -> Option<ClientEvent> {
-        let (ev, counter) = self.events.lock().ok()?.try_recv().ok()?;
+        let receiver = self.events.lock().ok()?;
+        let (ev, counter) = self.shared.signal.pop(|| receiver.try_recv().ok())?;
+        drop(receiver);
         if let Some((c, len)) = counter {
             c.release(len);
         }
@@ -375,6 +391,13 @@ impl ClientHandle {
         self.link().map(|l| l.rtt_ms())
     }
 
+    /// The statistics of the link to the host, read now; `None` while not
+    /// connected. See [`crate::LinkStats`]. The counters belong to the
+    /// connection.
+    pub fn link_stats(&self) -> Option<crate::LinkStats> {
+        self.link().map(|l| l.link_stats())
+    }
+
     pub fn is_connected(&self) -> bool {
         self.link().is_some()
     }
@@ -385,7 +408,17 @@ impl ClientHandle {
         self.shutdown_inner(Duration::from_millis(300));
     }
 
+    /// Something to block a thread on until this connection has an event for
+    /// [`ClientHandle::poll`]: see [`EventWaiter::wait`]. For a headless
+    /// client or a game's network thread; a game paced by its display polls
+    /// once a frame instead.
+    pub fn waiter(&self) -> EventWaiter {
+        EventWaiter::new(&self.shared.signal)
+    }
+
     fn shutdown_inner(&self, wait: Duration) {
+        // Wake waiters now, not after the close has gone out.
+        self.shared.signal.close();
         if self.shared.closing.swap(true, Ordering::Relaxed) {
             return;
         }
@@ -409,6 +442,8 @@ impl ClientHandle {
 impl Drop for ClientHandle {
     fn drop(&mut self) {
         self.shutdown_inner(Duration::from_millis(100));
+        // The queue goes with the handle: a waiter left behind has nothing to wait for.
+        self.shared.signal.detach();
     }
 }
 
@@ -778,12 +813,14 @@ async fn run(
     let (s1, s2) = (Arc::clone(&shared), Arc::clone(&shared));
     let (reliable_q, lossy_q) = (Arc::new(Inbound::default()), Arc::new(Inbound::default()));
     let inbound = cfg.client_inbound;
+    let counters = Arc::clone(&link.counters);
     let ended = quic::pump(
         conn,
         send,
         recv,
         out_rx,
         Arc::clone(&link.queued),
+        Arc::clone(&counters),
         link.max_reliable_len,
         move |b| {
             s1.emit_counted(
@@ -794,12 +831,14 @@ async fn run(
             )
         },
         move |b| {
-            s2.emit_counted(
+            if !s2.emit_counted(
                 ClientEvent::Lossy(b),
                 &lossy_q,
                 MAX_QUEUED_LOSSY,
                 usize::MAX,
-            );
+            ) {
+                counters.inbound_dropped.fetch_add(1, Ordering::Relaxed);
+            }
         },
     )
     .await;
