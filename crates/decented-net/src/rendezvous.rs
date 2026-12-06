@@ -184,6 +184,74 @@ pub fn seal_answer(host: &Keys, joiner: &PublicKey, answer: &Answer) -> Result<E
     )
 }
 
+/// Public answers use the listed room key and send an admission token inside
+/// the same encrypted payload as the candidates. Private answers keep their
+/// existing format and use a fresh signing key.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct PublicAnswer {
+    #[serde(flatten)]
+    answer: Answer,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    admit: Option<String>,
+}
+
+pub(crate) fn seal_public_answer(
+    room: &Keys,
+    joiner: &PublicKey,
+    answer: Answer,
+    token: &[u8; 32],
+) -> Result<Event, String> {
+    let admit = answer.accepted.then(|| hex::encode(token));
+    seal(
+        room,
+        joiner,
+        KIND_JOIN_ANSWER,
+        Tag::public_key(*joiner),
+        &PublicAnswer { answer, admit },
+    )
+}
+
+pub(crate) fn open_public_answer(
+    joiner: &Keys,
+    room: PublicKey,
+    ev: &Event,
+    session: &str,
+    now: u64,
+) -> Result<(Answer, Option<[u8; 32]>), RendezvousError> {
+    let recipient = joiner.public_key().to_hex();
+    if ev.pubkey != room
+        || ev.tags.len() != 1
+        || !ev
+            .tags
+            .iter()
+            .any(|tag| tag.as_slice() == ["p", &recipient])
+    {
+        return Err(RendezvousError::PubkeyMismatch);
+    }
+    let PublicAnswer { answer, admit } = open(joiner, ev, KIND_JOIN_ANSWER)?;
+    let answer = check_answer(answer, session, now)?;
+    let token = match (answer.accepted, admit) {
+        (true, Some(token)) => {
+            let mut bytes = [0; 32];
+            hex::decode_to_slice(&token, &mut bytes)
+                .map_err(|_| RendezvousError::Parse("invalid public admission token".into()))?;
+            if token != hex::encode(bytes) {
+                return Err(RendezvousError::Parse(
+                    "invalid public admission token".into(),
+                ));
+            }
+            Some(bytes)
+        }
+        (false, None) => None,
+        _ => {
+            return Err(RendezvousError::Parse(
+                "invalid public admission token".into(),
+            ))
+        }
+    };
+    Ok((answer, token))
+}
+
 /// Verify, decrypt and check an answer to our offer `session`.
 pub fn open_answer(
     joiner: &Keys,
@@ -191,7 +259,10 @@ pub fn open_answer(
     session: &str,
     now: u64,
 ) -> Result<Answer, RendezvousError> {
-    let mut answer: Answer = open(joiner, ev, KIND_JOIN_ANSWER)?;
+    check_answer(open(joiner, ev, KIND_JOIN_ANSWER)?, session, now)
+}
+
+fn check_answer(mut answer: Answer, session: &str, now: u64) -> Result<Answer, RendezvousError> {
     if answer.session != session {
         return Err(RendezvousError::WrongSession);
     }

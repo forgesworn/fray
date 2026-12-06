@@ -12,8 +12,10 @@ use nostr::{Keys, PublicKey};
 use crate::nat::candidates::{dialable, parse_addrs};
 use crate::quic::{self, close, Ended, Inbound, Link};
 use crate::relay::{MultiRelay, RendezvousRelay, TagFilter};
-use crate::rendezvous::{new_session_id, open_answer, seal_offer, Answer, Offer, KIND_JOIN_ANSWER};
-use crate::room::{derive_days, derive_invite_days, normalize_code, utc_today, RoomSecrets};
+use crate::rendezvous::{
+    new_session_id, open_answer, open_public_answer, seal_offer, Answer, Offer, KIND_JOIN_ANSWER,
+};
+use crate::room::{derive_days, derive_invite_days, normalize_code, utc_today};
 use crate::{
     ClientEvent, DisconnectReason, FailReason, Identity, JoinStage, LanRoom, NetConfig, PathKind,
     NET_PROTOCOL_VERSION,
@@ -94,6 +96,12 @@ pub(crate) enum Target {
         host_key: PublicKey,
         relay: Box<dyn RendezvousRelay>,
         fixed_day: Option<u64>,
+    },
+    /// A verified public room, with its own NIP-44 offer recipient.
+    Public {
+        room_key: PublicKey,
+        host_key: PublicKey,
+        relay: Box<dyn RendezvousRelay>,
     },
     /// Address and the LAN admission token (hex) from the beacon.
     Lan(
@@ -545,7 +553,7 @@ async fn run(
                 }
             }
         }
-        room_target @ (Target::Code(..) | Target::Invite { .. }) => {
+        room_target @ (Target::Code(..) | Target::Invite { .. } | Target::Public { .. }) => {
             // A code join and an invite join rendezvous the same way. They
             // differ in where the room secrets come from, and an invite pins
             // the host's key.
@@ -562,6 +570,11 @@ async fn run(
                     relay,
                     fixed_day,
                 } => (RoomSource::Invite(secret), relay, fixed_day, Some(host_key)),
+                Target::Public {
+                    room_key,
+                    host_key,
+                    relay,
+                } => (RoomSource::Public(room_key), relay, None, Some(host_key)),
                 _ => unreachable!("matched as a room target above"),
             };
             let prep =
@@ -577,27 +590,44 @@ async fn run(
             let rooms = match &source {
                 RoomSource::Code(code) => derive_days(&cfg.app_tag, code, day).await,
                 RoomSource::Invite(secret) => derive_invite_days(&cfg.app_tag, secret, day),
+                RoomSource::Public(_) => Ok(Vec::new()),
             };
             let rooms = match rooms {
                 Ok(r) => r,
                 Err(e) => return fail(JoinStage::Preparing, FailReason::Network(e)),
             };
-            tokens = rooms.iter().map(|r| r.admit).collect();
+            let (routes, room_key) = match source {
+                RoomSource::Public(key) => {
+                    (vec![(crate::discovery::offer_tag(key), key)], Some(key))
+                }
+                _ => (
+                    rooms
+                        .iter()
+                        .map(|r| (r.tag.clone(), r.keys.public_key()))
+                        .collect(),
+                    None,
+                ),
+            };
             // A throwaway key for everything relays see: the install's identity
             // only ever appears inside the encrypted QUIC session.
             let relay_keys = Keys::generate();
             let found = match find_host(
                 &relay_keys,
-                &rooms,
+                &routes,
                 &session,
                 &prep.candidates,
                 relay.as_ref(),
-                pinned.as_ref(),
+                pinned,
+                room_key,
             )
             .await
             {
                 Ok(f) => f,
                 Err(reason) => return fail(JoinStage::FindingHost, reason),
+            };
+            tokens = match found.admit {
+                Some(token) => vec![token],
+                None => rooms.iter().map(|r| r.admit).collect(),
             };
             let answer = found.answer.clone();
             // An invite names its host: `find_host` already set aside any
@@ -799,6 +829,8 @@ enum RoomSource {
     Code(String),
     /// An invite's 32-byte secret.
     Invite([u8; 32]),
+    /// The offer recipient for a publicly listed room.
+    Public(PublicKey),
 }
 
 /// Bind the QUIC socket of a joiner dialling a local host (a LAN room or a
@@ -904,6 +936,7 @@ struct Found {
     answer: Answer,
     signer: PublicKey,
     at: Instant,
+    admit: Option<[u8; 32]>,
 }
 
 /// Subscribe for our answer, wait for a relay, send the offer (re-sending it
@@ -917,19 +950,26 @@ struct Found {
 /// real host's answer is still waited for until the normal deadline.
 async fn find_host(
     keys: &Keys,
-    rooms: &[RoomSecrets],
+    routes: &[(String, PublicKey)],
     session: &str,
     candidates: &[crate::rendezvous::Candidate],
     relay: &dyn RendezvousRelay,
-    pinned: Option<&PublicKey>,
+    pinned: Option<PublicKey>,
+    room_key: Option<PublicKey>,
 ) -> Result<Found, FailReason> {
     // Only answers that open for this session (and, for an invite, name its
     // host) may take a queue slot, so a flood of junk can never push out the
     // real one.
-    let (k, sess, pin) = (keys.clone(), session.to_string(), pinned.copied());
+    let (k, sess) = (keys.clone(), session.to_string());
+    let decode = move |keys: &Keys, ev: &nostr::Event, session: &str| {
+        let now = crate::unix_now();
+        match room_key {
+            Some(room) => open_public_answer(keys, room, ev, session, now),
+            None => open_answer(keys, ev, session, now).map(|answer| (answer, None)),
+        }
+    };
     relay.set_accept(Some(Arc::new(move |ev: &nostr::Event| {
-        open_answer(&k, ev, &sess, crate::unix_now())
-            .is_ok_and(|a| names_pinned_host(&a, pin.as_ref()))
+        decode(&k, ev, &sess).is_ok_and(|(a, _)| names_pinned_host(&a, pinned.as_ref()))
     })));
     // The answer subscription goes first: answers are ephemeral and never stored.
     relay
@@ -963,27 +1003,33 @@ async fn find_host(
                 candidates: candidates.to_vec(),
                 sent_at: crate::unix_now(),
             };
-            for room in rooms.iter().take(if round == 0 { 1 } else { rooms.len() }) {
-                let ev = seal_offer(keys, &room.keys.public_key(), &room.tag, &offer)
-                    .map_err(FailReason::Network)?;
+            for (tag, recipient) in routes
+                .iter()
+                .take(if round == 0 { 1 } else { routes.len() })
+            {
+                let ev = seal_offer(keys, recipient, tag, &offer).map_err(FailReason::Network)?;
                 relay.publish(&ev).map_err(FailReason::Network)?;
             }
             last_offer = Some(Instant::now());
             round += 1;
         }
         while let Some(ev) = relay.try_recv() {
-            match open_answer(keys, &ev, session, crate::unix_now()) {
-                Ok(a) if !names_pinned_host(&a, pinned) => {
+            match decode(keys, &ev, session) {
+                Ok((a, _)) if !names_pinned_host(&a, pinned.as_ref()) => {
                     log::warn!("[join] ignoring an answer naming a host other than the invite's");
                 }
-                Ok(a) if a.accepted => {
+                Ok((a, _)) if room_key.is_some() && a.accepted && a.v != NET_PROTOCOL_VERSION => {
+                    return Err(FailReason::VersionMismatch);
+                }
+                Ok((a, admit)) if a.accepted => {
                     return Ok(Found {
                         answer: a,
                         signer: ev.pubkey,
                         at: Instant::now(),
+                        admit,
                     })
                 }
-                Ok(a) => {
+                Ok((a, _)) => {
                     return Err(match a.reason.as_deref() {
                         Some("full") => FailReason::RoomFull,
                         Some("closed") => FailReason::RoomClosed,
@@ -1061,6 +1107,7 @@ mod tests {
             },
             signer: relay.public_key(),
             at: Instant::now(),
+            admit: None,
         }
     }
 

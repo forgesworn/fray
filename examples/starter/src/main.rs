@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
-use fray_net::{ClientHandle, Identity, LanRoom, NetConfig, RoomInfo};
+use fray_net::{discovery, ClientHandle, Identity, LanRoom, NetConfig, RoomInfo};
 use fray_starter::{ClientNote, ClientSession, HostNote, HostSession, APP_TAG};
 
 const USAGE: &str = "\
@@ -26,6 +26,8 @@ COMMON OPTIONS
                      The relays you reach can see that a lookup happened and your
                      IP address, and so can the STUN servers asked for your public
                      address; they do not see game messages.
+  --public-relay URL List or find an open game at the given relay. The host's
+                     game identity is public. STUN and UDP work as in --code.
 
 HOST OPTIONS
   --max-players N    Seats (2 to 8, default 4); the host's own seat counts unless --dedicated
@@ -46,6 +48,7 @@ struct Options {
     lan_port: Option<u16>,
     seconds: Option<u64>,
     public_relays: bool,
+    public_discovery: Option<String>,
     max_players: Option<u8>,
     dedicated: bool,
     until_empty: bool,
@@ -65,6 +68,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--lan-port" => o.lan_port = Some(number(&flag, &value("a port")?)?),
             "--seconds" => o.seconds = Some(number(&flag, &value("a number")?)?),
             "--code" => o.public_relays = true,
+            "--public-relay" => o.public_discovery = Some(value("a relay WebSocket URL")?),
             "--max-players" => o.max_players = Some(number(&flag, &value("a number")?)?),
             "--dedicated" => o.dedicated = true,
             "--until-empty" => o.until_empty = true,
@@ -74,6 +78,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--find-seconds" => o.find_seconds = Some(number(&flag, &value("a number")?)?),
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if o.public_discovery.is_some()
+        && (o.public_relays || o.room_code.is_some() || o.addr.is_some())
+    {
+        return Err("--public-relay chooses discovery without a code or direct address".into());
     }
     Ok(o)
 }
@@ -117,7 +126,11 @@ fn setup(o: &Options) -> Result<(NetConfig, Identity), String> {
         .clone()
         .unwrap_or_else(|| std::env::temp_dir().join(APP_TAG));
     let mut config = NetConfig::new(data_dir, APP_TAG);
-    if !o.public_relays {
+    if let Some(relay) = &o.public_discovery {
+        config.relays = vec![relay.clone()];
+        config.relay_fallback = false;
+        config.lan_beacon = false;
+    } else if !o.public_relays {
         config = config.lan_only();
     }
     if let Some(port) = o.lan_port {
@@ -150,6 +163,11 @@ fn run_host(o: &Options) -> Result<(), String> {
         );
     }
     let mut session = HostSession::new(fray_net::host(&config, &identity, room));
+    let scope = o
+        .public_discovery
+        .as_ref()
+        .map(|_| starter_scope(&config))
+        .transpose()?;
     let end = o.seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let started = Instant::now();
     let mut next_state = started;
@@ -160,7 +178,14 @@ fn run_host(o: &Options) -> Result<(), String> {
         let mut failed = None;
         for note in session.poll(now) {
             match note {
-                HostNote::Ready { code } => announce(&session, &code),
+                HostNote::Ready { code } => {
+                    if let Some(scope) = &scope {
+                        let opening = session.handle().enable_public_discovery(scope.clone())?;
+                        println!("Discoverable room: {}", opening.room_key);
+                    } else {
+                        announce(&session, &code);
+                    }
+                }
                 HostNote::PlayerJoined { player, name } => {
                     ever_joined = true;
                     println!("player {player} joined: {name}");
@@ -226,6 +251,18 @@ fn start_join(
     config: &NetConfig,
     identity: &Identity,
 ) -> Result<ClientHandle, String> {
+    if o.public_discovery.is_some() {
+        let mut browser = discovery::Browser::new(starter_scope(config)?, config)?;
+        let deadline = Instant::now() + Duration::from_secs(o.find_seconds.unwrap_or(10));
+        while Instant::now() < deadline {
+            if let Some(listing) = browser.poll().max_by_key(|room| room.created_at()) {
+                println!("Found public room {}", listing.room_key());
+                return listing.join(config, identity);
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        return Err("No compatible public room found on the relay.".into());
+    }
     if o.public_relays {
         let code = o
             .room_code
@@ -244,6 +281,10 @@ fn start_join(
     let room = find_lan_room(config, wait).ok_or("No room found on the LAN.")?;
     println!("Found room {:?} ({})", room.name, room.code);
     Ok(fray_net::join_lan(config, identity, &room))
+}
+
+fn starter_scope(config: &NetConfig) -> Result<discovery::Scope, String> {
+    discovery::Scope::new("dev.forgesworn.fray.starter", 1, config)
 }
 
 fn find_lan_room(config: &NetConfig, timeout: Duration) -> Option<LanRoom> {

@@ -1,0 +1,296 @@
+# Fray public room discovery v1 draft
+
+Fray games may list joinable rooms on shared Nostr relays. The same relay can
+serve several games and several rooms run by one host identity. Discovery
+uses signed, ephemeral [NIP-01] events. Fray negotiates a direct UDP path and
+runs authenticated QUIC after discovery. Both sides need relays in common
+and a reachable gameplay path. Each game decides whom it admits and how its
+own gameplay protocol works.
+
+## Try discovery on a ForgeSworn Node
+
+Enable the relay with `./bin/forgesworn-node setup --fray-relay`, or set
+`FRAY_RELAY=true` in the node's `.env` and run `./bin/forgesworn-node up`.
+On NixOS set `services.forgesworn-node.frayRelay = true`. Use the node's
+public HTTPS hostname in the WebSocket URL below. Use a node build whose
+relay allows kinds `24787`, `20910` and `20911`.
+
+From the Fray checkout, start the host in one terminal and the client in another.
+
+```sh
+cargo run --locked -p fray-starter -- host --name "Public practice" --public-relay wss://node.example.org/fray/relay
+cargo run --locked -p fray-starter -- join --name "Player" --public-relay wss://node.example.org/fray/relay
+```
+
+The host prints `Discoverable room` and the public room key. The client prints
+`Found public room`, then `connected to "Public practice"`, followed by
+game state. Add `--data-dir` with a directory dedicated to the public host if
+the starter should keep its identity across restarts.
+
+## Add discovery to a game
+
+Use `fray_net::discovery` with the Fray transport already used by the game.
+Give the game a stable ID under your own namespace and use the existing
+Fray app tag. Choose one game compatibility number for builds that can play
+together. Increase it when an older build would misread gameplay messages.
+Fray adds its own transport version and the discovery format version to the
+topic automatically. Leave LAN beacons enabled if the game also offers LAN
+play, or set `NetConfig::lan_beacon = false` for a public-only lobby.
+
+1. Configure the same operator-selected relay URLs on the host and client,
+   using `NetConfig::relays`, and set `relay_fallback` to `false`.
+2. Create one `Scope` from the game's ID, compatibility number and config.
+   Start the host normally. Call `enable_public_discovery` once it emits
+   `HostEvent::Ready` and the player or operator has opted into listing.
+3. Construct a `Browser` with the same scope and poll it alongside the game.
+   Show the host, room key and advertised seats as needed. Call `Listing::join`
+   on the selected entry, then poll the returned `ClientHandle` for normal
+   Fray connection events. Pick rooms according to the game's own policy.
+4. Call `disable_public_discovery` when the operator takes the room private.
+   For a temporary pause in admission during play, use `set_open(false)`.
+   Use a runtime identity intended to be public for advertised rooms.
+
+```rust
+use std::path::Path;
+
+use fray_net::discovery::{Browser, PublicOpening, Scope};
+use fray_net::{ClientHandle, HostEvent, HostHandle, Identity, NetConfig, PublicKey};
+
+fn discovery_config(data_dir: &Path, relay_url: &str) -> Result<(NetConfig, Scope), String> {
+    let mut cfg = NetConfig::new(data_dir, "my-game/net-v2");
+    cfg.relays = vec![relay_url.to_owned()];
+    cfg.relay_fallback = false;
+    let scope = Scope::new("org.example.my-game", 2, &cfg)?;
+    Ok((cfg, scope))
+}
+
+// Call from the host's event loop once public play has been enabled in the game.
+fn advertise_after_ready(
+    host: &HostHandle,
+    event: &HostEvent,
+    scope: &Scope,
+) -> Result<Option<PublicOpening>, String> {
+    match event {
+        HostEvent::Ready { .. } => host.enable_public_discovery(scope.clone()).map(Some),
+        HostEvent::Failed { reason } => Err(reason.clone()),
+        _ => Ok(None),
+    }
+}
+
+// Keep the returned browser open while the lobby picker is visible.
+fn browse(scope: Scope, cfg: &NetConfig) -> Result<Browser, String> {
+    Browser::new(scope, cfg)
+}
+
+fn join_selected_room(
+    browser: &mut Browser,
+    cfg: &NetConfig,
+    player: &Identity,
+    host_key: PublicKey,
+    room_key: PublicKey,
+) -> Result<Option<ClientHandle>, String> {
+    browser
+        .poll()
+        .find(|room| room.host_key() == host_key && room.room_key() == room_key)
+        .map(|room| room.join(cfg, player))
+        .transpose()
+}
+```
+
+Start and poll the host as usual with `fray_net::host` and `HostHandle::poll`.
+Keep the returned `PublicOpening` while public admission is enabled. For a
+game with an allowlist, match `Admission::Invite(id)` in `HostEvent::PeerJoined`
+to `opening.admission_id`, then check the peer's credentials before handing
+them game state or accepting gameplay messages. A game can advertise several
+rooms from one `Listener` by enabling discovery on each ready `HostHandle`.
+Represent a selected listing by both keys so two rooms from the same runtime
+identity remain distinct. If a listing expires before selection, wait for
+another renewal or let the player pick another room.
+
+See the [starter source](../examples/starter/src/main.rs) for complete loops
+and [Fray's getting-started guide](getting-started.md) for game messages.
+
+## Event kinds
+
+| Kind | Purpose | Event signer | Indexed tags |
+| --- | --- | --- | --- |
+| `24787` | Open public room with free seats | Host's Fray runtime key | `t` compatibility topic, `p` room offer key |
+| `20910` | Encrypted join offer | Joiner's throwaway key | `t` room offer topic |
+| `20911` | Encrypted join answer | Listed room offer key | `p` joiner's throwaway key |
+| `24786` | Released Winter Grid Quick Play listing | Dispatch runtime key | `t` legacy game topic |
+
+## Listing
+
+A host explicitly enables discovery for one open room. It generates a fresh
+secp256k1 offer keypair and a random 32-byte admission token for this public
+opening. Keep the private key and token out of the listing. Sign a kind
+`24787` event with the host's Fray runtime identity. This kind is provisional.
+
+The event has exactly these two tags in this order.
+
+```json
+[
+  ["t", "fray-v1:<game-id-hex>:<game-version>:<fray-version>:<app-tag-hex>"],
+  ["p", "<room-offer-public-key-hex>"]
+]
+```
+
+`game-id-hex` encodes 1–96 UTF-8 bytes of the stable game ID, which a publisher
+can namespace with its reverse-DNS name. `app-tag-hex` encodes 1–128 UTF-8 bytes
+of the exact Fray `NetConfig::app_tag`. Both encodings use lowercase hexadecimal
+with no Unicode normalisation or case folding of the inputs. `game-version`
+is the game's compatibility version. `fray-version` is Fray's
+`NET_PROTOCOL_VERSION`. Both use unsigned decimal `u32` with no leading zeros
+except `0`. Choose a new game version when the gameplay messages become
+incompatible. These fields narrow search to peers that speak the same protocol.
+
+For `org.example.my-game`, game version `2`, Fray protocol `7` and app tag
+`my-game/net-v2`, the exact topic is the following single string.
+
+```text
+fray-v1:6f72672e6578616d706c652e6d792d67616d65:2:7:6d792d67616d652f6e65742d7632
+```
+
+The `p` value is the room's 32-byte x-only public key in 64 lowercase hex
+characters. It identifies both the room opening and the offer recipient.
+The event `content` is one ASCII digit `1` to `8`, giving available remote
+player seats. It is an availability hint. The running host decides whether
+space remains when a join arrives.
+
+## Browse and renew
+
+Subscribe live with `{"kinds":[24787],"#t":["<topic>"]}`. A complete [NIP-01]
+request using the example topic is below. The filter omits `limit` because the
+subscription relies on live deliveries of ephemeral events.
+
+```json
+["REQ", "my-game-discovery", {"kinds": [24787], "#t": ["fray-v1:6f72672e6578616d706c652e6d792d67616d65:2:7:6d792d67616d652f6e65742d7632"]}]
+```
+
+Validate the event ID, Schnorr signature, kind, exact tag shapes, scope and
+free-seat count. Reject listings older than eight seconds or ahead of the
+client clock by more than five seconds. Deduplicate by
+`(event.pubkey, room offer public key)`. A newer
+`created_at` wins. For equal timestamps the lexicographically smaller event
+ID wins. Drop expired entries, bound retained rooms and concurrent joins,
+and re-establish the live subscription after a relay reconnect. The Rust
+browser retains up to 64 rooms and admits at most 64 listing events per signer
+per ten seconds. Schedule renewals within that shared budget when running
+many rooms under one identity. A valid event proves which runtime key signed
+it. Games may use their own trusted host lists.
+
+Renew every two to three seconds while open and with seats available,
+staggered across rooms. Send the room's offer subscription before publishing
+a listing. Suspend listing renewals and retry if the subscription cannot be
+queued.
+Stop renewing when full, closed or offline. A missed event is replaced by a
+later renewal and the browser expires stale entries locally. Disabling public
+admission revokes the token for new peers immediately and stops answering for
+the offer key. Enabling it again generates a new key and token. A temporary
+`set_open(false)` pause defers new joins and renewals for the current opening.
+No listing is required for rooms using private invites, codes or LAN.
+
+## Join
+
+Use the same relays as discovery. The joiner creates a fresh throwaway key
+and session ID, then subscribes with `{"kinds":[20911],"#p":["<joiner-key>"]}`.
+Send a Fray kind `20910` offer with exactly one tag
+`["t", "fray-public-v1:<room-offer-public-key-hex>"]`. Its JSON payload has
+`v` (Fray wire version), `session` (32 lowercase hex characters from 16
+random bytes), `pubkey` (lowercase hex of the event signer), `candidates`
+(an array of objects with string `kind` and `addr` fields) and `sent_at`
+(unsigned Unix seconds). Seal it with [NIP-44] v2 to the room offer key.
+The host verifies the event, decrypts it, checks the session format and
+signer, and rejects a `sent_at` more than 120 seconds from its clock.
+
+Candidate kinds are `lan`, `v6`, `upnp` and `stun`. The address is a UDP
+socket address with a port and brackets around IPv6, such as
+`192.0.2.20:7442` or `[2001:db8::20]:7442`. Fray reads up to eight candidates
+per offer or answer. See the [Fray rendezvous implementation](../crates/decented-net/src/rendezvous.rs).
+
+The host sends a kind `20911` Fray answer on the joiner's `#p`, encrypted with
+NIP-44 v2 to the joiner's throwaway key and signed with the room offer key.
+The answer has `v`, `session`, `candidates`, and `sent_at` with the same types,
+plus `accepted` (boolean), `reason` (a string or null), and `host_pubkey`
+(lowercase hex of the runtime identity). Refusal reasons include `full`,
+`closed` and `version`. An accepted public answer also carries `admit`, the
+opening's 32-byte admission token in 64 lowercase hex characters. A refusal
+omits `admit`. The Rust host stops answering public offers while closed, so
+an in-flight join may time out. Require exactly one tag `["p", "<joiner-key>"]`
+with the joiner's lowercase hex key. Verify the event, recipient, echoed
+session and `sent_at` within the same 120-second window.
+Check the answer signer against the listing's room key and its `host_pubkey`
+against the listing signer before acting on an acceptance or refusal. An
+accepted answer must use the local Fray wire version.
+
+Use the admission token in the normal connection-bound QUIC hello proof.
+The host verifies it against the current room's token and reports an
+`Admission::Invite` with the public opening's `admission_id`. A shared listener uses
+the proof to route to the correct room and the host rechecks admission when
+seating the peer. The signed QUIC welcome must prove the listing's host key
+and name the room offer key that signed the answer, before the joiner sends
+its identity. The room token may be shared by a player who received it, so
+applications with their own admission rules still apply them.
+
+## Relay and privacy
+
+Any relay used for this profile must accept and fan out these three kinds to
+live subscriptions filtered by `#t` and `#p`. An opt-in ForgeSworn Node serves
+them on `/fray/relay`. The Node profile uses 8 KiB WebSocket messages. Keep
+event frames within the limits of the relay you select.
+
+Relays see public listings, keys, event correlation and connection metadata.
+The two peers can see each other's gameplay candidates. The public listing
+gives relay observers no decryption key for the public offer or answer. A
+relay can retain observations even though these kinds are ephemeral. Use
+`./bin/forgesworn-node verify --fray-relay --public-host NODE_HOST` to check
+the Node WebSocket. Add `--public-ipv6 ADDRESS` to check WSS directly over
+IPv6. A direct IPv6 gameplay path requires dual-stack Fray sockets, a usable
+IPv6 route and UDP permitted by the peers' firewalls. IPv4 behind carrier-grade
+NAT may work via hole punching or an already reachable host. Test UDP from
+the player's actual network. Fray reports a connection failure when none of
+its candidates yields a path. The Nostr relay carries setup events only.
+
+## Winter Grid compatibility
+
+Released Winter Grid clients use kind `24786`, one tag
+`["t", "winter-grid/quick-play-v8"]`, and one digit `0` to `7` for players
+waiting. The ForgeSworn Node supports that legacy queue on the same relay
+and `/winter-grid/relay` alias. The legacy protocol exposes the joiner's
+offered addresses to relay observers. Games adopting this draft use the
+separate v1 listing and join path defined above.
+
+## Conformance
+
+[Fixed vectors](../crates/decented-net/tests/fixtures/public-discovery-vectors.json)
+were generated with JavaScript `nostr-tools`. Use the fixture's `created_at`
+as the verification clock. Verify `listing` under `game`, `game_version` and
+`app_tag`. Open `offer` with `room_secret`, and `answer` and `refusal` with
+`joiner_secret`. Check the echoed `session`, the accepted `token` and the
+absence of an admission token in the refusal. These values are for tests.
+Run `cargo test --locked -p fray-net discovery::tests` to verify the vectors
+and the Rust discovery lifecycle.
+
+## Game integration checklist
+
+Run these checks with your game builds and the relay you intend to use.
+
+| Check | Expected result |
+| --- | --- |
+| Open a room with public discovery enabled and join it from a compatible client. | The room appears, the host identity verifies and the client exchanges real gameplay messages. |
+| Change the game ID, game compatibility number or Fray app tag on the client. Include a case-only difference. | The client sees no listing for that host's room. |
+| Run two rooms using one host identity and select each in turn. | Both appear with distinct room keys. Each join reaches the selected room. |
+| Fill a room or pause admissions, then free a seat or reopen it. | The listing ages out within its freshness window. A renewed listing appears once an open seat is available. |
+| Disable discovery, then enable it again. | Existing peers keep playing, the old opening stops admitting new peers and the reopened listing has a new room key. |
+| Briefly interrupt the relay connection while the room remains open. | The browsing client sees renewals again after reconnecting. |
+| Join from the networks you support, including the actual IPv6 and carrier-grade NAT paths where applicable. | The selected QUIC path carries gameplay at the expected latency. Record relay reachability and gameplay separately. |
+
+If the room list stays empty, check the effective relay URLs, the host's
+`Ready` event, kind `24787`, the derived topic and both clocks. If a join
+stalls while the listing keeps renewing, check that the relay forwards both
+rendezvous kinds under the expected tags. If an answer verifies and QUIC
+still times out, check the selected peers' UDP reachability and firewall
+rules. Fray exposes connection progress and failures through `ClientEvent`.
+
+[NIP-01]: https://github.com/nostr-protocol/nips/blob/master/01.md
+[NIP-44]: https://github.com/nostr-protocol/nips/blob/master/44.md

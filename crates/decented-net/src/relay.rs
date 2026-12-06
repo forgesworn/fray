@@ -337,7 +337,13 @@ fn admit_event(
         *slot = (0, Instant::now());
     }
     slot.0 += 1;
-    if slot.0 > PER_AUTHOR_MAX {
+    let author_max = if ev.kind.as_u16() == crate::discovery::KIND_ROOM_ANNOUNCEMENT {
+        // A single signer can renew several independently joinable rooms.
+        PUBLIC_LISTINGS_PER_AUTHOR_MAX
+    } else {
+        PER_AUTHOR_MAX
+    };
+    if slot.0 > author_max {
         return false;
     }
     ev.verify().is_ok()
@@ -363,6 +369,7 @@ const MAX_READS_PER_TURN: usize = 32;
 pub const EVENT_QUEUE: usize = 256;
 /// Events queued per author (signing key) per [`AUTHOR_WINDOW`]; more are dropped.
 pub const PER_AUTHOR_MAX: u32 = 16;
+const PUBLIC_LISTINGS_PER_AUTHOR_MAX: u32 = 64;
 const AUTHOR_WINDOW: Duration = Duration::from_secs(10);
 /// A relay that stops reading must not wedge the worker.
 const SEND_TIMEOUT: Duration = Duration::from_secs(3);
@@ -893,6 +900,28 @@ mod tests {
         v["content"] = serde_json::Value::String("tampered".into());
         let forged: Event = serde_json::from_value(v).unwrap();
         assert!(!admit_event(&forged, &mut seen, &mut per));
+    }
+
+    #[test]
+    fn the_listing_budget_handles_a_full_renewal_burst_for_twelve_rooms() {
+        use crate::discovery::{PublicRoom, Scope};
+
+        let cfg = crate::NetConfig::new(std::env::temp_dir(), "example");
+        let scope = Scope::new("example.game", 1, &cfg).unwrap();
+        let identity = Keys::generate();
+        let rooms: Vec<_> = (0..12).map(|_| PublicRoom::new(scope.clone())).collect();
+        let mut seen = std::collections::HashSet::new();
+        let mut per = std::collections::HashMap::new();
+        for seats in 1..=5 {
+            for room in &rooms {
+                let event = room.announce(&identity, seats).unwrap();
+                assert!(admit_event(&event, &mut seen, &mut per));
+            }
+        }
+        for (index, room) in rooms.iter().enumerate() {
+            let event = room.announce(&identity, 6).unwrap();
+            assert_eq!(admit_event(&event, &mut seen, &mut per), index < 4);
+        }
     }
 
     #[test]

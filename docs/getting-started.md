@@ -268,6 +268,7 @@ A key proves that the peer holds it on this connection. It does not say who the 
 | LAN | Both devices on one network. Nothing from the internet. | Anyone on the LAN can hear the beacon: the room name, the code and the LAN token. |
 | Room code | The host and the joiner can both reach Nostr relays. | The relays see the lookup (see below). |
 | Invite | A host that can reach relays, and a link carrying a secret and the host's key. | The relays see the lookup, under tags derived from the secret. |
+| Public discovery | A game that opts into public listing and a relay both peers can reach. | The relay sees the compatibility topic, host key, room key and available seats. |
 
 ### LAN
 
@@ -280,6 +281,13 @@ Without `lan_only()`, a host answers a six-letter room code on Nostr relays. `Ne
 **Third-party relays see the lookup.** Per [the security notes](../crates/decented-net/SECURITY.md), a relay operator can see the room tag, the signer keys, timestamps, message sizes and the IP address of every client connected to it. The offer and answer are encrypted, but the offer is encrypted under a key derived from the code, and a determined observer can recover a day's codes within that day (see [room codes](../crates/decented-net/SECURITY.md#room-codes-protocol-v5)). That reveals the joiner's candidate addresses. Game messages never pass through a relay: after the lookup, peers talk to the host directly over QUIC. The host may also ask STUN servers for its public address and try a router port mapping (UPnP), which `lan_only()` avoids. A set `vpn_active` skips the port mapping but not STUN.
 
 Fray tries several candidate addresses and hole punching. It does not promise a connection on every network. `FailReason::PunchFailed` is what a failure looks like.
+
+### Public room discovery
+
+Use the [public discovery integration guide](public-discovery.md) to let
+compatible clients browse and join open rooms on a chosen Nostr relay.
+It includes a two-terminal starter example, Rust integration code, the
+kind `24787` wire format and verification steps for your game.
 
 ### Invites
 
