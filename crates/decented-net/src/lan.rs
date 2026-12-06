@@ -8,8 +8,8 @@
 //! same-machine testing. When the app supplies a [`crate::LanSocketHook`] the
 //! beacon and browser sockets are bound to the local network with it, so the
 //! packets leave by Wi-Fi even with a VPN on.
-//! Browsers bind with `SO_REUSEADDR`, so several instances on one machine all
-//! hear it. The dial address is the beacon's *source* IP with the advertised
+//! Browsers share a port so several instances on one machine can all hear
+//! broadcasts. The dial address is the beacon's *source* IP with the advertised
 //! QUIC port — the `addr` field inside is informational.
 //!
 //! Adapted from Axe'n'Stax `discovery.rs` (MIT).
@@ -171,6 +171,9 @@ fn bind_reuse(port: u16, hook: Option<&crate::LanSocketHook>) -> std::io::Result
     use socket2::{Domain, Protocol, Socket, Type};
     let s = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP))?;
     s.set_reuse_address(true)?;
+    // Darwin requires both options to share a UDP broadcast port.
+    #[cfg(target_vendor = "apple")]
+    s.set_reuse_port(true)?;
     s.set_broadcast(true)?;
     // Before the bind, so the socket listens on the local network from the start.
     let _ = crate::netbind::bind_lan(hook, &s);
@@ -313,7 +316,7 @@ mod tests {
         let mut b = lan_browse(&cfg);
         assert!(
             a.is_listening() && b.is_listening(),
-            "SO_REUSEADDR lets both bind"
+            "the LAN discovery port can be shared"
         );
         let mut sender = BeaconSender::new(port, None);
         let mut other_app = beacon();
