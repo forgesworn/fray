@@ -9,6 +9,7 @@ use serde::Serialize;
 pub struct Freshness {
     pub fresh_updates: u64,
     pub longest_gap_us: u64,
+    pub p99_age_us: Option<u64>,
     pub over_50ms_us: u64,
     pub over_100ms_us: u64,
 }
@@ -40,24 +41,36 @@ pub struct MixedReport {
     pub invalid_reliable_chunks: usize,
     pub unexpected_reliable_chunks: usize,
     pub reliable_completion_us: Option<u64>,
+    pub transfers: Vec<TransferReport>,
     pub target: Freshness,
     pub other_clients: Vec<Freshness>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+pub struct TransferReport {
+    pub client_index: usize,
+    pub chunks_received: usize,
+    pub invalid_chunks: usize,
+    pub completion_us: Option<u64>,
+}
+
 #[derive(Clone, Copy)]
 pub(crate) struct MixedWindow {
-    pub(crate) target: PeerId,
+    pub(crate) target_count: usize,
     pub(crate) start_us: u64,
     pub(crate) chunks: usize,
     pub(crate) pace_interval_us: Option<u64>,
 }
 
 impl MixedWindow {
-    pub(crate) fn submit(self, host: &HostHandle, sequences: Range<usize>) {
+    pub(crate) fn submit(host: &HostHandle, targets: &[PeerId], sequences: Range<usize>) {
         let mut chunk = [0; MAX_RELIABLE_LEN];
         for sequence in sequences {
             chunk[..4].copy_from_slice(&(sequence as u32).to_le_bytes());
-            host.send_reliable(self.target, Bytes::copy_from_slice(&chunk));
+            let bytes = Bytes::copy_from_slice(&chunk);
+            for &peer in targets {
+                host.send_reliable(peer, bytes.clone());
+            }
         }
     }
 
@@ -65,18 +78,31 @@ impl MixedWindow {
         self,
         end_us: u64,
         send: TransferSend,
-        target: ClientTrace,
-        others: Vec<ClientTrace>,
+        traces: Vec<ClientTrace>,
     ) -> MixedReport {
-        let reliable_completion_us = target
-            .completed_at_us
-            .zip(send.first_us)
-            .and_then(|(completed, sent)| completed.checked_sub(sent));
+        let (targets, other_clients) = traces.split_at(self.target_count);
+        let transfers: Vec<TransferReport> = targets
+            .iter()
+            .enumerate()
+            .map(|(client_index, trace)| TransferReport {
+                client_index,
+                chunks_received: trace.chunks_received,
+                invalid_chunks: trace.invalid_chunks,
+                completion_us: trace
+                    .completed_at_us
+                    .zip(send.first_us)
+                    .and_then(|(completed, sent)| completed.checked_sub(sent)),
+            })
+            .collect();
+        let reliable_completion_us = transfers.iter().try_fold(0, |longest, transfer| {
+            Some(longest.max(transfer.completion_us?))
+        });
+        let mut freshness = traces.iter().map(|c| c.freshness(self.start_us, end_us));
         MixedReport {
             window_start_us: self.start_us,
             window_end_us: end_us,
-            reliable_chunks_planned: self.chunks,
-            reliable_chunks_submitted: send.submitted,
+            reliable_chunks_planned: self.chunks * self.target_count,
+            reliable_chunks_submitted: send.submitted * self.target_count,
             reliable_pace_interval_us: self.pace_interval_us,
             burst_sent_at_us: send.first_us,
             reliable_submission_span_us: send
@@ -84,15 +110,13 @@ impl MixedWindow {
                 .zip(send.first_us)
                 .map(|(last, first)| last - first),
             reliable_min_submission_gap_us: send.min_gap_us,
-            reliable_chunks_received: target.chunks_received,
-            invalid_reliable_chunks: target.invalid_chunks,
-            unexpected_reliable_chunks: others.iter().map(|c| c.chunks_received).sum(),
+            reliable_chunks_received: transfers.iter().map(|t| t.chunks_received).sum(),
+            invalid_reliable_chunks: transfers.iter().map(|t| t.invalid_chunks).sum(),
+            unexpected_reliable_chunks: other_clients.iter().map(|c| c.chunks_received).sum(),
             reliable_completion_us,
-            target: target.freshness(self.start_us, end_us),
-            other_clients: others
-                .iter()
-                .map(|c| c.freshness(self.start_us, end_us))
-                .collect(),
+            transfers,
+            target: freshness.next().unwrap_or_default(),
+            other_clients: freshness.collect(),
         }
     }
 }
@@ -164,32 +188,65 @@ impl ClientTrace {
 
     fn freshness(&self, start_us: u64, end_us: u64) -> Freshness {
         let mut report = Freshness::default();
+        let mut age_ranges = Vec::new();
         let mut cursor = start_us;
         let mut newest_send_us = None;
-        for &(arrived, sent) in &self.arrivals {
-            if arrived > end_us {
-                break;
-            }
+        for (arrived, sent) in self
+            .arrivals
+            .iter()
+            .copied()
+            .take_while(|&(arrived, _)| arrived <= end_us)
+            .map(|(arrived, sent)| (arrived, Some(sent)))
+            .chain(std::iter::once((end_us, None)))
+        {
             if arrived >= start_us {
                 report.interval(cursor, arrived, newest_send_us);
-                report.fresh_updates += 1;
+                if let Some(newest) = newest_send_us {
+                    age_ranges.push(cursor - newest..arrived - newest);
+                }
+                report.fresh_updates += u64::from(sent.is_some());
                 cursor = arrived;
             }
-            newest_send_us = Some(sent);
+            newest_send_us = sent;
         }
-        report.interval(cursor, end_us, newest_send_us);
+        report.p99_age_us = p99_age(&age_ranges, end_us - start_us);
         report
     }
 }
 
+/// Find the age threshold at or below which a game spends 99% of the window.
+/// Age increases at one microsecond per microsecond between fresh arrivals.
+fn p99_age(ranges: &[Range<u64>], window_us: u64) -> Option<u64> {
+    let rank = window_us - window_us / 100;
+    let known_time: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+    if rank == 0 || known_time < rank {
+        return None;
+    }
+    let mut low = 0;
+    let mut high = ranges.iter().map(|range| range.end).max()?;
+    while low < high {
+        let threshold = low + (high - low) / 2;
+        let time_below: u64 = ranges
+            .iter()
+            .map(|range| threshold.min(range.end).saturating_sub(range.start))
+            .sum();
+        if time_below >= rank {
+            high = threshold;
+        } else {
+            low = threshold + 1;
+        }
+    }
+    Some(low)
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{ClientTrace, Freshness, MixedWindow, TransferSend};
+    use super::{p99_age, ClientTrace, Freshness, MixedWindow, TransferSend};
 
     #[test]
     fn a_late_paced_pass_does_not_catch_up_in_a_burst() {
         let window = MixedWindow {
-            target: fray_net::PeerId(0),
+            target_count: 1,
             start_us: 100,
             chunks: 3,
             pace_interval_us: Some(20),
@@ -219,6 +276,7 @@ mod tests {
             Freshness {
                 fresh_updates: 2,
                 longest_gap_us: 120_000,
+                p99_age_us: Some(128_000),
                 over_50ms_us: 95_000,
                 over_100ms_us: 30_000,
             }
@@ -228,10 +286,18 @@ mod tests {
             Freshness {
                 fresh_updates: 0,
                 longest_gap_us: 200_000,
+                p99_age_us: None,
                 over_50ms_us: 200_000,
                 over_100ms_us: 200_000,
             }
         );
+    }
+
+    #[test]
+    fn p99_age_weights_time_and_includes_missing_state() {
+        assert_eq!(p99_age(&[10..90, 20..40], 100), Some(89));
+        assert_eq!(p99_age(&[10..90, 20..39], 100), Some(90));
+        assert_eq!(p99_age(&[10..90, 20..38], 100), None);
     }
 
     #[test]

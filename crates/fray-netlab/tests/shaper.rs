@@ -1,11 +1,12 @@
 //! The shaper on plain UDP, with no Fray in the way.
 
 use std::net::{SocketAddr, UdpSocket};
+use std::num::NonZeroU64;
 use std::sync::{Mutex, MutexGuard};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use fray_netlab::shaper::{DirProfile, Profile, Shaper};
+use fray_netlab::shaper::{DirProfile, HostUplink, Profile, Shaper, UplinkStats};
 
 static SERIAL: Mutex<()> = Mutex::new(());
 
@@ -83,6 +84,53 @@ fn each_client_gets_its_own_upstream_and_its_own_replies() {
     };
     assert_eq!(got(&a), b"to-a");
     assert_eq!(got(&b), b"to-b");
+}
+
+#[test]
+fn host_uplink_queue_is_shared_by_two_client_flows() {
+    let _guard = serial();
+    let host = socket();
+    let shaper = Shaper::spawn_with_host_uplink(
+        host.local_addr().unwrap(),
+        Profile::CLEAN,
+        1,
+        Some(HostUplink {
+            rate_bytes_per_s: NonZeroU64::new(2_500).unwrap(),
+            queue_bytes: 1_100,
+        }),
+    )
+    .unwrap();
+    let clients = [socket(), socket()];
+    let mut sources = Vec::new();
+    let mut buf = [0; 972];
+    for client in &clients {
+        client.send_to(b"ready", shaper.front_addr()).unwrap();
+        sources.push(host.recv_from(&mut buf).unwrap().1);
+    }
+    assert_ne!(sources[0], sources[1]);
+    for src in sources {
+        host.send_to(&[0; 972], src).unwrap();
+    }
+    let admitted = clients
+        .iter()
+        .filter(|client| {
+            client
+                .set_read_timeout(Some(Duration::from_secs(1)))
+                .unwrap();
+            client.recv_from(&mut buf).is_ok_and(|(len, _)| len == 972)
+        })
+        .count();
+    assert_eq!(admitted, 1);
+    let stats = shaper.stats();
+    assert_eq!(stats.up.forwarded, 2);
+    assert_eq!(stats.down.dropped_queue, 1);
+    assert_eq!(
+        stats.host_uplink,
+        Some(UplinkStats {
+            admitted_ip_bytes: 1_000,
+            dropped_packets: 1,
+        })
+    );
 }
 
 /// The shaper's own contribution on a clean profile: the same packets sent

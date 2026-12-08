@@ -119,41 +119,58 @@ performance conclusions, and run the Netlab timing assertions there.
 cargo run -p fray-netlab --release -- mixed
 cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 32
 cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 48 --family ipv6 --seed 2
+cargo run -p fray-netlab --release -- mixed --host-up-kbit 10000 --transfer-clients 4 --pace-kib 48
+cargo run -p fray-netlab --release -- mixed --host-up-kbit 20000 --transfer-clients 4 --pace-kib 48
 ```
 
 `mixed` runs one room of 16 players at 60 Hz on the Wi-Fi profile for 12 seconds
 per scenario. `--seconds` changes the duration. `--down-kbit` adds a downlink cap
 to each client's path. At 1,000 kbit/s the cap leaves room for the 480 kbit/s of
 gameplay payload but constrains a bulk transfer. The scenarios compare Fray's
-default 256 KiB datagram queues with 3,072-byte queues. For each queue size a
+default 256 KiB datagram queues with 3,072-byte queues. For each queue size the
 control exchanges gameplay datagrams only. A second run sends a 128 KiB
-reliable burst to the first client a quarter of the way through. The transfer
-uses 128 ordered 1 KiB chunks. `--pace-kib N` adds a third run for each queue
-size with the same payload and start time, capped at `N` KiB/s. The host
-submits one chunk per eligible pass, spacing submissions at least
-`ceil(1000000 / N)` microseconds apart. A late pass can delay the transfer
-further. Use the same seed for
-paired comparisons and repeat across seeds. The target joins first in every
-run so it uses the first shaper flow.
+reliable burst a quarter of the way through. The transfer uses 128 ordered
+1 KiB chunks per recipient. `--transfer-clients N` starts simultaneous
+transfers to the first `N` clients and defaults to one. `--pace-kib N` adds a
+third run for each queue size with the same payload and start time, capped at
+`N` KiB/s per recipient. The host submits one chunk per recipient on an eligible
+pass, spacing submissions at least `ceil(1000000 / N)` microseconds apart.
+A late pass can delay the transfer further. Recipients join in order to pair
+their shaper flows across scenarios. Use the same seed for paired comparisons
+and repeat across seeds.
+
+`--host-up-kbit N` caps the combined traffic leaving the host. Every player's
+packets enter one FIFO before crossing their individual paths. You can apply
+both caps in the same run. The host queue holds 65,536 bytes by default and
+`--host-up-queue-bytes N` changes that limit. The rate and the
+`shaper.host_uplink.admitted_ip_bytes` counter include the base IPv4 or IPv6
+and UDP headers. They exclude link-layer overhead. The report also counts
+packets dropped at this queue in `shaper.host_uplink.dropped_packets`.
+Both host uplink flags also work with `run` and `shape`.
 
 The JSON includes the regular probe report and a `mixed` section per scenario.
-The target and each other client report the count of updates that advanced its
-state, the longest gap between those updates, and wall-clock time spent with
-state older than 50 ms and 100 ms. The window runs from the planned transfer
-start to the last scheduled gameplay send in every scenario. Gaps are clipped
-to that window, and time with no state counts towards both age thresholds.
+Each client reports the count of updates that advanced its state, the longest
+gap between those updates, the p99 age of the latest state, and wall-clock time
+spent with state older than 50 ms and 100 ms. The window runs from the planned
+transfer start to the last scheduled gameplay send in every scenario. Gaps
+are clipped to that window. State age grows between updates, and time with no
+state counts towards both age thresholds. The p99 is weighted by time and is
+`null` if the player had no state for more than 1% of the window.
 The report counts planned, submitted, received, invalid and misdirected
 reliable chunks. The legacy field `burst_sent_at_us` gives the first host
 submission time for either transfer. The submission span covers the first to
 last host pass that submitted chunks. The minimum gap records the smallest
 interval between such passes. These measurements use the application clock.
-`reliable_completion_us` runs from the first submission to the last valid
-chunk reaching the receiving game loop. Runs without a complete, valid
-transfer report `null`.
-Linux CI retains the capped comparison and checks that every player sees
-fresh updates, both transfers reach the target in order, and the paced
-submissions meet their configured spacing. Freshness and completion times
-are recorded without shared-runner thresholds.
+`transfers` shows which clients received ordered chunks and when their
+transfers completed. Client index 0 is `target` and indices 1 onward are in
+`other_clients` in order. `reliable_completion_us` runs from the first
+submission to the last valid chunk reaching the last receiving game loop.
+It is `null` when any intended transfer is incomplete or invalid, or when
+there is no transfer. Linux CI retains the per-client comparison and both
+shared uplink comparisons. It checks that every player sees fresh updates,
+each transfer reaches its recipient in order, and paced submissions meet
+their configured spacing. CI records freshness and completion times without
+shared-runner thresholds.
 
 ## Capacity
 
