@@ -117,32 +117,43 @@ performance conclusions, and run the Netlab timing assertions there.
 
 ```sh
 cargo run -p fray-netlab --release -- mixed
-cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --family ipv6 --seed 2
+cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 32
+cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 48 --family ipv6 --seed 2
 ```
 
 `mixed` runs one room of 16 players at 60 Hz on the Wi-Fi profile for 12 seconds
 per scenario. `--seconds` changes the duration. `--down-kbit` adds a downlink cap
 to each client's path. At 1,000 kbit/s the cap leaves room for the 480 kbit/s of
-gameplay payload but constrains a bulk transfer. The four scenarios compare
-Fray's default 256 KiB datagram queues with 3,072-byte queues. For each queue
-size a control exchanges gameplay datagrams only. A second run sends a 128 KiB
-reliable burst to the first client a quarter of the way through. The burst uses
-128 ordered 1 KiB chunks, which fit the default reliable message size. The
-target joins first in every run so it uses the first shaper flow with the same
-seed. Run several seeds on controlled hardware to compare queue sizes.
+gameplay payload but constrains a bulk transfer. The scenarios compare Fray's
+default 256 KiB datagram queues with 3,072-byte queues. For each queue size a
+control exchanges gameplay datagrams only. A second run sends a 128 KiB
+reliable burst to the first client a quarter of the way through. The transfer
+uses 128 ordered 1 KiB chunks. `--pace-kib N` adds a third run for each queue
+size with the same payload and start time, capped at `N` KiB/s. The host
+submits one chunk per eligible pass, spacing submissions at least
+`ceil(1000000 / N)` microseconds apart. A late pass can delay the transfer
+further. Use the same seed for
+paired comparisons and repeat across seeds. The target joins first in every
+run so it uses the first shaper flow.
 
 The JSON includes the regular probe report and a `mixed` section per scenario.
 The target and each other client report the count of updates that advanced its
 state, the longest gap between those updates, and wall-clock time spent with
-state older than 50 ms and 100 ms. The window runs from the planned burst time
-to the last scheduled send in both controls and burst runs. Gaps are clipped
+state older than 50 ms and 100 ms. The window runs from the planned transfer
+start to the last scheduled gameplay send in every scenario. Gaps are clipped
 to that window, and time with no state counts towards both age thresholds.
-The report also counts received, invalid and misdirected reliable chunks and
-times completion from the host's send to the receiving game loop. Completion is
-`null` in controls and when the transfer never completes or fails validation.
-Linux CI retains the capped comparison and checks every player sees fresh
-updates and the burst reaches the target in order. Timing figures are recorded
-without shared-runner thresholds.
+The report counts planned, submitted, received, invalid and misdirected
+reliable chunks. The legacy field `burst_sent_at_us` gives the first host
+submission time for either transfer. The submission span covers the first to
+last host pass that submitted chunks. The minimum gap records the smallest
+interval between such passes. These measurements use the application clock.
+`reliable_completion_us` runs from the first submission to the last valid
+chunk reaching the receiving game loop. Runs without a complete, valid
+transfer report `null`.
+Linux CI retains the capped comparison and checks that every player sees
+fresh updates, both transfers reach the target in order, and the paced
+submissions meet their configured spacing. Freshness and completion times
+are recorded without shared-runner thresholds.
 
 ## Capacity
 
