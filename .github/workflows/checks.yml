@@ -1,0 +1,95 @@
+name: Fray checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fray-checks-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  FRAY_RUST_TOOLCHAIN: '1.94.1'
+
+jobs:
+  tests:
+    name: Tests (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$FRAY_RUST_TOOLCHAIN" --profile minimal --component rustfmt,clippy
+          rustup override set "$FRAY_RUST_TOOLCHAIN"
+      - name: Check formatting and lints
+        run: |
+          cargo fmt --all --check
+          cargo clippy --workspace --all-targets --locked -- -D warnings
+      - name: Test libraries, discovery conformance and starter
+        run: cargo test --workspace --locked --exclude fray-netlab --no-fail-fast -- --test-threads=4
+
+  netlab:
+    name: Netlab measurements (ubuntu-24.04)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      REPORT_DIR: ${{ github.workspace }}/target/fray-netlab-reports
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$FRAY_RUST_TOOLCHAIN" --profile minimal
+          rustup override set "$FRAY_RUST_TOOLCHAIN"
+      - name: Build release probe and record runner details
+        run: |
+          mkdir -p "$REPORT_DIR"
+          {
+            git rev-parse HEAD
+            rustc -vV
+            uname -mrs
+            lscpu
+          } > "$REPORT_DIR/environment.txt"
+          cargo build --release --locked -p fray-netlab
+      - name: Measure clean loopback, shaped rooms and dedicated host capacity
+        run: |
+          target/release/fray-netlab baseline --only P0 --seconds 30 > "$REPORT_DIR/loopback.json"
+          target/release/fray-netlab run --rooms 2 --clients 8 --profile wifi --seconds 60 --wait-ms 4 --stats-every-ms 1000 > "$REPORT_DIR/two-rooms-wifi.json"
+          target/release/fray-netlab capacity --sizes 8,16 --modes wait --seconds 30 > "$REPORT_DIR/capacity.json"
+      - name: Check that peers joined and gameplay flowed
+        run: |
+          jq -e '
+            [.scenarios[].id] == ["P0", "P0-wait"] and
+            all(.scenarios[].report; .disconnected == 0 and .up.delivered > 0 and .down.delivered > 0)
+          ' "$REPORT_DIR/loopback.json"
+          jq -e '
+            .rooms == 2 and .clients == 16 and .disconnected == 0 and
+            (.host_links | length) == .clients and (.client_links | length) == .clients and
+            all(.host_links[], .client_links[]; .lossy_sent > 0 and .lossy_received > 0)
+          ' "$REPORT_DIR/two-rooms-wifi.json"
+          jq -e '
+            [.rows[].clients] == [8, 16] and
+            all(.rows[]; .error == null and .all_joined and .host_peers == .clients and
+              .disconnected == 0 and .up.delivered > 0 and .down.delivered > 0)
+          ' "$REPORT_DIR/capacity.json"
+      - name: Retain netlab reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fray-netlab-${{ github.run_attempt }}
+          path: ${{ env.REPORT_DIR }}
+          retention-days: 30
+          if-no-files-found: error

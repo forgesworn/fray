@@ -87,6 +87,17 @@ each read takes the room's peer lock, which matters in a large room.
 acceptance tests (about two minutes). The tests are timing tests and run one at a
 time.
 
+## CI measurements
+
+The [Fray checks workflow](../../.github/workflows/checks.yml) runs the library
+tests on Linux and macOS. Its Linux netlab job uploads JSON reports for clean
+loopback in both polling modes, two eight-client rooms on the Wi-Fi profile,
+and an isolated host with eight and sixteen clients. Each artifact records the
+tested commit, toolchain and runner. The job checks that joins and traffic
+complete. Use the latency and resource measurements to spot changes, and
+reproduce them on a controlled machine with the same commands before drawing
+performance conclusions. Run the netlab timing assertions on that machine.
+
 ## Capacity
 
 ```sh
