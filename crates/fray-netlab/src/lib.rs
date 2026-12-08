@@ -4,6 +4,7 @@
 //! changes no behaviour of Fray. See the crate's README.
 
 pub mod capacity;
+pub mod mixed;
 pub mod probe;
 pub mod shaper;
 

@@ -25,6 +25,7 @@ use fray_net::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::mixed::{ClientTrace, MixedReport, MixedWindow};
 use crate::shaper::{Profile, Rng, Shaper, ShaperStats};
 
 /// The app tag of every room the probe opens.
@@ -301,6 +302,8 @@ pub struct Report {
     pub host_links: Vec<LinkReport>,
     /// Fray's link statistics for each client's link.
     pub client_links: Vec<LinkReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub mixed: Option<MixedReport>,
 }
 
 // ---------------------------------------------------------------- payload
@@ -418,7 +421,8 @@ pub(crate) struct Recv {
 }
 
 impl Recv {
-    fn on_datagram(&mut self, now_us: u64, h: &Header, shared_clock: bool) {
+    /// Return whether the game has new state to use.
+    fn on_datagram(&mut self, now_us: u64, h: &Header, shared_clock: bool) -> bool {
         self.delivered += 1;
         if h.echo_seq != NONE && self.best_echo.is_none_or(|b| h.echo_seq > b) {
             self.best_echo = Some(h.echo_seq);
@@ -431,7 +435,7 @@ impl Recv {
         let in_order = self.newest.is_none_or(|(s, _, _)| h.seq > s);
         if !in_order {
             self.stale += 1;
-            return;
+            return false;
         }
         if shared_clock {
             self.delays
@@ -445,6 +449,7 @@ impl Recv {
         }
         self.prev = Some((now_us, h.sent_us));
         self.newest = Some((h.seq, h.sent_us, now_us));
+        true
     }
 
     fn sample_age(&mut self, now_us: u64) {
@@ -508,6 +513,7 @@ pub(crate) struct Timing {
     /// Read link statistics at most this often (microseconds); 0 after
     /// every send.
     pub(crate) stats_every_us: u64,
+    pub(crate) mixed: Option<MixedWindow>,
 }
 
 pub(crate) struct ClientOut {
@@ -515,6 +521,7 @@ pub(crate) struct ClientOut {
     pub(crate) sent: u64,
     pub(crate) disconnected: bool,
     link: Option<LinkReport>,
+    trace: Option<ClientTrace>,
 }
 
 pub(crate) fn client_loop(
@@ -528,6 +535,7 @@ pub(crate) fn client_loop(
     let mut sender = Sender::new(size, hz);
     let mut disconnected = false;
     let mut watch = LinkWatch::default();
+    let mut trace = t.mixed.map(|_| ClientTrace::default());
     let waiter = handle.waiter();
     loop {
         let now = t.clock.now_us();
@@ -538,7 +546,16 @@ pub(crate) fn client_loop(
             match ev {
                 ClientEvent::Lossy(b) => {
                     if let Some(h) = Header::decode(&b) {
-                        recv.on_datagram(t.clock.now_us(), &h, t.shared_clock);
+                        let arrived = t.clock.now_us();
+                        let fresh = recv.on_datagram(arrived, &h, t.shared_clock);
+                        if let (true, Some(trace)) = (fresh, trace.as_mut()) {
+                            trace.fresh(arrived, h.sent_us);
+                        }
+                    }
+                }
+                ClientEvent::Reliable(bytes) => {
+                    if let (Some(window), Some(trace)) = (t.mixed, trace.as_mut()) {
+                        trace.reliable(&bytes, window.chunks, t.clock.now_us());
                     }
                 }
                 ClientEvent::Disconnected { .. } | ClientEvent::Failed { .. } => {
@@ -568,6 +585,7 @@ pub(crate) fn client_loop(
         sent: sender.count,
         disconnected,
         link,
+        trace,
     }
 }
 
@@ -581,6 +599,7 @@ pub(crate) struct PeerOut {
 
 pub(crate) struct HostOut {
     pub(crate) peers: HashMap<PeerId, PeerOut>,
+    burst_sent_at_us: Option<u64>,
 }
 
 /// [`host_passes`], then shut the host down.
@@ -612,6 +631,7 @@ pub(crate) fn host_passes(
         .map(|p| (p, new_peer(size, hz)))
         .collect();
     let waiter = host.waiter();
+    let mut burst_sent_at_us = None;
     loop {
         let now = t.clock.now_us();
         if now >= t.stop_us {
@@ -638,6 +658,12 @@ pub(crate) fn host_passes(
         }
         let now = t.clock.now_us();
         if now <= t.send_end_us {
+            if let Some(window) = t.mixed.filter(|window| {
+                window.chunks > 0 && now >= window.start_us && burst_sent_at_us.is_none()
+            }) {
+                burst_sent_at_us = Some(now);
+                window.send_burst(host);
+            }
             for (id, (p, sender)) in peers.iter_mut() {
                 if p.gone {
                     continue;
@@ -663,7 +689,10 @@ pub(crate) fn host_passes(
             (id, p)
         })
         .collect();
-    HostOut { peers }
+    HostOut {
+        peers,
+        burst_sent_at_us,
+    }
 }
 
 fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
@@ -779,6 +808,71 @@ pub(crate) fn wait_ready(host: &HostHandle, peers: &mut Vec<PeerId>) -> Result<(
 
 /// Run the probe: set up, measure for `seconds`, drain, and report.
 pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
+    run_probe(cfg, None)
+}
+
+/// Start an ordered reliable transfer to the first client a quarter of the
+/// way through one room's run. Zero chunks gives a matching control run.
+pub fn run_mixed(cfg: &ProbeConfig, chunks: usize) -> Result<Report, String> {
+    if cfg.rooms != 1 || cfg.clients_per_room < 2 {
+        return Err("mixed traffic needs one room with at least two clients".into());
+    }
+    if !cfg.seconds.is_finite() || cfg.seconds < 1.0 {
+        return Err("mixed traffic needs at least one second of finite run time".into());
+    }
+    // Keep the burst within both default reliable queue bounds.
+    if chunks > 1024 {
+        return Err("at most 1024 reliable chunks fit the default queue bounds".into());
+    }
+    run_probe(cfg, Some(chunks))
+}
+
+fn wait_setup(
+    hosts: &[HostHandle],
+    host_peers: &mut [Vec<PeerId>],
+    clients: &[ClientHandle],
+    connected: &mut [bool],
+    clients_per_room: usize,
+) -> Result<(), String> {
+    let end = Instant::now() + SETUP_TIMEOUT;
+    loop {
+        for (i, c) in clients.iter().enumerate() {
+            while let Some(ev) = c.poll() {
+                match ev {
+                    ClientEvent::Connected { .. } => connected[i] = true,
+                    ClientEvent::Failed { stage, reason } => {
+                        return Err(format!("client {i} failed at {stage:?}: {reason}"));
+                    }
+                    ClientEvent::Disconnected { reason } => {
+                        return Err(format!("client {i} disconnected during setup: {reason:?}"));
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for (h, p) in hosts.iter().zip(host_peers.iter_mut()) {
+            while let Some(ev) = h.poll() {
+                if let HostEvent::PeerJoined { peer, .. } = ev {
+                    p.push(peer);
+                }
+            }
+        }
+        let seated = host_peers.iter().all(|p| p.len() >= clients_per_room);
+        if seated && connected.iter().all(|c| *c) {
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "setup timed out: {} of {} clients connected",
+                connected.iter().filter(|c| **c).count(),
+                clients.len(),
+            ));
+        }
+        thread::sleep(Duration::from_millis(2));
+    }
+}
+
+fn run_probe(cfg: &ProbeConfig, mixed_chunks: Option<usize>) -> Result<Report, String> {
     if cfg.rooms == 0 || cfg.clients_per_room == 0 {
         return Err("need at least one room and one client".into());
     }
@@ -822,65 +916,57 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
 
     // The shaper, and the clients through it.
     let shaper = Shaper::spawn(target, cfg.profile, cfg.seed).map_err(io)?;
-    let mut clients: Vec<(usize, ClientHandle)> = Vec::new();
-    for (room, host) in hosts.iter().enumerate() {
+    let mut clients = Vec::new();
+    for host in &hosts {
         let token = host.lan_token();
         for _ in 0..cfg.clients_per_room {
             let c = dirs.config(false, cfg.lossy_send_queue_bytes)?;
-            clients.push((
-                room,
-                fray_net::join_addr(&c, &Identity::ephemeral(), shaper.front_addr(), &token),
+            clients.push(fray_net::join_addr(
+                &c,
+                &Identity::ephemeral(),
+                shaper.front_addr(),
+                &token,
             ));
+            // The target gets the same shaper flow and seed in every arm,
+            // independent of how other dials are scheduled.
+            if mixed_chunks.is_some() && clients.len() == 1 {
+                wait_setup(&hosts, &mut host_peers, &clients, &mut [false], 1)?;
+            }
         }
     }
     let total = clients.len();
     let mut connected = vec![false; total];
-    let end = Instant::now() + SETUP_TIMEOUT;
-    loop {
-        for (i, (_, c)) in clients.iter().enumerate() {
-            while let Some(ev) = c.poll() {
-                match ev {
-                    ClientEvent::Connected { .. } => connected[i] = true,
-                    ClientEvent::Failed { stage, reason } => {
-                        return Err(format!("client {i} failed at {stage:?}: {reason}"))
-                    }
-                    _ => {}
-                }
-            }
-        }
-        for (h, p) in hosts.iter().zip(host_peers.iter_mut()) {
-            while let Some(ev) = h.poll() {
-                if let HostEvent::PeerJoined { peer, .. } = ev {
-                    p.push(peer);
-                }
-            }
-        }
-        let seated = host_peers.iter().all(|p| p.len() >= cfg.clients_per_room);
-        if seated && connected.iter().all(|c| *c) {
-            break;
-        }
-        if Instant::now() >= end {
-            return Err(format!(
-                "setup timed out: {} of {total} clients connected",
-                connected.iter().filter(|c| **c).count()
-            ));
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
+    connected[0] = mixed_chunks.is_some();
+    wait_setup(
+        &hosts,
+        &mut host_peers,
+        &clients,
+        &mut connected,
+        cfg.clients_per_room,
+    )?;
 
     // The measured window.
     let drain_ms = cfg
         .drain_ms
         .unwrap_or_else(|| 300 + 2 * cfg.profile.max_hold_ms());
     let send_end_us = (cfg.seconds * 1e6) as u64;
+    let stop_us = drain_ms
+        .checked_mul(1000)
+        .and_then(|drain_us| send_end_us.checked_add(drain_us))
+        .ok_or("send and drain times are too long")?;
     let timing = Timing {
         clock: Clock(Instant::now()),
         send_end_us,
-        stop_us: send_end_us + drain_ms * 1000,
+        stop_us,
         mode: cfg.loop_mode,
         shared_clock: true,
         sample_age: true,
         stats_every_us: cfg.link_stats_every_ms * 1000,
+        mixed: mixed_chunks.map(|chunks| MixedWindow {
+            target: host_peers[0][0],
+            start_us: send_end_us / 4,
+            chunks,
+        }),
     };
     let before = shaper.stats();
     let host_threads: Vec<_> = hosts
@@ -894,7 +980,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     let client_threads: Vec<_> = clients
         .into_iter()
         .enumerate()
-        .map(|(i, (_, c))| {
+        .map(|(i, c)| {
             let (size, hz) = (cfg.up_bytes, cfg.up_hz);
             let skew = client_skew(cfg.seed, i);
             thread::spawn(move || client_loop(c, timing, size, hz, skew))
@@ -922,6 +1008,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     let mut rtts = Vec::new();
     let mut host_links = Vec::new();
     let mut client_links = Vec::new();
+    let burst_sent_at_us = host_outs[0].burst_sent_at_us;
     for h in host_outs {
         for (_, mut p) in h.peers {
             down_sent += p.sent;
@@ -930,13 +1017,19 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
         }
     }
     let mut disconnected = 0;
+    let mut traces = Vec::new();
     for mut c in client_outs {
         up_sent += c.sent;
         disconnected += usize::from(c.disconnected);
         rtts.append(&mut c.recv.rtts);
         down.take(&mut c.recv);
         client_links.extend(c.link);
+        traces.extend(c.trace);
     }
+    let mixed = timing.mixed.map(|window| {
+        let target = traces.remove(0);
+        window.report(send_end_us, burst_sent_at_us, target, traces)
+    });
     Ok(Report {
         label: cfg.label.clone(),
         rooms: cfg.rooms,
@@ -956,6 +1049,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
         lossy_send_queue_bytes: cfg.lossy_send_queue_bytes,
         host_links,
         client_links,
+        mixed,
     })
 }
 
@@ -1084,6 +1178,7 @@ pub fn remote_host(
         shared_clock: false,
         sample_age: true,
         stats_every_us: 0,
+        mixed: None,
     };
     let out = host_loop(host, peers, timing, cfg.down_bytes, cfg.down_hz, 1.0);
     Ok(RemoteHostReport {
@@ -1160,6 +1255,7 @@ pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport
         shared_clock: false,
         sample_age: true,
         stats_every_us: 0,
+        mixed: None,
     };
     let mut out = client_loop(client, timing, cfg.up_bytes, cfg.up_hz, 1.0);
     let newest = out.recv.newest.map(|(s, _, _)| s + 1).unwrap_or(0);

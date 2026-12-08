@@ -41,7 +41,7 @@ jobs:
         run: cargo test --workspace --locked --exclude fray-netlab --no-fail-fast -- --test-threads=4
       - name: Check Netlab reporting and native IPv6 gameplay
         run: |
-          cargo test --locked -p fray-netlab --lib
+          cargo test --locked -p fray-netlab --lib --test mixed
           cargo test --locked -p fray-netlab --test probe ipv6_rooms_exchange_datagrams_on_native_ipv6 -- --exact
 
   netlab:
@@ -85,6 +85,26 @@ jobs:
             --slurpfile wifi6 "$REPORT_DIR/two-rooms-wifi-ipv6.json" \
             --slurpfile capacity "$REPORT_DIR/capacity.json" \
             -f .github/scripts/check-netlab.jq
+      - name: Measure gameplay freshness during a reliable transfer
+        run: |
+          target/release/fray-netlab mixed --down-kbit 1000 > "$REPORT_DIR/mixed-traffic.json"
+          jq -e '
+            [.scenarios[].label] == ["default-control", "default-burst", "small-control", "small-burst"] and
+            all(.scenarios[];
+              .mixed as $mixed |
+              (.label | endswith("-burst")) as $burst |
+              .clients == 16 and .disconnected == 0 and
+              ($mixed.other_clients | length) == 15 and
+              all($mixed.target, $mixed.other_clients[]; .fresh_updates > 0) and
+              $mixed.invalid_reliable_chunks == 0 and $mixed.unexpected_reliable_chunks == 0 and
+              (if $burst then
+                $mixed.reliable_chunks_planned == 128 and $mixed.reliable_chunks_received == 128 and
+                $mixed.burst_sent_at_us != null and $mixed.reliable_completion_us != null
+              else
+                $mixed.reliable_chunks_planned == 0 and $mixed.reliable_chunks_received == 0 and
+                $mixed.burst_sent_at_us == null and $mixed.reliable_completion_us == null
+              end))
+          ' "$REPORT_DIR/mixed-traffic.json"
       - name: Retain netlab reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

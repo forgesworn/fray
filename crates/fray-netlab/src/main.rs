@@ -9,6 +9,7 @@
 //!                 [--sleep-ms N | --wait-ms N] [--down-bytes N] [--down-hz N]
 //!                 [--up-bytes N] [--up-hz N] [--loss F] [--delay-ms N]
 //!                 [--lossy-queue-bytes N] [--stats-every-ms N]
+//! fray-netlab mixed [--seconds N] [--family ipv4|ipv6] [--seed N] [--down-kbit N]
 //! fray-netlab capacity [--sizes 8,16,32,64,128] [--modes sleep,wait] [--ms N]
 //!                      [--seconds N] [--down-bytes N] [--down-hz N] [--up-bytes N]
 //!                      [--up-hz N] [--join-timeout-s N] [--stats-every-ms N]
@@ -86,7 +87,7 @@ impl Args {
 }
 
 const USAGE: &str =
-    "usage: fray-netlab baseline | run | capacity | host | probe | shape  (see the README)";
+    "usage: fray-netlab baseline | run | mixed | capacity | host | probe | shape  (see the README)";
 
 fn main() -> ExitCode {
     match real_main() {
@@ -100,12 +101,15 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<(), String> {
     let args = Args::parse()?;
-    if args.flags.contains_key("family") && !matches!(args.command.as_str(), "run" | "baseline") {
-        return Err("--family is available on run and baseline".into());
+    if args.flags.contains_key("family")
+        && !matches!(args.command.as_str(), "run" | "baseline" | "mixed")
+    {
+        return Err("--family is available on run, baseline and mixed".into());
     }
     match args.command.as_str() {
         "baseline" => baseline(&args),
         "run" => run(&args),
+        "mixed" => mixed(&args),
         "capacity" => capacity_run(&args),
         // The capacity run's host, started by `capacity` itself.
         "capacity-host" => capacity_host(&args),
@@ -188,6 +192,49 @@ fn run(args: &Args) -> Result<(), String> {
         ..d
     };
     print_json(&probe::run(&cfg)?)
+}
+
+fn mixed(args: &Args) -> Result<(), String> {
+    let mut profile = named_profile("wifi")?;
+    apply_down_cap(args, &mut profile)?;
+    let mut cfg = ProbeConfig {
+        address_family: args.address_family()?,
+        clients_per_room: 16,
+        seconds: args.or("seconds", 12.0)?,
+        loop_mode: LoopMode::Wait(4),
+        profile,
+        seed: args.or("seed", 1)?,
+        link_stats_every_ms: 250,
+        ..ProbeConfig::default()
+    };
+    let mut scenarios = Vec::new();
+    for (queue, label) in [(None, "default"), (Some(3072), "small")] {
+        cfg.lossy_send_queue_bytes = queue;
+        for (chunks, workload) in [(0, "control"), (128, "burst")] {
+            cfg.label = format!("{label}-{workload}");
+            eprintln!("running {} ({} s)", cfg.label, cfg.seconds);
+            scenarios.push(probe::run_mixed(&cfg, chunks)?);
+        }
+    }
+    print_json(&json!({
+        "family": args.flags.get("family").map_or("ipv4", String::as_str),
+        "profile": profile,
+        "seed": cfg.seed,
+        "scenarios": scenarios,
+    }))
+}
+
+fn apply_down_cap(args: &Args, profile: &mut Profile) -> Result<(), String> {
+    if let Some(kbit) = args.get::<u64>("down-kbit")? {
+        profile.down.rate_bytes_per_s = kbit
+            .checked_mul(125)
+            .filter(|rate| *rate > 0)
+            .ok_or("--down-kbit must be a positive rate")?;
+        if profile.down.queue_bytes == 0 {
+            profile.down.queue_bytes = 4096;
+        }
+    }
+    Ok(())
 }
 
 /// A list of values, comma-separated.
@@ -303,15 +350,7 @@ fn shape(args: &Args) -> Result<(), String> {
         profile.up.delay_ms = delay;
         profile.down.delay_ms = delay;
     }
-    if let Some(kbit) = args.get::<u64>("down-kbit")? {
-        profile.down.rate_bytes_per_s = kbit
-            .checked_mul(125)
-            .filter(|rate| *rate > 0)
-            .ok_or("--down-kbit must be a positive rate")?;
-        if profile.down.queue_bytes == 0 {
-            profile.down.queue_bytes = 4096;
-        }
-    }
+    apply_down_cap(args, &mut profile)?;
     let seed = args.or("seed", 1)?;
     let shaper = Shaper::spawn(host, profile, seed).map_err(|e| e.to_string())?;
     print_json(&json!({"addr": shaper.front_addr(), "profile": profile, "seed": seed}))?;
