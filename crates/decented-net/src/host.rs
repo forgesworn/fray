@@ -263,9 +263,9 @@ impl Shared {
             return false;
         };
         if self.generation.load(Ordering::Acquire) != generation
-            || !peers
+            || peers
                 .get(&peer)
-                .is_some_and(|link| link.generation == generation)
+                .is_none_or(|link| link.generation != generation)
         {
             return false;
         }
@@ -292,9 +292,9 @@ impl Shared {
             return Emitted::Full;
         };
         if self.generation.load(Ordering::Acquire) != generation
-            || !peers
+            || peers
                 .get(&peer)
-                .is_some_and(|link| link.generation == generation)
+                .is_none_or(|link| link.generation != generation)
         {
             return Emitted::Detached;
         }
