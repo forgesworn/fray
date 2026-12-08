@@ -223,7 +223,7 @@ fn a_client_whose_host_goes_wakes_its_waiter() {
 /// A client that never connects: the failure wakes it.
 #[test]
 fn a_client_that_fails_to_connect_wakes_its_waiter() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = loopback_fixture_socket();
     let cl = join_addr(
         &cfg(),
         &Identity::ephemeral(),

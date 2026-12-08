@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use crate::client::{join_with_relay, join_with_relay_at_day};
 use crate::host::{host_with_relay, host_with_relay_at_day};
+use crate::nat::addr::bind_dual_stack;
 use crate::relay::{FakeRelayHub, RendezvousRelay, TagFilter};
 use crate::rendezvous::{open_offer, seal_answer, Answer, Candidate, KIND_JOIN_OFFER};
 use crate::room::{derive, ROOM_TAG_LETTER};
@@ -71,6 +72,12 @@ fn local_addr(h: &HostHandle) -> std::net::SocketAddr {
     wait_host(h, 10, |e| matches!(e, HostEvent::Ready { .. }));
     let a = h.local_addr().expect("listening");
     std::net::SocketAddr::new(std::net::Ipv4Addr::LOCALHOST.into(), a.port())
+}
+
+/// Keep scripted receivers on loopback. On macOS, binding an IPv4
+/// loopback port can let a later dual-stack wildcard bind take the same port.
+fn loopback_fixture_socket() -> std::net::UdpSocket {
+    std::net::UdpSocket::bind("[::1]:0").unwrap()
 }
 
 /// Host + one client over the LAN path; returns (host, client, peer id).
@@ -622,7 +629,7 @@ fn unreachable_relays_are_reported_as_such() {
 #[test]
 fn a_dead_address_fails_at_connecting() {
     // A bound-but-silent UDP socket: QUIC never gets an answer.
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = loopback_fixture_socket();
     let cl = join_addr(
         &cfg(),
         &Identity::ephemeral(),
@@ -1307,7 +1314,7 @@ fn assert_clean(text: &str) {
 fn closing_host(code: u32, reason: Vec<u8>) -> std::net::SocketAddr {
     let (tx, rx) = std::sync::mpsc::channel();
     crate::runtime().spawn(async move {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = loopback_fixture_socket();
         let endpoint = quic::server_endpoint(socket, TAG, quic::Liveness::DEFAULT).unwrap();
         tx.send(endpoint.local_addr().unwrap()).unwrap();
         let conn = endpoint
@@ -1766,7 +1773,7 @@ fn spawn_on_path_host(
     identity: nostr::Keys,
     real_relay: nostr::PublicKey,
 ) -> std::net::SocketAddr {
-    let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = loopback_fixture_socket();
     let addr = socket.local_addr().unwrap();
     crate::runtime().spawn(async move {
         let Ok(ep) = crate::quic::server_endpoint(socket, &app_tag, crate::quic::Liveness::DEFAULT)
@@ -1965,7 +1972,7 @@ mod review_v2 {
         mode: Mode,
         delay: Duration,
     ) -> (std::net::SocketAddr, Arc<Seen>) {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = loopback_fixture_socket();
         let addr = socket.local_addr().unwrap();
         let app_tag = TAG.to_string();
         let seen = Arc::new(Seen::default());
@@ -2202,7 +2209,7 @@ mod review_v2 {
         let welcomed = Arc::new(AtomicBool::new(false));
         let w = Arc::clone(&welcomed);
         let out = crate::runtime().block_on(async move {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = bind_dual_stack(0).unwrap();
             let ep = quic::client_endpoint(socket, &c.app_tag, quic::Liveness::DEFAULT).unwrap();
             let conn = ep.connect(addr, quic::SERVER_NAME).unwrap().await.unwrap();
             let check: quic::HostCheck = Arc::new(move |_| {
@@ -3691,7 +3698,7 @@ mod invites {
         let welcomed = Arc::new(AtomicBool::new(false));
         let w = Arc::clone(&welcomed);
         let ended = crate::runtime().block_on(async move {
-            let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = bind_dual_stack(0).unwrap();
             let ep = quic::client_endpoint(socket, TAG, quic::Liveness::DEFAULT).unwrap();
             let conn = ep.connect(addr, quic::SERVER_NAME).unwrap().await.unwrap();
             let check: quic::HostCheck = Arc::new(move |_| {
