@@ -12,7 +12,7 @@
 //! only round trip by echo, delay variation and delivered share are reported.
 
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use fray_net::{
     ClientEvent, ClientHandle, EventWaiter, HostEvent, HostHandle, Identity, LinkStats, Listener,
-    ListenerConfig, NetConfig, PeerId, RoomInfo,
+    ListenerConfig, NetConfig, PeerId, RoomInfo, UdpAddressFamily,
 };
 use serde::{Deserialize, Serialize};
 
@@ -86,6 +86,8 @@ pub struct ProbeConfig {
     /// Open the rooms on one [`Listener`] even when there is only one. More
     /// than one room always uses one.
     pub use_listener: bool,
+    /// The loopback address family on both sides of the shaper.
+    pub address_family: UdpAddressFamily,
     pub down_bytes: usize,
     pub down_hz: u32,
     pub up_bytes: usize,
@@ -114,6 +116,7 @@ impl Default for ProbeConfig {
             rooms: 1,
             clients_per_room: 1,
             use_listener: false,
+            address_family: UdpAddressFamily::Ipv4,
             down_bytes: 1000,
             down_hz: 60,
             up_bytes: 100,
@@ -181,6 +184,8 @@ pub struct DirReport {
 /// Counts are for the whole connection, from when it came up.
 #[derive(Clone, Debug, Default, Serialize)]
 pub struct LinkReport {
+    /// The family reported by the live QUIC connection.
+    pub udp_address_family: Option<&'static str>,
     pub rtt_us: u32,
     pub cwnd_bytes: u64,
     pub congestion_events: u64,
@@ -203,6 +208,10 @@ pub struct LinkReport {
 impl LinkReport {
     fn new(s: &LinkStats, peak: u32) -> LinkReport {
         LinkReport {
+            udp_address_family: s.udp_address_family.map(|family| match family {
+                UdpAddressFamily::Ipv4 => "ipv4",
+                UdpAddressFamily::Ipv6 => "ipv6",
+            }),
             rtt_us: s.rtt_us,
             cwnd_bytes: s.cwnd_bytes,
             congestion_events: s.congestion_events,
@@ -739,8 +748,13 @@ pub(crate) fn room_info(clients: usize) -> RoomInfo {
     }
 }
 
-fn loopback(addr: SocketAddr) -> SocketAddr {
-    SocketAddr::new(Ipv4Addr::LOCALHOST.into(), addr.port())
+fn loopback(addr: SocketAddr, family: UdpAddressFamily) -> Result<SocketAddr, String> {
+    let ip = match family {
+        UdpAddressFamily::Ipv4 => Ipv4Addr::LOCALHOST.into(),
+        UdpAddressFamily::Ipv6 if addr.is_ipv6() => Ipv6Addr::LOCALHOST.into(),
+        UdpAddressFamily::Ipv6 => return Err("IPv6 requested but the host bound IPv4 only".into()),
+    };
+    Ok(SocketAddr::new(ip, addr.port()))
 }
 
 /// Poll a host until it is ready, keeping the peers it seats meanwhile.
@@ -780,7 +794,10 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     if use_listener {
         let base = dirs.config(true, cfg.lossy_send_queue_bytes)?;
         let l = Listener::bind(ListenerConfig::from_net(&base))?;
-        target = loopback(l.local_addr().ok_or("listener has no address")?);
+        target = loopback(
+            l.local_addr().ok_or("listener has no address")?,
+            cfg.address_family,
+        )?;
         for _ in 0..cfg.rooms {
             let c = dirs.config(true, cfg.lossy_send_queue_bytes)?;
             hosts.push(l.host(&c, &Identity::ephemeral(), room_info(cfg.clients_per_room)));
@@ -793,7 +810,10 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
         let c = dirs.config(true, cfg.lossy_send_queue_bytes)?;
         let h = fray_net::host(&c, &Identity::ephemeral(), room_info(cfg.clients_per_room));
         wait_ready(&h, &mut host_peers[0])?;
-        target = loopback(h.local_addr().ok_or("host has no address")?);
+        target = loopback(
+            h.local_addr().ok_or("host has no address")?,
+            cfg.address_family,
+        )?;
         hosts.push(h);
     }
 

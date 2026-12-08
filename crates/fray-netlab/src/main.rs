@@ -3,7 +3,9 @@
 //!
 //! ```text
 //! fray-netlab baseline [--seconds N] [--only P0,P1,...] [--lossy-queue-bytes N]
+//!                      [--family ipv4|ipv6]
 //! fray-netlab run [--profile NAME] [--seconds N] [--rooms N] [--clients N]
+//!                 [--family ipv4|ipv6]
 //!                 [--sleep-ms N | --wait-ms N] [--down-bytes N] [--down-hz N]
 //!                 [--up-bytes N] [--up-hz N] [--loss F] [--delay-ms N]
 //!                 [--lossy-queue-bytes N] [--stats-every-ms N]
@@ -23,6 +25,7 @@ use std::collections::HashMap;
 use std::process::ExitCode;
 use std::str::FromStr;
 
+use fray_net::UdpAddressFamily;
 use fray_netlab::baseline_scenarios;
 use fray_netlab::capacity::{self, CapacityConfig, HostArgs};
 use fray_netlab::probe::{self, Dial, LoopMode, ProbeConfig, RemoteHostConfig, RemoteProbeConfig};
@@ -63,6 +66,14 @@ impl Args {
         Ok(self.get(name)?.unwrap_or(default))
     }
 
+    fn address_family(&self) -> Result<UdpAddressFamily, String> {
+        match self.flags.get("family").map(String::as_str) {
+            None | Some("ipv4") => Ok(UdpAddressFamily::Ipv4),
+            Some("ipv6") => Ok(UdpAddressFamily::Ipv6),
+            Some(other) => Err(format!("--family: expected ipv4 or ipv6, got {other:?}")),
+        }
+    }
+
     /// `--wait-ms N` waits for an event for at most N ms after each pass;
     /// otherwise each pass sleeps `--sleep-ms` (default 4).
     fn loop_mode(&self) -> Result<LoopMode, String> {
@@ -89,6 +100,9 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<(), String> {
     let args = Args::parse()?;
+    if args.flags.contains_key("family") && !matches!(args.command.as_str(), "run" | "baseline") {
+        return Err("--family is available on run and baseline".into());
+    }
     match args.command.as_str() {
         "baseline" => baseline(&args),
         "run" => run(&args),
@@ -109,10 +123,12 @@ fn print_json(v: &impl serde::Serialize) -> Result<(), String> {
 
 fn baseline(args: &Args) -> Result<(), String> {
     let seconds = args.or("seconds", 20.0)?;
+    let address_family = args.address_family()?;
     let only: Option<String> = args.get("only")?;
     let queue: Option<usize> = args.get("lossy-queue-bytes")?;
     let mut results = Vec::new();
     for mut s in baseline_scenarios(seconds) {
+        s.config.address_family = address_family;
         s.config.lossy_send_queue_bytes = queue;
         if let Some(only) = &only {
             if !only.split(',').any(|o| s.id.starts_with(o)) {
@@ -157,6 +173,7 @@ fn run(args: &Args) -> Result<(), String> {
     let d = ProbeConfig::default();
     let cfg = ProbeConfig {
         label: name,
+        address_family: args.address_family()?,
         rooms: args.or("rooms", d.rooms)?,
         clients_per_room: args.or("clients", d.clients_per_room)?,
         down_bytes: args.or("down-bytes", d.down_bytes)?,

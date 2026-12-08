@@ -25,6 +25,10 @@ shaper and probe are std threads and std UDP sockets.
 # One run, one JSON line. Profiles: clean lan wifi mobile_mild mobile capped.
 cargo run -p fray-netlab --release -- run --profile capped --seconds 10
 
+# Run the same two-room Wi-Fi workload over each address family.
+cargo run -p fray-netlab --release -- run --family ipv4 --rooms 2 --clients 8 --profile wifi --wait-ms 4 --stats-every-ms 1000
+cargo run -p fray-netlab --release -- run --family ipv6 --rooms 2 --clients 8 --profile wifi --wait-ms 4 --stats-every-ms 1000
+
 # The baseline scenarios (P0, P0-wait, P1, P2, P5, P6), 20 s each, one JSON
 # object. `--only` matches ids by prefix, so `--only P0` runs P0-wait too.
 cargo run -p fray-netlab --release -- baseline
@@ -62,6 +66,10 @@ Use `--seed` to vary the link's random choices,
 shooter-shaped: 1,000 bytes down and 100 bytes up, 60 a second each way, loops
 that sleep 4 ms.
 
+`--family ipv4|ipv6` on `run` and `baseline` selects the loopback address on both
+legs of the shaper. The default is IPv4. An IPv6 run needs a working `::1`
+route and a Fray host that can bind a dual-stack socket.
+
 `--wait-ms N` (on `run`, `host` and `probe`; P0-wait in the baseline) makes every
 end block in Fray's `EventWaiter::wait` for at most N ms in place of sleeping, so
 a pass starts as soon as an event is ready. The report's `loop_mode` says which
@@ -90,11 +98,13 @@ time.
 ## CI measurements
 
 The [Fray checks workflow](../../.github/workflows/checks.yml) runs the library
-tests on Linux and macOS. Its Linux netlab job uploads JSON reports for clean
-loopback in both polling modes, two eight-client rooms on the Wi-Fi profile,
-and an isolated host with eight and sixteen clients. Each artifact records the
-tested commit, toolchain and runner. The job checks that joins and traffic
-complete. Use the latency and resource measurements to spot changes, and
+tests and a native IPv6 shaper smoke test on Linux and macOS. Its Linux netlab
+job uploads JSON reports for clean
+loopback in both polling modes, two eight-client rooms on the Wi-Fi profile
+over IPv4 and IPv6, and an isolated host with eight and sixteen clients.
+Each artifact records the tested commit, toolchain and runner. The job checks
+that joins and traffic complete and that every Wi-Fi link uses the requested
+address family. Use the latency and resource measurements to spot changes, and
 reproduce them on a controlled machine with the same commands before drawing
 performance conclusions. Run the netlab timing assertions on that machine.
 
@@ -149,6 +159,8 @@ One JSON line. For each direction (`down` is host to client, `up` the other way)
 `host_links` and `client_links` hold Fray's own link statistics (`LinkStats`)
 for each end, read at the end of the run, plus the largest reading of the lossy
 send queue seen while it ran (`lossy_send_queue_bytes_peak`).
+Each link's `udp_address_family` is `ipv4`, `ipv6` or `null` for a virtual
+path. It comes from the live connection.
 
 Also `rtt_us` (round trip by echo), the shaper's own counters for the measured
 window (`forwarded`, `dropped_loss`, `dropped_queue`), and `disconnected`.
