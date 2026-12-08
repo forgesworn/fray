@@ -7,6 +7,7 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, Instant};
 
@@ -155,6 +156,83 @@ fn welcomed(c: &Joined) -> bool {
     c.notes
         .iter()
         .any(|n| matches!(n, ClientNote::Welcome { .. }))
+}
+
+#[test]
+fn cli_reports_a_match_over_quic() {
+    let mut host = start_host("report", |_| {}, 2);
+    let mut client = Command::new(env!("CARGO_BIN_EXE_fray-starter"))
+        .args([
+            "join",
+            "--addr",
+            &host.addr.to_string(),
+            "--token",
+            &host.token,
+        ])
+        .args(["--seconds", "2", "--report-json"])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start client");
+    let deadline = Instant::now() + WAIT;
+    while client.try_wait().expect("check client").is_none() {
+        if Instant::now() >= deadline {
+            client.kill().expect("stop timed-out client");
+            break;
+        }
+        host.session.poll(Instant::now());
+        host.session.broadcast_state();
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let output = client.wait_with_output().expect("read client output");
+    host.session.shutdown();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON report");
+    assert_eq!(report["schema_version"], 1);
+    assert_eq!(report["status"], "completed");
+    assert_eq!(report["join_method"], "direct");
+    assert_eq!(report["link"]["gameplay_path"], "ipv4_udp");
+    assert!(report["discovery_ms"].is_null());
+    assert!(report["join_ms"].is_u64());
+    assert!(report["first_state_ms"].is_u64());
+    assert!(report["states_received"].as_u64().unwrap() > 0);
+    assert!(report["link"]["lossy_sent"].as_u64().unwrap() > 0);
+    assert!(report["rtt_us"]["samples"].as_u64().unwrap() > 0);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(!stdout.contains(&host.token));
+    assert!(!stdout.contains(&host.addr.to_string()));
+}
+
+#[test]
+fn cli_reports_when_no_public_room_is_found() {
+    let output = Command::new(env!("CARGO_BIN_EXE_fray-starter"))
+        .args([
+            "join",
+            "--public-relay",
+            "ws://127.0.0.1:9",
+            "--find-seconds",
+            "0",
+            "--seconds",
+            "2",
+            "--report-json",
+        ])
+        .output()
+        .expect("run client");
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("one JSON report");
+    assert_eq!(report["status"], "discovery_failed");
+    assert_eq!(report["join_method"], "public_discovery");
+    assert!(report["discovery_ms"].is_u64());
+    assert!(report["join_ms"].is_null());
+    assert!(report["link"].is_null());
+    assert_eq!(report["rtt_us"]["samples"], 0);
+    assert!(report["rtt_us"]["p99"].is_null());
 }
 
 /// A host and one welcomed client.

@@ -1,0 +1,186 @@
+//! Client-side measurements for a single starter match.
+
+use std::time::{Duration, Instant};
+
+use fray_net::{JoinStage, LinkStats, UdpAddressFamily, NET_PROTOCOL_VERSION};
+use serde_json::{json, Value};
+
+pub const RTT_SAMPLE_EVERY: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+pub enum Outcome {
+    Completed,
+    Disconnected,
+    JoinTimedOut,
+    NoGameplay,
+}
+
+#[derive(Default)]
+pub struct MatchReport {
+    pub discovery_started: Option<Instant>,
+    pub join_started: Option<Instant>,
+    pub match_started: Option<Instant>,
+    pub match_ended: Option<Instant>,
+    pub last_join_stage: Option<JoinStage>,
+    pub connected: Option<Instant>,
+    pub welcomed: Option<Instant>,
+    pub positions_submitted: u64,
+    pub states_received: u64,
+    pub last_link: Option<LinkStats>,
+    first_state: Option<Instant>,
+    last_state: Option<(Instant, u16)>,
+    max_state_gap: Option<Duration>,
+    state_ticks_skipped: u64,
+    rtt: Vec<u32>,
+    next_rtt: Option<Instant>,
+    peak_send_queue: u32,
+}
+
+impl MatchReport {
+    pub fn sample_link(&mut self, link: Option<LinkStats>, now: Instant, collect: bool) {
+        let Some(link) = link else { return };
+        self.last_link = Some(link);
+        if !collect {
+            return;
+        }
+        self.peak_send_queue = self.peak_send_queue.max(link.lossy_send_queue_bytes);
+        if self.next_rtt.is_none_or(|next| now >= next) {
+            self.rtt.push(link.rtt_us);
+            self.next_rtt = Some(now + RTT_SAMPLE_EVERY);
+        }
+    }
+
+    pub fn state(&mut self, now: Instant, tick: u16) {
+        // ClientSession only emits states with a newer tick.
+        self.states_received += 1;
+        self.first_state.get_or_insert(now);
+        if let Some((previous, previous_tick)) = self.last_state {
+            let gap = now.duration_since(previous);
+            self.max_state_gap = Some(self.max_state_gap.unwrap_or_default().max(gap));
+            self.state_ticks_skipped += u64::from(tick.wrapping_sub(previous_tick) - 1);
+        }
+        self.last_state = Some((now, tick));
+    }
+
+    pub fn at_deadline(&self) -> Outcome {
+        if self.connected.is_none() {
+            Outcome::JoinTimedOut
+        } else if self.positions_submitted == 0 || self.states_received == 0 {
+            Outcome::NoGameplay
+        } else {
+            Outcome::Completed
+        }
+    }
+
+    pub fn json(
+        &mut self,
+        method: &str,
+        requested_seconds: u64,
+        result: &Result<Outcome, String>,
+        now: Instant,
+    ) -> Value {
+        let ended = self.match_ended.unwrap_or(now);
+        let status = match result {
+            Ok(Outcome::Completed) => "completed",
+            Ok(Outcome::Disconnected) => "disconnected",
+            Ok(Outcome::JoinTimedOut) => "join_timed_out",
+            Ok(Outcome::NoGameplay) => "no_gameplay",
+            Err(_) if self.join_started.is_some() => "join_failed",
+            Err(_) if self.discovery_started.is_some() => "discovery_failed",
+            Err(_) => "setup_failed",
+        };
+        let since_join = |at: Option<Instant>| {
+            self.join_started
+                .zip(at)
+                .map(|(start, end)| end.duration_since(start).as_millis())
+        };
+        let last_join_stage = self.last_join_stage.map(|stage| match stage {
+            JoinStage::Preparing => "preparing",
+            JoinStage::FindingHost => "finding_host",
+            JoinStage::Connecting => "connecting",
+            JoinStage::Handshake => "handshake",
+        });
+        let link = self.last_link.map(|s| {
+            let path = match s.udp_address_family {
+                Some(UdpAddressFamily::Ipv4) => "ipv4_udp",
+                Some(UdpAddressFamily::Ipv6) => "ipv6_udp",
+                None => "virtual",
+            };
+            json!({
+                "gameplay_path": path,
+                "sent_packets": s.sent_packets,
+                "lost_packets": s.lost_packets,
+                "mtu_bytes": s.mtu,
+                "lossy_sent": s.lossy_sent,
+                "lossy_received": s.lossy_received,
+                "lossy_send_queue_bytes_peak": self.peak_send_queue,
+                "lossy_send_overflows": s.lossy_send_overflows,
+                "lossy_send_refused": s.lossy_send_refused,
+                "lossy_inbound_dropped": s.lossy_inbound_dropped,
+            })
+        });
+        json!({
+            "schema_version": 1,
+            "transport_version": NET_PROTOCOL_VERSION,
+            "join_method": method,
+            "status": status,
+            "requested_seconds": requested_seconds,
+            "elapsed_ms": self.match_started.map(|start| ended.duration_since(start).as_millis()),
+            "discovery_ms": self.discovery_started.map(|start| {
+                self.join_started.unwrap_or(now).duration_since(start).as_millis()
+            }),
+            "join_ms": since_join(self.connected),
+            "welcome_ms": since_join(self.welcomed),
+            "first_state_ms": since_join(self.first_state),
+            "last_join_stage": last_join_stage,
+            "positions_submitted": self.positions_submitted,
+            "states_received": self.states_received,
+            "state_ticks_skipped": self.state_ticks_skipped,
+            "max_state_gap_ms": self.max_state_gap.map(|gap| gap.as_millis()),
+            "time_since_last_state_ms": self.last_state.map(|(last, _)| {
+                ended.duration_since(last).as_millis()
+            }),
+            "rtt_us": quantiles(&mut self.rtt),
+            "link": link,
+        })
+    }
+}
+
+fn quantiles(samples: &mut [u32]) -> Value {
+    samples.sort_unstable();
+    // Nearest-rank percentiles, as in fray-netlab.
+    let at = |p: usize| {
+        let rank = (p * samples.len()).div_ceil(100);
+        rank.checked_sub(1).map(|index| samples[index])
+    };
+    json!({
+        "samples": samples.len(),
+        "p50": at(50),
+        "p95": at(95),
+        "p99": at(99),
+        "max": samples.last(),
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn gaps_count_skipped_ticks_across_wrap_and_include_the_trailing_pause() {
+        let start = Instant::now();
+        let mut report = MatchReport {
+            match_ended: Some(start + Duration::from_millis(400)),
+            ..MatchReport::default()
+        };
+        report.state(start, u16::MAX - 1);
+        report.state(start + Duration::from_millis(120), 0);
+        report.state(start + Duration::from_millis(180), 1);
+
+        let json = report.json("direct", 1, &Ok(Outcome::Disconnected), Instant::now());
+        assert_eq!(json["states_received"], 3);
+        assert_eq!(json["state_ticks_skipped"], 1);
+        assert_eq!(json["max_state_gap_ms"], 120);
+        assert_eq!(json["time_since_last_state_ms"], 220);
+    }
+}
