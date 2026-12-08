@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fray_net::{JoinStage, LinkStats, UdpAddressFamily, NET_PROTOCOL_VERSION};
+use fray_net::{JoinStage, LinkStats, PeerId, UdpAddressFamily, NET_PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
 pub const RTT_SAMPLE_EVERY: Duration = Duration::from_millis(250);
@@ -14,7 +14,16 @@ const HOST_TRACE_LIMIT: usize = 12_000;
 pub struct HostStateTrace {
     file: File,
     samples: Vec<(u16, u128)>,
+    send_progress: Vec<Option<SendProgress>>,
     omitted: usize,
+}
+
+struct SendProgress {
+    peer: PeerId,
+    frames: u64,
+    queue_bytes: u32,
+    overflows: u64,
+    refused: u64,
 }
 
 impl HostStateTrace {
@@ -22,23 +31,52 @@ impl HostStateTrace {
         Ok(Self {
             file: File::create_new(path)?,
             samples: Vec::with_capacity(HOST_TRACE_LIMIT),
+            send_progress: Vec::with_capacity(HOST_TRACE_LIMIT),
             omitted: 0,
         })
     }
 
-    pub fn record(&mut self, tick: u16, elapsed: Duration) {
-        if self.samples.len() < HOST_TRACE_LIMIT {
+    pub fn is_recording(&self) -> bool {
+        self.samples.len() < HOST_TRACE_LIMIT
+    }
+
+    pub fn record(&mut self, tick: u16, elapsed: Duration, before: Option<(PeerId, LinkStats)>) {
+        if self.is_recording() {
             self.samples.push((tick, elapsed.as_micros()));
+            self.send_progress
+                .push(before.map(|(peer, stats)| SendProgress {
+                    peer,
+                    frames: stats.lossy_sent,
+                    queue_bytes: stats.lossy_send_queue_bytes,
+                    overflows: stats.lossy_send_overflows,
+                    refused: stats.lossy_send_refused,
+                }));
         } else {
             self.omitted += 1;
         }
     }
 
     pub fn finish(self) -> io::Result<()> {
+        let send_progress: Vec<_> = self
+            .send_progress
+            .into_iter()
+            .map(|sample| {
+                sample.map(|s| {
+                    json!({
+                        "peer": s.peer.0,
+                        "quic_datagram_frames": s.frames,
+                        "lossy_send_queue_bytes": s.queue_bytes,
+                        "lossy_send_overflows": s.overflows,
+                        "lossy_send_refused": s.refused,
+                    })
+                })
+            })
+            .collect();
         let value = json!({
             "schema_version": 1,
             "samples_omitted": self.omitted,
             "states": self.samples,
+            "send_progress": send_progress,
         });
         let mut writer = BufWriter::new(self.file);
         writeln!(writer, "{value}")?;

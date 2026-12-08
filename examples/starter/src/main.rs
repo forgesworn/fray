@@ -38,7 +38,7 @@ HOST OPTIONS
   --max-players N    Seats (2 to 8, default 4); the host's own seat counts unless --dedicated
   --dedicated        The host has no player of its own (all seats are for remote players)
   --until-empty      Stop once a player has joined and then everyone has left
-  --state-trace FILE Write snapshot ticks and send timing to a new JSON file on exit
+  --state-trace FILE Write snapshot ticks and sender progress to a new JSON file on exit
 
 JOIN OPTIONS
   --addr HOST:PORT   Join a host directly, with --token (skips LAN discovery)
@@ -251,9 +251,13 @@ fn run_host(o: &Options) -> Result<(), String> {
             session.set_host_position((t % 100 * 10) as i16, 0);
         }
         if now >= next_state {
+            let before = trace
+                .as_ref()
+                .filter(|trace| trace.is_recording())
+                .and_then(|_| session.single_remote_link_stats());
             session.broadcast_state();
             if let Some(trace) = &mut trace {
-                trace.record(session.state_tick(), started.elapsed());
+                trace.record(session.state_tick(), started.elapsed(), before);
             }
             next_state = next_deadline(next_state, now, STATE_EVERY);
         }

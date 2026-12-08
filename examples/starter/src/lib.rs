@@ -132,7 +132,7 @@ use std::time::{Duration, Instant};
 
 use fray_net::{
     ClientEvent, ClientHandle, DisconnectReason, FailReason, HostEvent, HostHandle, JoinStage,
-    LeaveReason, PeerId,
+    LeaveReason, LinkStats, PeerId,
 };
 
 use wire::{is_newer, Message, PlayerState};
@@ -344,6 +344,16 @@ impl HostSession {
     /// Tick number of the most recently built snapshot, wrapping after 65,535.
     pub fn state_tick(&self) -> u16 {
         self.tick
+    }
+
+    /// Sender statistics when snapshots go to exactly one remote player.
+    /// The room-local peer id distinguishes successive connections in a trace.
+    pub fn single_remote_link_stats(&self) -> Option<(PeerId, LinkStats)> {
+        if self.players.len() != 1 {
+            return None;
+        }
+        let (&peer, _) = self.players.first_key_value()?;
+        Some((peer, self.host.link_stats(peer)?))
     }
 
     /// Send every player the positions of everybody, as one datagram each.
