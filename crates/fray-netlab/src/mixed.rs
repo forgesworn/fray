@@ -15,11 +15,11 @@ pub struct Freshness {
 }
 
 impl Freshness {
-    fn interval(&mut self, start_us: u64, end_us: u64, newest_send_us: Option<u64>) {
+    fn interval(&mut self, start_us: u64, end_us: u64, newest_send_us: Option<i64>) {
         self.longest_gap_us = self.longest_gap_us.max(end_us - start_us);
         let expired_for = |budget_us| {
-            let stale_at = newest_send_us.map_or(start_us, |sent| sent + budget_us);
-            end_us.saturating_sub(start_us.max(stale_at))
+            let stale_at = newest_send_us.map_or(start_us as i64, |sent| sent + budget_us);
+            end_us.saturating_sub(start_us.max(stale_at.max(0) as u64))
         };
         self.over_50ms_us += expired_for(50_000);
         self.over_100ms_us += expired_for(100_000);
@@ -123,8 +123,8 @@ impl MixedWindow {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TransferSend {
-    submitted: usize,
-    first_us: Option<u64>,
+    pub(crate) submitted: usize,
+    pub(crate) first_us: Option<u64>,
     last_us: Option<u64>,
     min_gap_us: Option<u64>,
 }
@@ -161,9 +161,9 @@ impl TransferSend {
 #[derive(Default)]
 pub(crate) struct ClientTrace {
     arrivals: Vec<(u64, u64)>,
-    chunks_received: usize,
-    invalid_chunks: usize,
-    completed_at_us: Option<u64>,
+    pub(crate) chunks_received: usize,
+    pub(crate) invalid_chunks: usize,
+    pub(crate) completed_at_us: Option<u64>,
 }
 
 impl ClientTrace {
@@ -187,6 +187,15 @@ impl ClientTrace {
     }
 
     fn freshness(&self, start_us: u64, end_us: u64) -> Freshness {
+        self.freshness_with_offset(start_us, end_us, 0)
+    }
+
+    pub(crate) fn freshness_with_offset(
+        &self,
+        start_us: u64,
+        end_us: u64,
+        offset_us: i64,
+    ) -> Freshness {
         let mut report = Freshness::default();
         let mut age_ranges = Vec::new();
         let mut cursor = start_us;
@@ -196,13 +205,13 @@ impl ClientTrace {
             .iter()
             .copied()
             .take_while(|&(arrived, _)| arrived <= end_us)
-            .map(|(arrived, sent)| (arrived, Some(sent)))
+            .map(|(arrived, sent)| (arrived, Some(sent as i64 + offset_us)))
             .chain(std::iter::once((end_us, None)))
         {
             if arrived >= start_us {
                 report.interval(cursor, arrived, newest_send_us);
                 if let Some(newest) = newest_send_us {
-                    age_ranges.push(cursor - newest..arrived - newest);
+                    age_ranges.push(cursor as i64 - newest..arrived as i64 - newest);
                 }
                 report.fresh_updates += u64::from(sent.is_some());
                 cursor = arrived;
@@ -216,19 +225,22 @@ impl ClientTrace {
 
 /// Find the age threshold at or below which a game spends 99% of the window.
 /// Age increases at one microsecond per microsecond between fresh arrivals.
-fn p99_age(ranges: &[Range<u64>], window_us: u64) -> Option<u64> {
+fn p99_age(ranges: &[Range<i64>], window_us: u64) -> Option<u64> {
     let rank = window_us - window_us / 100;
-    let known_time: u64 = ranges.iter().map(|range| range.end - range.start).sum();
+    let known_time: u64 = ranges
+        .iter()
+        .map(|range| (range.end - range.start) as u64)
+        .sum();
     if rank == 0 || known_time < rank {
         return None;
     }
-    let mut low = 0;
+    let mut low = ranges.iter().map(|range| range.start).min()?;
     let mut high = ranges.iter().map(|range| range.end).max()?;
     while low < high {
         let threshold = low + (high - low) / 2;
         let time_below: u64 = ranges
             .iter()
-            .map(|range| threshold.min(range.end).saturating_sub(range.start))
+            .map(|range| (threshold.min(range.end) - range.start).max(0) as u64)
             .sum();
         if time_below >= rank {
             high = threshold;
@@ -236,7 +248,7 @@ fn p99_age(ranges: &[Range<u64>], window_us: u64) -> Option<u64> {
             low = threshold + 1;
         }
     }
-    Some(low)
+    Some(low.max(0) as u64)
 }
 
 #[cfg(test)]
@@ -298,6 +310,20 @@ mod tests {
         assert_eq!(p99_age(&[10..90, 20..40], 100), Some(89));
         assert_eq!(p99_age(&[10..90, 20..39], 100), Some(90));
         assert_eq!(p99_age(&[10..90, 20..38], 100), None);
+    }
+
+    #[test]
+    fn offset_bounds_keep_time_in_the_window_even_when_the_lower_age_crosses_zero() {
+        let mut trace = ClientTrace::default();
+        trace.fresh(20_000, 110_000);
+        trace.fresh(150_000, 240_000);
+        let lower = trace.freshness_with_offset(20_000, 160_000, -85_000);
+        let upper = trace.freshness_with_offset(20_000, 160_000, -95_000);
+        assert_eq!(lower.p99_age_us, Some(123_600));
+        assert_eq!(upper.p99_age_us, Some(133_600));
+        assert_eq!(lower.over_100ms_us, 25_000);
+        assert_eq!(upper.over_100ms_us, 35_000);
+        assert_eq!(lower.longest_gap_us, upper.longest_gap_us);
     }
 
     #[test]

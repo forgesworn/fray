@@ -55,6 +55,14 @@ forwards each client's traffic separately and prints total packet counters
 on an empty line or EOF on stdin before exiting. Send an `offline` or
 `online` line to interrupt or restore traffic on the same sockets. Each
 command prints an acknowledgement. Interrupted packets count as loss.
+Use `down-offline` and `down-online` to interrupt only host-to-client traffic.
+For example, on the starter's 20 Hz snapshot stream, wait for a settled
+connection, send `down-offline`, wait 150 ms after the acknowledgement,
+then send `down-online`. This models losing about three consecutive states
+while client input keeps flowing. The first new snapshot after restoration
+should advance the game without replaying the dropped snapshots. Compare
+`--state-trace` on the starter host with `--report-json` on the joiner to
+measure the gap, skipped ticks and recovery.
 Use `--seed` to vary the link's random choices,
 `--delay-ms` to override the base delay in each direction, and
 `--down-kbit` to set the host-to-client rate cap per client.
@@ -94,6 +102,45 @@ each read takes the room's peer lock, which matters in a large room.
 `cargo test -p fray-netlab --locked` runs the shaper's own tests and the probe's
 acceptance tests (about two minutes). The tests are timing tests and run one at a
 time.
+
+## Mixed traffic across machines
+
+```sh
+fray-netlab wan-host --port 47800 --clients 16 --seconds 10 --transfer-clients 4 --pace-kib 48
+# Launch 16 instances on the client machines, using the same --seconds on each.
+fray-netlab wan-probe --addr <host-address>:47800 --token <token> --seconds 10
+```
+
+Run on infrastructure you control. Share the temporary join token with the
+test clients. Each process joins one seat over encrypted QUIC. The host waits
+up to 25 seconds for all seats, then starts sending. Each seat exchanges
+60 updates per second (1,000 bytes downstream, 100 bytes upstream). Both
+ends use a 3,072-byte replaceable datagram queue. Two seconds into the host
+run, the first four clients to join in this example each get a 128 KiB
+transfer in ordered 1 KiB chunks. Stagger the arrivals to choose which
+machines receive those transfers. Omit `--pace-kib` for a burst or use
+`--transfer-clients 0` for the control. Keep the routes, client counts and
+any external uplink cap fixed across comparisons.
+
+Each client measures a fixed-length window after one second of warm-up.
+The report provides lower and upper bounds for time-weighted p99 snapshot
+age and time above 50 ms or 100 ms. They use the tightest complete datagram
+echo to bound the client-minus-host clock offset, with an allowance of 200
+ppm combined monotonic clock drift and 2 µs of timestamp rounding. The
+client's transmit time and the host's receive time give the lower offset
+bound. The host's reply time and the client's receive time give the upper
+bound. This works with asymmetric paths. It can give a wide interval on
+high-RTT links. A missing echo leaves freshness bounds unavailable.
+
+For a transfer with a completion timestamp, subtract the host's
+`transfer_start_host_us` from `transfer_complete_client_us`. Subtract the
+upper clock offset from that difference for the lower completion-time
+bound, and subtract the lower offset for the upper completion-time bound.
+Check for 128 valid chunks per recipient, zero on non-recipients, and all
+clients connected through the window. Take the largest lower bound and the
+largest upper bound across clients to report the interval for the worst
+player. Record client machines and routes as well as seat count when
+comparing runs.
 
 ## CI measurements
 
