@@ -1,4 +1,7 @@
 use std::num::{NonZeroU64, NonZeroUsize};
+use std::sync::mpsc;
+use std::thread;
+use std::time::Duration;
 
 use fray_netlab::probe::{self, LoopMode, ProbeConfig};
 use fray_netlab::shaper::HostUplink;
@@ -79,4 +82,53 @@ fn multiple_transfers_complete_on_one_host_uplink() {
         .other_clients
         .iter()
         .all(|client| client.p99_age_us.is_some()));
+}
+
+#[test]
+fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
+    let (ready, dial) = mpsc::channel();
+    let host = thread::spawn(move || {
+        probe::wan_host(
+            &probe::WanHostConfig {
+                port: 0,
+                clients: 2,
+                transfer_clients: 2,
+                pace_kib: NonZeroU64::new(48),
+                seconds: 5.0,
+            },
+            |port, token| {
+                ready
+                    .send(probe::Dial {
+                        addr: ([127, 0, 0, 1], port).into(),
+                        token: token.into(),
+                    })
+                    .unwrap();
+            },
+        )
+        .unwrap()
+    });
+    let dial = dial.recv_timeout(Duration::from_secs(10)).unwrap();
+    let clients: Vec<_> = (0..2)
+        .map(|_| {
+            let dial = dial.clone();
+            thread::spawn(move || probe::wan_probe(&dial, 5.0).unwrap())
+        })
+        .collect();
+    for client in clients {
+        let result = client.join().unwrap();
+        assert!(!result.disconnected);
+        assert_eq!(result.reliable_chunks_received, 128);
+        assert_eq!(result.invalid_reliable_chunks, 0);
+        assert!(result.transfer_complete_client_us.is_some());
+        let bounds = result.freshness.unwrap();
+        assert!(bounds.age_lower.p99_age_us.unwrap() <= bounds.age_upper.p99_age_us.unwrap());
+        assert_eq!(
+            bounds.age_lower.fresh_updates,
+            bounds.age_upper.fresh_updates
+        );
+    }
+    let result = host.join().unwrap();
+    assert_eq!(result.clients, 2);
+    assert_eq!(result.chunks_submitted_per_recipient, 128);
+    assert!(result.transfer_start_host_us.is_some());
 }

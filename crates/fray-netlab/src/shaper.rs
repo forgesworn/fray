@@ -26,7 +26,7 @@ use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
 use std::num::NonZeroU64;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -37,6 +37,8 @@ use serde::Serialize;
 const READ_TICK: Duration = Duration::from_millis(50);
 /// Big enough for any UDP datagram.
 const RECV_BUF: usize = 65_536;
+const UPSTREAM_OFFLINE: u8 = 1;
+const DOWNSTREAM_OFFLINE: u8 = 2;
 
 /// A small seeded generator (splitmix64), in place of a random-number crate.
 #[derive(Clone, Debug)]
@@ -488,7 +490,7 @@ struct Inner {
     seed: u64,
     front: UdpSocket,
     stop: AtomicBool,
-    offline: AtomicBool,
+    offline: AtomicU8,
     queue: Mutex<Queue>,
     wake: Condvar,
     up: DirCounters,
@@ -520,6 +522,15 @@ impl Inner {
         }
     }
 
+    fn is_offline(&self, up: bool) -> bool {
+        let direction = if up {
+            UPSTREAM_OFFLINE
+        } else {
+            DOWNSTREAM_OFFLINE
+        };
+        self.offline.load(Ordering::Relaxed) & direction != 0
+    }
+
     /// Run a packet through a link and queue it, or count its drop.
     fn shape(&self, link: &Mutex<Link>, up: bool, data: Vec<u8>, route: Route) {
         let now = Instant::now();
@@ -527,7 +538,7 @@ impl Inner {
         let (verdict, large) = {
             let mut l = link.lock().unwrap();
             let large = l.p.large_len > 0 && data.len() >= l.p.large_len;
-            let verdict = if self.offline.load(Ordering::Relaxed) {
+            let verdict = if self.is_offline(up) {
                 Err(Dropped::Loss)
             } else {
                 let host_egress = self.host_uplink.as_ref().filter(|_| !up);
@@ -551,7 +562,7 @@ impl Inner {
         } else {
             self.profile.down.large_len
         };
-        if self.offline.load(Ordering::Relaxed) {
+        if self.is_offline(up) {
             let c = self.counters(up);
             bump(
                 &c.dropped_loss,
@@ -615,7 +626,7 @@ impl Shaper {
             seed,
             front,
             stop: AtomicBool::new(false),
-            offline: AtomicBool::new(false),
+            offline: AtomicU8::new(0),
             queue: Mutex::new(Queue::default()),
             wake: Condvar::new(),
             up: DirCounters::default(),
@@ -656,7 +667,26 @@ impl Shaper {
 
     /// Drop packets in both directions without closing the endpoint.
     pub fn set_offline(&self, offline: bool) {
-        self.inner.offline.store(offline, Ordering::Relaxed);
+        let mask = if offline {
+            UPSTREAM_OFFLINE | DOWNSTREAM_OFFLINE
+        } else {
+            0
+        };
+        self.inner.offline.store(mask, Ordering::Relaxed);
+    }
+
+    /// Interrupt host-to-client traffic while keeping the upstream setting.
+    /// Dropped packets count as loss and are not replayed when the link is restored.
+    pub fn set_downstream_offline(&self, offline: bool) {
+        if offline {
+            self.inner
+                .offline
+                .fetch_or(DOWNSTREAM_OFFLINE, Ordering::Relaxed);
+        } else {
+            self.inner
+                .offline
+                .fetch_and(!DOWNSTREAM_OFFLINE, Ordering::Relaxed);
+        }
     }
 
     /// The counters now.

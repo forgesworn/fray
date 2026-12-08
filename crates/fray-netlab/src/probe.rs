@@ -26,7 +26,7 @@ use fray_net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::mixed::{ClientTrace, MixedReport, MixedWindow, TransferSend};
+use crate::mixed::{ClientTrace, Freshness, MixedReport, MixedWindow, TransferSend};
 use crate::shaper::{HostUplink, Profile, Rng, Shaper, ShaperStats};
 
 /// The app tag of every room the probe opens.
@@ -427,6 +427,36 @@ pub(crate) struct Recv {
     jitters: Vec<u32>,
     ages: Vec<u32>,
     rtts: Vec<u32>,
+    clock_offset: Option<ClockOffset>,
+}
+
+/// Client time minus host time, bounded by a complete datagram echo.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+pub struct ClockOffset {
+    pub lower_us: i64,
+    pub upper_us: i64,
+}
+
+impl ClockOffset {
+    fn from_echo(arrived_us: u64, h: &Header) -> Option<Self> {
+        let remote_seen = h.sent_us.checked_sub(h.echo_hold_us)?;
+        let lower_us = h.echo_sent_us as i64 - remote_seen as i64;
+        let upper_us = arrived_us as i64 - h.sent_us as i64;
+        (lower_us <= upper_us).then_some(Self { lower_us, upper_us })
+    }
+
+    fn width(self) -> i64 {
+        self.upper_us - self.lower_us
+    }
+
+    fn allow_drift(self, span_us: u64) -> Self {
+        // Allow 200 ppm combined rate error and timestamp truncation.
+        let slack = span_us.div_ceil(5_000) as i64 + 2;
+        Self {
+            lower_us: self.lower_us - slack,
+            upper_us: self.upper_us + slack,
+        }
+    }
 }
 
 impl Recv {
@@ -440,6 +470,16 @@ impl Recv {
                 .saturating_sub(h.echo_sent_us)
                 .saturating_sub(h.echo_hold_us);
             self.rtts.push(rtt.min(u32::MAX as u64) as u32);
+            if !shared_clock {
+                if let Some(offset) = ClockOffset::from_echo(now_us, h) {
+                    if self
+                        .clock_offset
+                        .is_none_or(|best| offset.width() < best.width())
+                    {
+                        self.clock_offset = Some(offset);
+                    }
+                }
+            }
         }
         let in_order = self.newest.is_none_or(|(s, _, _)| h.seq > s);
         if !in_order {
@@ -1142,7 +1182,7 @@ impl Collected {
 
 #[cfg(test)]
 mod tests {
-    use super::{Collected, Recv};
+    use super::{ClockOffset, Collected, Header, Recv};
 
     #[test]
     fn pooled_delivery_includes_a_peer_that_received_nothing() {
@@ -1157,6 +1197,26 @@ mod tests {
         assert_eq!(report.delivered, 54);
         assert_eq!(report.min_peer_delivered, Some(0));
         assert_eq!(Collected::default().report(0).min_peer_delivered, None);
+    }
+
+    #[test]
+    fn asymmetric_paths_bound_clock_offset_without_assuming_half_rtt() {
+        // The client clock leads by 1000 us. The outbound leg took 30 us,
+        // the host held the reply for 10 us, and the return leg took 5 us.
+        let reply = Header {
+            seq: 1,
+            sent_us: 240,
+            echo_seq: 1,
+            echo_sent_us: 1200,
+            echo_hold_us: 10,
+            recv_count: 1,
+        };
+        let offset = ClockOffset::from_echo(1245, &reply).unwrap();
+        assert_eq!((offset.lower_us, offset.upper_us), (970, 1005));
+        assert_eq!(offset.width(), 35);
+        let widened = offset.allow_drift(1_000_000);
+        assert_eq!((widened.lower_us, widened.upper_us), (768, 1207));
+        assert_eq!(ClockOffset::from_echo(1200, &reply), None);
     }
 }
 
@@ -1275,22 +1335,7 @@ pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport
     let dir = TempDir::new().map_err(|e| e.to_string())?;
     let c = net_config(&dir, false, cfg.lossy_send_queue_bytes);
     let client = fray_net::join_addr(&c, &Identity::ephemeral(), dial.addr, &dial.token);
-    let end = Instant::now() + SETUP_TIMEOUT;
-    'wait: loop {
-        while let Some(ev) = client.poll() {
-            match ev {
-                ClientEvent::Connected { .. } => break 'wait,
-                ClientEvent::Failed { stage, reason } => {
-                    return Err(format!("join failed at {stage:?}: {reason}"))
-                }
-                _ => {}
-            }
-        }
-        if Instant::now() >= end {
-            return Err("join timed out".into());
-        }
-        thread::sleep(Duration::from_millis(2));
-    }
+    wait_client(&client, false)?;
     let send_end_us = (cfg.seconds * 1e6) as u64;
     let timing = Timing {
         clock: Clock(Instant::now()),
@@ -1319,6 +1364,209 @@ pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport
             .map(|(seen_seq, count)| count as f64 / (seen_seq + 1) as f64),
         down_delivered: out.recv.delivered,
         stale: out.recv.stale,
+        link: out.link,
+    })
+}
+
+fn wait_client(client: &ClientHandle, first_state: bool) -> Result<(), String> {
+    let end = Instant::now() + SETUP_TIMEOUT;
+    let waiter = client.waiter();
+    while Instant::now() < end {
+        while let Some(ev) = client.poll() {
+            match ev {
+                ClientEvent::Connected { .. } if !first_state => return Ok(()),
+                ClientEvent::Lossy(bytes) if first_state && Header::decode(&bytes).is_some() => {
+                    return Ok(())
+                }
+                ClientEvent::Failed { stage, reason } => {
+                    return Err(format!("join failed at {stage:?}: {reason}"));
+                }
+                ClientEvent::Disconnected { reason } => {
+                    return Err(format!("disconnected: {reason:?}"))
+                }
+                _ => {}
+            }
+        }
+        waiter.wait(Duration::from_millis(10));
+    }
+    Err(if first_state {
+        "first state timed out"
+    } else {
+        "join timed out"
+    }
+    .into())
+}
+
+// ---------------------------------------------------------------- WAN mixed traffic
+
+const WAN_WARMUP_US: u64 = 1_000_000;
+const WAN_TRANSFER_AT_US: u64 = 2_000_000;
+const WAN_CHUNKS: usize = 128;
+const WAN_QUEUE_BYTES: usize = 3072;
+
+#[derive(Clone, Debug)]
+pub struct WanHostConfig {
+    pub port: u16,
+    pub clients: usize,
+    pub transfer_clients: usize,
+    pub pace_kib: Option<NonZeroU64>,
+    pub seconds: f64,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WanHostReport {
+    pub clients: usize,
+    pub seconds: f64,
+    pub snapshots_sent: Vec<u64>,
+    pub transfer_clients: usize,
+    pub chunks_submitted_per_recipient: usize,
+    pub transfer_start_host_us: Option<u64>,
+    pub pace_interval_us: Option<u64>,
+}
+
+fn wan_span_us(seconds: f64) -> Result<u64, String> {
+    if !(5.0..=45.0).contains(&seconds) {
+        return Err("WAN measurement window must be 5 to 45 seconds".into());
+    }
+    Ok((seconds * 1e6) as u64)
+}
+
+fn wait_for_wan_room(
+    host: &HostHandle,
+    peers: &mut Vec<PeerId>,
+    count: usize,
+) -> Result<(), String> {
+    let deadline = Instant::now() + SETUP_TIMEOUT;
+    let waiter = host.waiter();
+    while Instant::now() < deadline {
+        while let Some(event) = host.poll() {
+            match event {
+                HostEvent::PeerJoined { peer, .. } if !peers.contains(&peer) => peers.push(peer),
+                HostEvent::PeerLeft { peer, .. } => peers.retain(|id| *id != peer),
+                HostEvent::Failed { reason } => return Err(format!("host failed: {reason}")),
+                _ => {}
+            }
+        }
+        if peers.len() == count {
+            return Ok(());
+        }
+        waiter.wait(Duration::from_millis(10));
+    }
+    Err(format!(
+        "room setup timed out with {} of {count} clients",
+        peers.len()
+    ))
+}
+
+/// Start once every configured seat is occupied. The first arrivals get the
+/// transfers. Zero transfer recipients gives the matching control.
+pub fn wan_host(cfg: &WanHostConfig, say: impl FnOnce(u16, &str)) -> Result<WanHostReport, String> {
+    let span_us = wan_span_us(cfg.seconds)?;
+    if !(2..=usize::from(MAX_ROOM)).contains(&cfg.clients) || cfg.transfer_clients > cfg.clients {
+        return Err("WAN run needs 2 to 255 clients and at most one transfer per client".into());
+    }
+    let dir = TempDir::new().map_err(|e| e.to_string())?;
+    let mut net = net_config(&dir, true, Some(WAN_QUEUE_BYTES));
+    net.quic_port = cfg.port;
+    let host = fray_net::host(&net, &Identity::ephemeral(), room_info(cfg.clients));
+    let mut peers = Vec::new();
+    wait_ready(&host, &mut peers)?;
+    say(
+        host.local_addr().ok_or("host has no address")?.port(),
+        &host.lan_token(),
+    );
+    wait_for_wan_room(&host, &mut peers, cfg.clients)?;
+    let stop_us = WAN_WARMUP_US + span_us + 2_000_000;
+    let pace_interval_us = cfg.pace_kib.map(|rate| 1_000_000_u64.div_ceil(rate.get()));
+    let timing = Timing {
+        clock: Clock(Instant::now()),
+        send_end_us: stop_us,
+        stop_us,
+        mode: LoopMode::Wait(2),
+        shared_clock: false,
+        sample_age: false,
+        stats_every_us: 250_000,
+        mixed: (cfg.transfer_clients > 0).then_some(MixedWindow {
+            target_count: cfg.transfer_clients,
+            start_us: WAN_TRANSFER_AT_US,
+            chunks: WAN_CHUNKS,
+            pace_interval_us,
+        }),
+    };
+    let out = host_passes(&host, peers.clone(), timing, 1000, 60, 1.0);
+    host.shutdown();
+    Ok(WanHostReport {
+        clients: cfg.clients,
+        seconds: cfg.seconds,
+        snapshots_sent: peers.iter().map(|id| out.peers[id].sent).collect(),
+        transfer_clients: cfg.transfer_clients,
+        chunks_submitted_per_recipient: out.transfer.submitted,
+        transfer_start_host_us: out.transfer.first_us,
+        pace_interval_us,
+    })
+}
+
+#[derive(Debug, Serialize)]
+pub struct WanFreshness {
+    pub clock_offset: ClockOffset,
+    pub age_lower: Freshness,
+    pub age_upper: Freshness,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WanClientReport {
+    pub seconds: f64,
+    pub disconnected: bool,
+    pub delivered_snapshots: u64,
+    pub freshness: Option<WanFreshness>,
+    pub reliable_chunks_received: usize,
+    pub invalid_reliable_chunks: usize,
+    pub transfer_complete_client_us: Option<u64>,
+    pub link: Option<LinkReport>,
+}
+
+/// Measure freshness for `seconds` after a one-second gameplay warm-up.
+/// Bounds assume both monotonic clocks have at most 200 ppm combined drift.
+pub fn wan_probe(dial: &Dial, seconds: f64) -> Result<WanClientReport, String> {
+    let span_us = wan_span_us(seconds)?;
+    let dir = TempDir::new().map_err(|e| e.to_string())?;
+    let net = net_config(&dir, false, Some(WAN_QUEUE_BYTES));
+    let client = fray_net::join_addr(&net, &Identity::ephemeral(), dial.addr, &dial.token);
+    wait_client(&client, true)?;
+    let end_us = WAN_WARMUP_US + span_us;
+    let timing = Timing {
+        clock: Clock(Instant::now()),
+        send_end_us: end_us,
+        stop_us: end_us + 500_000,
+        mode: LoopMode::Wait(2),
+        shared_clock: false,
+        sample_age: false,
+        stats_every_us: 250_000,
+        mixed: Some(MixedWindow {
+            target_count: 0,
+            start_us: 0,
+            chunks: WAN_CHUNKS,
+            pace_interval_us: None,
+        }),
+    };
+    let out = client_loop(client, timing, 100, 60, 1.0);
+    let trace = out.trace.ok_or("WAN trace missing")?;
+    let freshness = out.recv.clock_offset.map(|offset| {
+        let clock_offset = offset.allow_drift(timing.stop_us);
+        WanFreshness {
+            clock_offset,
+            age_lower: trace.freshness_with_offset(WAN_WARMUP_US, end_us, clock_offset.upper_us),
+            age_upper: trace.freshness_with_offset(WAN_WARMUP_US, end_us, clock_offset.lower_us),
+        }
+    });
+    Ok(WanClientReport {
+        seconds,
+        disconnected: out.disconnected,
+        delivered_snapshots: out.recv.delivered,
+        freshness,
+        reliable_chunks_received: trace.chunks_received,
+        invalid_reliable_chunks: trace.invalid_chunks,
+        transfer_complete_client_us: trace.completed_at_us,
         link: out.link,
     })
 }

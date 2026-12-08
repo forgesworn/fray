@@ -21,6 +21,9 @@
 //!                  [--lossy-queue-bytes N]
 //! fray-netlab probe --addr HOST:PORT --token HEX [--seconds N] [--up-bytes N]
 //!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
+//! fray-netlab wan-host [--port N] [--clients N] [--seconds N]
+//!                      [--transfer-clients N] [--pace-kib N]
+//! fray-netlab wan-probe --addr HOST:PORT --token HEX [--seconds N]
 //! fray-netlab shape --addr LOOPBACK:PORT [--profile NAME] [--seed N]
 //!                   [--delay-ms N] [--down-kbit N]
 //!                   [--host-up-kbit N] [--host-up-queue-bytes N]
@@ -34,7 +37,9 @@ use std::str::FromStr;
 use fray_net::UdpAddressFamily;
 use fray_netlab::baseline_scenarios;
 use fray_netlab::capacity::{self, CapacityConfig, HostArgs};
-use fray_netlab::probe::{self, Dial, LoopMode, ProbeConfig, RemoteHostConfig, RemoteProbeConfig};
+use fray_netlab::probe::{
+    self, Dial, LoopMode, ProbeConfig, RemoteHostConfig, RemoteProbeConfig, WanHostConfig,
+};
 use fray_netlab::shaper::{DirProfile, HostUplink, Profile, Shaper, PROFILE_NAMES};
 use serde_json::json;
 
@@ -92,7 +97,7 @@ impl Args {
 }
 
 const USAGE: &str =
-    "usage: fray-netlab baseline | run | mixed | capacity | host | probe | shape  (see the README)";
+    "usage: fray-netlab baseline | run | mixed | capacity | host | probe | wan-host | wan-probe | shape";
 
 fn main() -> ExitCode {
     match real_main() {
@@ -116,8 +121,10 @@ fn real_main() -> Result<(), String> {
     {
         return Err("host uplink options are available on run, mixed and shape".into());
     }
-    if args.flags.contains_key("transfer-clients") && args.command != "mixed" {
-        return Err("--transfer-clients is available on mixed".into());
+    if args.flags.contains_key("transfer-clients")
+        && !matches!(args.command.as_str(), "mixed" | "wan-host")
+    {
+        return Err("--transfer-clients is available on mixed and wan-host".into());
     }
     match args.command.as_str() {
         "baseline" => baseline(&args),
@@ -128,6 +135,8 @@ fn real_main() -> Result<(), String> {
         "capacity-host" => capacity_host(&args),
         "host" => host(&args),
         "probe" => remote_probe(&args),
+        "wan-host" => wan_host(&args),
+        "wan-probe" => print_json(&probe::wan_probe(&dial(&args)?, args.or("seconds", 10.0)?)?),
         "shape" => shape(&args),
         other => Err(format!("unknown command {other}")),
     }
@@ -363,10 +372,6 @@ fn host(args: &Args) -> Result<(), String> {
 }
 
 fn remote_probe(args: &Args) -> Result<(), String> {
-    let dial = Dial {
-        addr: args.get("addr")?.ok_or("--addr is required")?,
-        token: args.get("token")?.ok_or("--token is required")?,
-    };
     let cfg = RemoteProbeConfig {
         up_bytes: args.or("up-bytes", 100)?,
         up_hz: args.or("up-hz", 60)?,
@@ -374,7 +379,27 @@ fn remote_probe(args: &Args) -> Result<(), String> {
         seconds: args.or("seconds", 10.0)?,
         lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
     };
-    print_json(&probe::remote_probe(&dial, &cfg)?)
+    print_json(&probe::remote_probe(&dial(args)?, &cfg)?)
+}
+
+fn dial(args: &Args) -> Result<Dial, String> {
+    Ok(Dial {
+        addr: args.get("addr")?.ok_or("--addr is required")?,
+        token: args.get("token")?.ok_or("--token is required")?,
+    })
+}
+
+fn wan_host(args: &Args) -> Result<(), String> {
+    let cfg = WanHostConfig {
+        port: args.or("port", 0)?,
+        clients: args.or("clients", 16)?,
+        transfer_clients: args.or("transfer-clients", 0)?,
+        pace_kib: args.get("pace-kib")?,
+        seconds: args.or("seconds", 10.0)?,
+    };
+    print_json(&probe::wan_host(&cfg, |port, token| {
+        println!("{}", json!({"port": port, "token": token}));
+    })?)
 }
 
 fn shape(args: &Args) -> Result<(), String> {
@@ -406,14 +431,21 @@ fn shape(args: &Args) -> Result<(), String> {
     io::stdout().flush().map_err(|e| e.to_string())?;
     for command in io::stdin().lock().lines() {
         let command = command.map_err(|e| e.to_string())?;
-        let offline = match command.trim() {
+        let status = match command.trim() {
             "" => break,
-            "offline" => true,
-            "online" => false,
+            "offline" | "online" => {
+                let offline = command.trim() == "offline";
+                shaper.set_offline(offline);
+                json!({"offline": offline})
+            }
+            "down-offline" | "down-online" => {
+                let offline = command.trim() == "down-offline";
+                shaper.set_downstream_offline(offline);
+                json!({"downstream_offline": offline})
+            }
             other => return Err(format!("unknown shape command {other:?}")),
         };
-        shaper.set_offline(offline);
-        print_json(&json!({"offline": offline}))?;
+        print_json(&status)?;
         io::stdout().flush().map_err(|e| e.to_string())?;
     }
     print_json(&shaper.stats())

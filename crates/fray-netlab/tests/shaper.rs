@@ -87,6 +87,37 @@ fn each_client_gets_its_own_upstream_and_its_own_replies() {
 }
 
 #[test]
+fn downstream_blackout_drops_three_updates_and_keeps_upstream_live() {
+    let _guard = serial();
+    let host = socket();
+    let client = socket();
+    let shaper = Shaper::spawn(host.local_addr().unwrap(), Profile::CLEAN, 1).unwrap();
+    let mut buf = [0u8; 64];
+    client.send_to(b"ready", shaper.front_addr()).unwrap();
+    let (_, upstream) = host.recv_from(&mut buf).unwrap();
+
+    shaper.set_downstream_offline(true);
+    for update in 1_u32..=3 {
+        host.send_to(&update.to_le_bytes(), upstream).unwrap();
+        client
+            .send_to(&update.to_le_bytes(), shaper.front_addr())
+            .unwrap();
+        let (len, source) = host.recv_from(&mut buf).unwrap();
+        assert_eq!(source, upstream);
+        assert_eq!(buf[..len], update.to_le_bytes());
+    }
+    assert!(collect(&client, Duration::from_millis(150)).is_empty());
+    assert_eq!(shaper.stats().down.dropped_loss, 3);
+
+    shaper.set_downstream_offline(false);
+    host.send_to(&4_u32.to_le_bytes(), upstream).unwrap();
+    let (len, source) = client.recv_from(&mut buf).unwrap();
+    assert_eq!(source, shaper.front_addr());
+    assert_eq!(buf[..len], 4_u32.to_le_bytes());
+    assert_eq!(shaper.stats().up.dropped_loss, 0);
+}
+
+#[test]
 fn host_uplink_queue_is_shared_by_two_client_flows() {
     let _guard = serial();
     let host = socket();
