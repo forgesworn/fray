@@ -160,9 +160,18 @@ fn setup(o: &Options) -> Result<(NetConfig, Identity), String> {
     Ok((config, identity))
 }
 
-const FRAME: Duration = Duration::from_millis(16);
 const STATE_EVERY: Duration = Duration::from_millis(50);
 const POSITION_EVERY: Duration = Duration::from_millis(100);
+
+fn next_deadline(deadline: Instant, now: Instant, period: Duration) -> Instant {
+    let next = deadline + period;
+    if next <= now {
+        // A whole interval was missed. Resume with a fresh snapshot or input.
+        now + period
+    } else {
+        next
+    }
+}
 
 fn run_host(o: &Options) -> Result<(), String> {
     let (mut config, identity) = setup(o)?;
@@ -188,8 +197,8 @@ fn run_host(o: &Options) -> Result<(), String> {
     let mut next_state = started;
     let mut next_report = started + Duration::from_secs(1);
     let mut ever_joined = false;
-    // A dedicated host has no display to pace it: it waits for the next event
-    // or the end of the frame, whichever comes first, so it answers at once.
+    // The CLI has no display to pace it. Poll as soon as an event arrives
+    // or a local deadline comes due.
     let waiter = session.handle().waiter();
     let result = loop {
         let now = Instant::now();
@@ -228,7 +237,7 @@ fn run_host(o: &Options) -> Result<(), String> {
         }
         if now >= next_state {
             session.broadcast_state();
-            next_state = now + STATE_EVERY;
+            next_state = next_deadline(next_state, now, STATE_EVERY);
         }
         if now >= next_report {
             next_report = now + Duration::from_secs(1);
@@ -244,11 +253,8 @@ fn run_host(o: &Options) -> Result<(), String> {
             println!("Everyone has left; closing the room.");
             break Ok(());
         }
-        if o.dedicated {
-            waiter.wait(FRAME);
-        } else {
-            std::thread::sleep(FRAME);
-        }
+        let wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        waiter.wait(wake_at.saturating_duration_since(Instant::now()));
     };
     session.shutdown();
     result
@@ -375,11 +381,13 @@ fn join_log(o: &Options, message: Arguments<'_>) {
 fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
     let (config, identity) = setup(o)?;
     let name = o.name.clone().unwrap_or_else(|| "player".into());
-    let mut session = ClientSession::new(start_join(o, &config, &identity, report)?, &name);
+    let handle = start_join(o, &config, &identity, report)?;
+    let waiter = handle.waiter();
+    let mut session = ClientSession::new(handle, &name);
     let started = Instant::now();
     report.match_started = Some(started);
     let duration = o.seconds.map(Duration::from_secs);
-    let mut next_position = Instant::now();
+    let mut next_position = started;
     let result = 'frames: loop {
         let now = Instant::now();
         report.sample_link(session.link_stats(), now, o.report_json);
@@ -418,13 +426,16 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
             if session.send_position(n, i16::from(session.player().unwrap_or(0)) * 100) {
                 report.positions_submitted += 1;
             }
-            next_position = now + POSITION_EVERY;
+            next_position = next_deadline(next_position, now, POSITION_EVERY);
         }
         if duration.is_some_and(|duration| now.duration_since(started) >= duration) {
             join_log(o, format_args!("Time is up; leaving."));
             break Ok(report.at_deadline());
         }
-        std::thread::sleep(FRAME);
+        let now = Instant::now();
+        let until_position = next_position.saturating_duration_since(now);
+        let until_end = duration.map(|duration| duration.saturating_sub(now - started));
+        waiter.wait(until_position.min(until_end.unwrap_or(until_position)));
     };
     report.match_ended = Some(Instant::now());
     let outcome = result?;
@@ -461,4 +472,20 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
     }
     session.shutdown();
     Ok(outcome)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn update_deadlines_keep_their_cadence_and_recover_from_stalls() {
+        let deadline = Instant::now();
+        let period = Duration::from_millis(50);
+        let late = deadline + Duration::from_millis(14);
+        assert_eq!(next_deadline(deadline, late, period), deadline + period);
+
+        let stalled = deadline + period * 3;
+        assert_eq!(next_deadline(deadline, stalled, period), stalled + period);
+    }
 }

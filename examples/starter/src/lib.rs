@@ -33,6 +33,8 @@
 //!         max_players: 4,
 //!     };
 //!     let mut session = HostSession::new(fray_net::host(&config, &identity, room));
+//!     let waiter = session.handle().waiter();
+//!     let state_period = Duration::from_millis(50);
 //!     let mut next_state = Instant::now();
 //!     loop {
 //!         let now = Instant::now();
@@ -50,9 +52,12 @@
 //!         }
 //!         if now >= next_state {
 //!             session.broadcast_state();
-//!             next_state = now + Duration::from_millis(50);
+//!             next_state += state_period;
+//!             if next_state <= now {
+//!                 next_state = now + state_period;
+//!             }
 //!         }
-//!         std::thread::sleep(Duration::from_millis(16));
+//!         waiter.wait(next_state.saturating_duration_since(Instant::now()));
 //!     }
 //! }
 //! ```
