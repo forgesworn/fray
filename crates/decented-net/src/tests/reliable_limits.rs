@@ -188,7 +188,7 @@ fn a1_a_raw_1025_byte_frame_ends_a_default_connection() {
 fn a1_a_raised_cap_carries_whole_messages_both_ways() {
     let c = big_cfg();
     let (h, cl, peer) = pair_with(&c, &c);
-    for (len, seed) in [(48 * 1024, 4u8), (65_537, 5)] {
+    for (len, seed) in [(0, 3u8), (48 * 1024, 4), (65_537, 5)] {
         let up = pattern(len, seed);
         cl.send_reliable(up.clone());
         assert_eq!(next_host_reliable(&h), up, "client to host, {len}");

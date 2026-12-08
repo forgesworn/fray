@@ -416,7 +416,8 @@ async fn write_frame_capped(
     cap: usize,
 ) -> Result<(), String> {
     let frame = encode_frame_capped(payload, cap).ok_or("frame too large")?;
-    send.write_all(&frame)
+    // Hand Quinn the encoded buffer so its stream does not copy it again.
+    send.write_chunk(frame.into())
         .await
         .map_err(|e| format!("write: {}", write_error_text(&e)))
 }
