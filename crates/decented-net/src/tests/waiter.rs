@@ -95,38 +95,33 @@ fn a_waiting_host_wakes_on_a_join_and_a_message_and_times_out_when_idle() {
     );
     assert!(matches!(cl.poll(), Some(ClientEvent::Reliable(b)) if &b[..] == b"down"));
     assert!(!cw.wait(Duration::ZERO), "drained");
-}
 
-#[test]
-fn lossy_receive_timing_is_opt_in_and_precedes_event_readiness() {
-    let (host, client, peer, _) = connected_pair(4);
-    let waiter = client.waiter();
-    host.send_lossy(peer, Bytes::from_static(b"untimed"));
-    assert!(waiter.wait(Duration::from_secs(5)));
+    // Receive timing is opt-in and recorded before the event wakes the game.
+    h.send_lossy(peer, Bytes::from_static(b"untimed"));
+    assert!(cw.wait(Duration::from_secs(5)));
     assert!(matches!(
-        client.poll_with_receive_time(),
+        cl.poll_with_receive_time(),
         Some((ClientEvent::Lossy(bytes), None)) if bytes == b"untimed"[..]
     ));
 
-    client.enable_lossy_receive_timing();
+    cl.enable_lossy_receive_timing();
     let sent_at = Instant::now();
-    host.send_lossy(peer, Bytes::from_static(b"timed"));
-    assert!(waiter.wait(Duration::from_secs(5)));
+    h.send_lossy(peer, Bytes::from_static(b"timed"));
+    assert!(cw.wait(Duration::from_secs(5)));
     let ready_at = Instant::now();
-    let Some((ClientEvent::Lossy(bytes), Some(received_at))) = client.poll_with_receive_time()
-    else {
+    let Some((ClientEvent::Lossy(bytes), Some(received_at))) = cl.poll_with_receive_time() else {
         panic!("expected a timed lossy event");
     };
     assert_eq!(bytes, b"timed"[..]);
     assert!((sent_at..=ready_at).contains(&received_at));
 
-    host.send_reliable(peer, Bytes::from_static(b"reliable"));
-    assert!(waiter.wait(Duration::from_secs(5)));
+    h.send_reliable(peer, Bytes::from_static(b"reliable"));
+    assert!(cw.wait(Duration::from_secs(5)));
     assert!(matches!(
-        client.poll_with_receive_time(),
+        cl.poll_with_receive_time(),
         Some((ClientEvent::Reliable(bytes), None)) if bytes == b"reliable"[..]
     ));
-    assert!(client.poll().is_none());
+    assert!(!cw.wait(Duration::ZERO), "drained");
 }
 
 fn local_addr_of(h: &HostHandle) -> std::net::SocketAddr {
