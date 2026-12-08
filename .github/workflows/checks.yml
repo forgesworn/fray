@@ -87,22 +87,34 @@ jobs:
             -f .github/scripts/check-netlab.jq
       - name: Measure gameplay freshness during a reliable transfer
         run: |
-          target/release/fray-netlab mixed --down-kbit 1000 > "$REPORT_DIR/mixed-traffic.json"
+          target/release/fray-netlab mixed --down-kbit 1000 --pace-kib 32 > "$REPORT_DIR/mixed-traffic.json"
           jq -e '
-            [.scenarios[].label] == ["default-control", "default-burst", "small-control", "small-burst"] and
+            [.scenarios[].label] == [
+              "default-control", "default-burst", "default-paced",
+              "small-control", "small-burst", "small-paced"
+            ] and
             all(.scenarios[];
               .mixed as $mixed |
-              (.label | endswith("-burst")) as $burst |
+              (.label | split("-") | last) as $workload |
               .clients == 16 and .disconnected == 0 and
               ($mixed.other_clients | length) == 15 and
               all($mixed.target, $mixed.other_clients[]; .fresh_updates > 0) and
               $mixed.invalid_reliable_chunks == 0 and $mixed.unexpected_reliable_chunks == 0 and
-              (if $burst then
-                $mixed.reliable_chunks_planned == 128 and $mixed.reliable_chunks_received == 128 and
-                $mixed.burst_sent_at_us != null and $mixed.reliable_completion_us != null
-              else
-                $mixed.reliable_chunks_planned == 0 and $mixed.reliable_chunks_received == 0 and
+              (if $workload == "control" then
+                $mixed.reliable_chunks_planned == 0 and $mixed.reliable_chunks_submitted == 0 and
+                $mixed.reliable_chunks_received == 0 and
                 $mixed.burst_sent_at_us == null and $mixed.reliable_completion_us == null
+              else
+                $mixed.reliable_chunks_planned == 128 and $mixed.reliable_chunks_submitted == 128 and
+                $mixed.reliable_chunks_received == 128 and
+                $mixed.burst_sent_at_us != null and $mixed.reliable_completion_us != null
+              end) and
+              (if $workload == "paced" then
+                $mixed.reliable_pace_interval_us == 31250 and
+                $mixed.reliable_min_submission_gap_us >= 31250 and
+                $mixed.reliable_submission_span_us >= (127 * 31250)
+              else
+                $mixed.reliable_pace_interval_us == null and $mixed.reliable_min_submission_gap_us == null
               end))
           ' "$REPORT_DIR/mixed-traffic.json"
       - name: Retain netlab reports

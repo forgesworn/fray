@@ -13,6 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
@@ -25,7 +26,7 @@ use fray_net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::mixed::{ClientTrace, MixedReport, MixedWindow};
+use crate::mixed::{ClientTrace, MixedReport, MixedWindow, TransferSend};
 use crate::shaper::{Profile, Rng, Shaper, ShaperStats};
 
 /// The app tag of every room the probe opens.
@@ -599,7 +600,7 @@ pub(crate) struct PeerOut {
 
 pub(crate) struct HostOut {
     pub(crate) peers: HashMap<PeerId, PeerOut>,
-    burst_sent_at_us: Option<u64>,
+    transfer: TransferSend,
 }
 
 /// [`host_passes`], then shut the host down.
@@ -631,7 +632,7 @@ pub(crate) fn host_passes(
         .map(|p| (p, new_peer(size, hz)))
         .collect();
     let waiter = host.waiter();
-    let mut burst_sent_at_us = None;
+    let mut transfer = TransferSend::default();
     loop {
         let now = t.clock.now_us();
         if now >= t.stop_us {
@@ -658,11 +659,10 @@ pub(crate) fn host_passes(
         }
         let now = t.clock.now_us();
         if now <= t.send_end_us {
-            if let Some(window) = t.mixed.filter(|window| {
-                window.chunks > 0 && now >= window.start_us && burst_sent_at_us.is_none()
-            }) {
-                burst_sent_at_us = Some(now);
-                window.send_burst(host);
+            if let Some(window) = t.mixed {
+                if let Some(sequences) = transfer.due(window, now) {
+                    window.submit(host, sequences);
+                }
             }
             for (id, (p, sender)) in peers.iter_mut() {
                 if p.gone {
@@ -689,10 +689,7 @@ pub(crate) fn host_passes(
             (id, p)
         })
         .collect();
-    HostOut {
-        peers,
-        burst_sent_at_us,
-    }
+    HostOut { peers, transfer }
 }
 
 fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
@@ -814,6 +811,25 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
 /// Start an ordered reliable transfer to the first client a quarter of the
 /// way through one room's run. Zero chunks gives a matching control run.
 pub fn run_mixed(cfg: &ProbeConfig, chunks: usize) -> Result<Report, String> {
+    run_mixed_probe(cfg, chunks, None)
+}
+
+/// Run the same transfer, submitting at most one 1 KiB chunk per eligible
+/// host pass. The rate is an upper bound on application payload submission.
+pub fn run_paced(
+    cfg: &ProbeConfig,
+    chunks: usize,
+    kib_per_second: NonZeroU64,
+) -> Result<Report, String> {
+    let interval_us = 1_000_000_u64.div_ceil(kib_per_second.get());
+    run_mixed_probe(cfg, chunks, Some(interval_us))
+}
+
+fn run_mixed_probe(
+    cfg: &ProbeConfig,
+    chunks: usize,
+    pace_interval_us: Option<u64>,
+) -> Result<Report, String> {
     if cfg.rooms != 1 || cfg.clients_per_room < 2 {
         return Err("mixed traffic needs one room with at least two clients".into());
     }
@@ -824,7 +840,7 @@ pub fn run_mixed(cfg: &ProbeConfig, chunks: usize) -> Result<Report, String> {
     if chunks > 1024 {
         return Err("at most 1024 reliable chunks fit the default queue bounds".into());
     }
-    run_probe(cfg, Some(chunks))
+    run_probe(cfg, Some((chunks, pace_interval_us)))
 }
 
 fn wait_setup(
@@ -872,7 +888,10 @@ fn wait_setup(
     }
 }
 
-fn run_probe(cfg: &ProbeConfig, mixed_chunks: Option<usize>) -> Result<Report, String> {
+fn run_probe(
+    cfg: &ProbeConfig,
+    mixed_transfer: Option<(usize, Option<u64>)>,
+) -> Result<Report, String> {
     if cfg.rooms == 0 || cfg.clients_per_room == 0 {
         return Err("need at least one room and one client".into());
     }
@@ -929,14 +948,14 @@ fn run_probe(cfg: &ProbeConfig, mixed_chunks: Option<usize>) -> Result<Report, S
             ));
             // The target gets the same shaper flow and seed in every arm,
             // independent of how other dials are scheduled.
-            if mixed_chunks.is_some() && clients.len() == 1 {
+            if mixed_transfer.is_some() && clients.len() == 1 {
                 wait_setup(&hosts, &mut host_peers, &clients, &mut [false], 1)?;
             }
         }
     }
     let total = clients.len();
     let mut connected = vec![false; total];
-    connected[0] = mixed_chunks.is_some();
+    connected[0] = mixed_transfer.is_some();
     wait_setup(
         &hosts,
         &mut host_peers,
@@ -962,10 +981,11 @@ fn run_probe(cfg: &ProbeConfig, mixed_chunks: Option<usize>) -> Result<Report, S
         shared_clock: true,
         sample_age: true,
         stats_every_us: cfg.link_stats_every_ms * 1000,
-        mixed: mixed_chunks.map(|chunks| MixedWindow {
+        mixed: mixed_transfer.map(|(chunks, pace_interval_us)| MixedWindow {
             target: host_peers[0][0],
             start_us: send_end_us / 4,
             chunks,
+            pace_interval_us,
         }),
     };
     let before = shaper.stats();
@@ -1008,7 +1028,7 @@ fn run_probe(cfg: &ProbeConfig, mixed_chunks: Option<usize>) -> Result<Report, S
     let mut rtts = Vec::new();
     let mut host_links = Vec::new();
     let mut client_links = Vec::new();
-    let burst_sent_at_us = host_outs[0].burst_sent_at_us;
+    let transfer = host_outs[0].transfer;
     for h in host_outs {
         for (_, mut p) in h.peers {
             down_sent += p.sent;
@@ -1028,7 +1048,7 @@ fn run_probe(cfg: &ProbeConfig, mixed_chunks: Option<usize>) -> Result<Report, S
     }
     let mixed = timing.mixed.map(|window| {
         let target = traces.remove(0);
-        window.report(send_end_us, burst_sent_at_us, target, traces)
+        window.report(send_end_us, transfer, target, traces)
     });
     Ok(Report {
         label: cfg.label.clone(),

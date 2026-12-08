@@ -1,3 +1,5 @@
+use std::ops::Range;
+
 use bytes::Bytes;
 use fray_net::{HostHandle, PeerId, MAX_RELIABLE_LEN};
 use serde::Serialize;
@@ -29,7 +31,11 @@ pub struct MixedReport {
     pub window_start_us: u64,
     pub window_end_us: u64,
     pub reliable_chunks_planned: usize,
+    pub reliable_chunks_submitted: usize,
+    pub reliable_pace_interval_us: Option<u64>,
     pub burst_sent_at_us: Option<u64>,
+    pub reliable_submission_span_us: Option<u64>,
+    pub reliable_min_submission_gap_us: Option<u64>,
     pub reliable_chunks_received: usize,
     pub invalid_reliable_chunks: usize,
     pub unexpected_reliable_chunks: usize,
@@ -43,12 +49,13 @@ pub(crate) struct MixedWindow {
     pub(crate) target: PeerId,
     pub(crate) start_us: u64,
     pub(crate) chunks: usize,
+    pub(crate) pace_interval_us: Option<u64>,
 }
 
 impl MixedWindow {
-    pub(crate) fn send_burst(self, host: &HostHandle) {
+    pub(crate) fn submit(self, host: &HostHandle, sequences: Range<usize>) {
         let mut chunk = [0; MAX_RELIABLE_LEN];
-        for sequence in 0..self.chunks {
+        for sequence in sequences {
             chunk[..4].copy_from_slice(&(sequence as u32).to_le_bytes());
             host.send_reliable(self.target, Bytes::copy_from_slice(&chunk));
         }
@@ -57,19 +64,26 @@ impl MixedWindow {
     pub(crate) fn report(
         self,
         end_us: u64,
-        burst_sent_at_us: Option<u64>,
+        send: TransferSend,
         target: ClientTrace,
         others: Vec<ClientTrace>,
     ) -> MixedReport {
         let reliable_completion_us = target
             .completed_at_us
-            .zip(burst_sent_at_us)
+            .zip(send.first_us)
             .and_then(|(completed, sent)| completed.checked_sub(sent));
         MixedReport {
             window_start_us: self.start_us,
             window_end_us: end_us,
             reliable_chunks_planned: self.chunks,
-            burst_sent_at_us,
+            reliable_chunks_submitted: send.submitted,
+            reliable_pace_interval_us: self.pace_interval_us,
+            burst_sent_at_us: send.first_us,
+            reliable_submission_span_us: send
+                .last_us
+                .zip(send.first_us)
+                .map(|(last, first)| last - first),
+            reliable_min_submission_gap_us: send.min_gap_us,
             reliable_chunks_received: target.chunks_received,
             invalid_reliable_chunks: target.invalid_chunks,
             unexpected_reliable_chunks: others.iter().map(|c| c.chunks_received).sum(),
@@ -80,6 +94,43 @@ impl MixedWindow {
                 .map(|c| c.freshness(self.start_us, end_us))
                 .collect(),
         }
+    }
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct TransferSend {
+    submitted: usize,
+    first_us: Option<u64>,
+    last_us: Option<u64>,
+    min_gap_us: Option<u64>,
+}
+
+impl TransferSend {
+    pub(crate) fn due(&mut self, window: MixedWindow, now_us: u64) -> Option<Range<usize>> {
+        if now_us < window.start_us || self.submitted == window.chunks {
+            return None;
+        }
+        let gap_us = self.last_us.map(|last| now_us - last);
+        if gap_us
+            .zip(window.pace_interval_us)
+            .is_some_and(|(gap, pace)| gap < pace)
+        {
+            return None;
+        }
+        let start = self.submitted;
+        // A late host pass still submits only one paced chunk. The next chunk
+        // waits the full interval from this pass.
+        self.submitted = if window.pace_interval_us.is_some() {
+            start + 1
+        } else {
+            window.chunks
+        };
+        self.first_us.get_or_insert(now_us);
+        self.last_us = Some(now_us);
+        if let Some(gap) = gap_us {
+            self.min_gap_us = Some(self.min_gap_us.map_or(gap, |previous| previous.min(gap)));
+        }
+        Some(start..self.submitted)
     }
 }
 
@@ -133,7 +184,29 @@ impl ClientTrace {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClientTrace, Freshness};
+    use super::{ClientTrace, Freshness, MixedWindow, TransferSend};
+
+    #[test]
+    fn a_late_paced_pass_does_not_catch_up_in_a_burst() {
+        let window = MixedWindow {
+            target: fray_net::PeerId(0),
+            start_us: 100,
+            chunks: 3,
+            pace_interval_us: Some(20),
+        };
+        let mut send = TransferSend::default();
+        assert_eq!(send.due(window, 99), None);
+        assert_eq!(send.due(window, 100), Some(0..1));
+        assert_eq!(send.due(window, 119), None);
+        assert_eq!(send.due(window, 500), Some(1..2));
+        assert_eq!(send.due(window, 500), None);
+        assert_eq!(send.due(window, 519), None);
+        assert_eq!(send.due(window, 520), Some(2..3));
+        assert_eq!(send.due(window, 540), None);
+        assert_eq!(send.first_us, Some(100));
+        assert_eq!(send.last_us, Some(520));
+        assert_eq!(send.min_gap_us, Some(20));
+    }
 
     #[test]
     fn freshness_counts_wall_time_and_clips_to_the_window() {

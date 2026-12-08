@@ -10,6 +10,7 @@
 //!                 [--up-bytes N] [--up-hz N] [--loss F] [--delay-ms N]
 //!                 [--lossy-queue-bytes N] [--stats-every-ms N]
 //! fray-netlab mixed [--seconds N] [--family ipv4|ipv6] [--seed N] [--down-kbit N]
+//!                   [--pace-kib N]
 //! fray-netlab capacity [--sizes 8,16,32,64,128] [--modes sleep,wait] [--ms N]
 //!                      [--seconds N] [--down-bytes N] [--down-hz N] [--up-bytes N]
 //!                      [--up-hz N] [--join-timeout-s N] [--stats-every-ms N]
@@ -23,6 +24,7 @@
 //! ```
 
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::process::ExitCode;
 use std::str::FromStr;
 
@@ -195,6 +197,7 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 fn mixed(args: &Args) -> Result<(), String> {
+    let pace = args.get::<NonZeroU64>("pace-kib")?;
     let mut profile = named_profile("wifi")?;
     apply_down_cap(args, &mut profile)?;
     let mut cfg = ProbeConfig {
@@ -207,13 +210,21 @@ fn mixed(args: &Args) -> Result<(), String> {
         link_stats_every_ms: 250,
         ..ProbeConfig::default()
     };
+    let workloads = [(0, "control", None), (128, "burst", None)];
     let mut scenarios = Vec::new();
     for (queue, label) in [(None, "default"), (Some(3072), "small")] {
         cfg.lossy_send_queue_bytes = queue;
-        for (chunks, workload) in [(0, "control"), (128, "burst")] {
+        for (chunks, workload, pace) in workloads
+            .into_iter()
+            .chain(pace.map(|rate| (128, "paced", Some(rate))))
+        {
             cfg.label = format!("{label}-{workload}");
             eprintln!("running {} ({} s)", cfg.label, cfg.seconds);
-            scenarios.push(probe::run_mixed(&cfg, chunks)?);
+            let report = match pace {
+                Some(rate) => probe::run_paced(&cfg, chunks, rate),
+                None => probe::run_mixed(&cfg, chunks),
+            }?;
+            scenarios.push(report);
         }
     }
     print_json(&json!({
