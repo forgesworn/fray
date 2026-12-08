@@ -236,10 +236,10 @@ mod tests {
     use std::sync::mpsc;
     use std::thread;
 
-    /// A queue as a handle has one: a channel, its sender behind a lock, and
-    /// the signal.
+    /// A queue as a handle has one: a channel and a signal that serialises
+    /// sends with the wake-up check.
     struct Queue {
-        tx: Mutex<mpsc::Sender<(usize, u64)>>,
+        tx: mpsc::Sender<(usize, u64)>,
         rx: Mutex<mpsc::Receiver<(usize, u64)>>,
         signal: Arc<EventSignal>,
     }
@@ -248,14 +248,13 @@ mod tests {
         fn new() -> Arc<Queue> {
             let (tx, rx) = mpsc::channel();
             Arc::new(Queue {
-                tx: Mutex::new(tx),
+                tx,
                 rx: Mutex::new(rx),
                 signal: EventSignal::new(),
             })
         }
         fn push(&self, item: (usize, u64)) {
-            let tx = self.tx.lock().unwrap();
-            self.signal.push(|| tx.send(item).is_ok());
+            self.signal.push(|| self.tx.send(item).is_ok());
         }
         fn poll(&self) -> Option<(usize, u64)> {
             let rx = self.rx.lock().unwrap();

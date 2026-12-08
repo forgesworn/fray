@@ -52,7 +52,7 @@ struct Shared {
     /// The event queue. Every send on it goes through `signal`
     /// ([`EventSignal::push`]), so a thread in [`EventWaiter::wait`] cannot
     /// miss an event.
-    ev_tx: Mutex<mpsc::Sender<Queued>>,
+    ev_tx: mpsc::Sender<Queued>,
     /// The count of queued events and the condition variable behind
     /// [`ClientHandle::waiter`].
     signal: Arc<EventSignal>,
@@ -63,16 +63,12 @@ struct Shared {
 
 impl Shared {
     fn emit(&self, ev: ClientEvent) {
-        if let Ok(tx) = self.ev_tx.lock() {
-            self.signal.push(|| {
-                tx.send(Queued {
-                    event: ev,
-                    counted: None,
-                    lossy_received_at: None,
-                })
-                .is_ok()
-            });
-        }
+        let item = Queued {
+            event: ev,
+            counted: None,
+            lossy_received_at: None,
+        };
+        self.signal.push(|| self.ev_tx.send(item).is_ok());
     }
 
     fn emit_counted(
@@ -90,14 +86,12 @@ impl Shared {
         if counter.admit(len, cap, max_bytes).is_err() {
             return false;
         }
-        if let Ok(tx) = self.ev_tx.lock() {
-            let item = Queued {
-                event: ev,
-                counted: Some((Arc::clone(counter), len)),
-                lossy_received_at,
-            };
-            self.signal.push(|| tx.send(item).is_ok());
-        }
+        let item = Queued {
+            event: ev,
+            counted: Some((Arc::clone(counter), len)),
+            lossy_received_at,
+        };
+        self.signal.push(|| self.ev_tx.send(item).is_ok());
         true
     }
 }
@@ -274,7 +268,7 @@ pub(crate) fn spawn(cfg: &NetConfig, id: &Identity, target: Target) -> ClientHan
     let shared = Arc::new(Shared {
         local_key: id.pubkey().to_bytes(),
         link: Mutex::new(None),
-        ev_tx: Mutex::new(ev_tx),
+        ev_tx,
         signal: EventSignal::new(),
         time_lossy_receives: AtomicBool::new(false),
         closing: AtomicBool::new(false),

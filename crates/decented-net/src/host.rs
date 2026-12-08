@@ -174,7 +174,7 @@ pub(crate) struct Shared {
     /// The room's event queue. Every send on it goes through `signal`
     /// ([`EventSignal::push`]), so a thread in [`EventWaiter::wait`] cannot
     /// miss an event.
-    ev_tx: Mutex<mpsc::Sender<Queued<HostEvent>>>,
+    ev_tx: mpsc::Sender<Queued<HostEvent>>,
     /// The count of queued events and the condition variable behind
     /// [`HostHandle::waiter`].
     signal: Arc<EventSignal>,
@@ -253,10 +253,8 @@ impl Shared {
         self.emit_at(ev, self.generation.load(Ordering::Acquire));
     }
     fn emit_at(&self, ev: HostEvent, generation: u64) {
-        if let Ok(tx) = self.ev_tx.lock() {
-            self.signal
-                .push(|| tx.send((ev, None, generation, None)).is_ok());
-        }
+        self.signal
+            .push(|| self.ev_tx.send((ev, None, generation, None)).is_ok());
     }
     fn emit_registered(&self, peer: PeerId, generation: u64, ev: HostEvent) -> bool {
         let Ok(peers) = self.peers.lock() else {
@@ -269,11 +267,9 @@ impl Shared {
         {
             return false;
         }
-        if let Ok(tx) = self.ev_tx.lock() {
-            let fence = PeerEventFence::new(&peers[&peer]);
-            self.signal
-                .push(|| tx.send((ev, None, generation, Some(fence))).is_ok());
-        }
+        let fence = PeerEventFence::new(&peers[&peer]);
+        self.signal
+            .push(|| self.ev_tx.send((ev, None, generation, Some(fence))).is_ok());
         true
     }
 
@@ -305,15 +301,13 @@ impl Shared {
         if counter.admit(len, cap, max_bytes).is_err() {
             return Emitted::Full;
         }
-        if let Ok(tx) = self.ev_tx.lock() {
-            let item = (
-                ev,
-                Some((Arc::clone(counter), len)),
-                generation,
-                Some(PeerEventFence::new(&peers[&peer])),
-            );
-            self.signal.push(|| tx.send(item).is_ok());
-        }
+        let item = (
+            ev,
+            Some((Arc::clone(counter), len)),
+            generation,
+            Some(PeerEventFence::new(&peers[&peer])),
+        );
+        self.signal.push(|| self.ev_tx.send(item).is_ok());
         Emitted::Queued
     }
 
@@ -823,7 +817,7 @@ where
         code: Mutex::new(code.clone()),
         announced: Mutex::new(Vec::new()),
         seat,
-        ev_tx: Mutex::new(ev_tx),
+        ev_tx,
         signal: EventSignal::new(),
         relays_up: AtomicUsize::new(0),
         relays_total: AtomicUsize::new(relays_total),
