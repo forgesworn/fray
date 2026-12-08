@@ -13,7 +13,7 @@
 
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::thread;
@@ -27,7 +27,7 @@ use fray_net::{
 use serde::{Deserialize, Serialize};
 
 use crate::mixed::{ClientTrace, MixedReport, MixedWindow, TransferSend};
-use crate::shaper::{Profile, Rng, Shaper, ShaperStats};
+use crate::shaper::{HostUplink, Profile, Rng, Shaper, ShaperStats};
 
 /// The app tag of every room the probe opens.
 pub const APP_TAG: &str = "fray-netlab";
@@ -101,6 +101,10 @@ pub struct ProbeConfig {
     pub drain_ms: Option<u64>,
     pub loop_mode: LoopMode,
     pub profile: Profile,
+    /// Optional host upload cap across every client and room.
+    pub host_uplink: Option<HostUplink>,
+    /// Number of recipients in mixed probes.
+    pub transfer_clients: NonZeroUsize,
     pub seed: u64,
     /// Every end's `NetConfig::lossy_send_queue_bytes` (a listener's too).
     /// `None` leaves Fray's default.
@@ -127,6 +131,8 @@ impl Default for ProbeConfig {
             drain_ms: None,
             loop_mode: LoopMode::Sleep(4),
             profile: Profile::CLEAN,
+            host_uplink: None,
+            transfer_clients: NonZeroUsize::MIN,
             seed: 1,
             lossy_send_queue_bytes: None,
             link_stats_every_ms: 0,
@@ -295,6 +301,8 @@ pub struct Report {
     pub rtt_us: Quant,
     /// The shaper's counts over the measured window.
     pub shaper: ShaperStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_uplink: Option<HostUplink>,
     /// Clients that were told they were disconnected during the run.
     pub disconnected: usize,
     /// The queue setting the run used (`null`: Fray's default).
@@ -627,6 +635,8 @@ pub(crate) fn host_passes(
     hz: u32,
     skew: f64,
 ) -> HostOut {
+    let target_count = t.mixed.map_or(0, |window| window.target_count);
+    let targets: Vec<_> = initial.iter().take(target_count).copied().collect();
     let mut peers: HashMap<PeerId, (PeerOut, Sender)> = initial
         .into_iter()
         .map(|p| (p, new_peer(size, hz)))
@@ -661,7 +671,7 @@ pub(crate) fn host_passes(
         if now <= t.send_end_us {
             if let Some(window) = t.mixed {
                 if let Some(sequences) = transfer.due(window, now) {
-                    window.submit(host, sequences);
+                    MixedWindow::submit(host, &targets, sequences);
                 }
             }
             for (id, (p, sender)) in peers.iter_mut() {
@@ -808,14 +818,14 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
     run_probe(cfg, None)
 }
 
-/// Start an ordered reliable transfer to the first client a quarter of the
-/// way through one room's run. Zero chunks gives a matching control run.
+/// Start ordered reliable transfers to the configured first clients a quarter
+/// of the way through one room's run. Zero chunks gives a matching control.
 pub fn run_mixed(cfg: &ProbeConfig, chunks: usize) -> Result<Report, String> {
     run_mixed_probe(cfg, chunks, None)
 }
 
-/// Run the same transfer, submitting at most one 1 KiB chunk per eligible
-/// host pass. The rate is an upper bound on application payload submission.
+/// Run the same transfers, submitting at most one 1 KiB chunk per recipient
+/// per eligible host pass. The rate caps each recipient's payload submission.
 pub fn run_paced(
     cfg: &ProbeConfig,
     chunks: usize,
@@ -832,6 +842,9 @@ fn run_mixed_probe(
 ) -> Result<Report, String> {
     if cfg.rooms != 1 || cfg.clients_per_room < 2 {
         return Err("mixed traffic needs one room with at least two clients".into());
+    }
+    if cfg.transfer_clients.get() > cfg.clients_per_room {
+        return Err("more transfer recipients than clients in the room".into());
     }
     if !cfg.seconds.is_finite() || cfg.seconds < 1.0 {
         return Err("mixed traffic needs at least one second of finite run time".into());
@@ -934,8 +947,11 @@ fn run_probe(
     }
 
     // The shaper, and the clients through it.
-    let shaper = Shaper::spawn(target, cfg.profile, cfg.seed).map_err(io)?;
+    let shaper = Shaper::spawn_with_host_uplink(target, cfg.profile, cfg.seed, cfg.host_uplink)
+        .map_err(io)?;
+    let target_count = mixed_transfer.map_or(0, |_| cfg.transfer_clients.get());
     let mut clients = Vec::new();
+    let mut connected = Vec::new();
     for host in &hosts {
         let token = host.lan_token();
         for _ in 0..cfg.clients_per_room {
@@ -946,16 +962,21 @@ fn run_probe(
                 shaper.front_addr(),
                 &token,
             ));
-            // The target gets the same shaper flow and seed in every arm,
-            // independent of how other dials are scheduled.
-            if mixed_transfer.is_some() && clients.len() == 1 {
-                wait_setup(&hosts, &mut host_peers, &clients, &mut [false], 1)?;
+            connected.push(false);
+            // Seat the transfer recipients in client-index order. Their
+            // shaper flow seeds stay paired across scenarios.
+            if clients.len() <= target_count {
+                wait_setup(
+                    &hosts,
+                    &mut host_peers,
+                    &clients,
+                    &mut connected,
+                    clients.len(),
+                )?;
             }
         }
     }
     let total = clients.len();
-    let mut connected = vec![false; total];
-    connected[0] = mixed_transfer.is_some();
     wait_setup(
         &hosts,
         &mut host_peers,
@@ -965,9 +986,13 @@ fn run_probe(
     )?;
 
     // The measured window.
-    let drain_ms = cfg
-        .drain_ms
-        .unwrap_or_else(|| 300 + 2 * cfg.profile.max_hold_ms());
+    let drain_ms = cfg.drain_ms.unwrap_or_else(|| {
+        let hold = cfg
+            .profile
+            .max_hold_ms()
+            .saturating_add(cfg.host_uplink.map_or(0, HostUplink::max_hold_ms));
+        300_u64.saturating_add(hold.saturating_mul(2))
+    });
     let send_end_us = (cfg.seconds * 1e6) as u64;
     let stop_us = drain_ms
         .checked_mul(1000)
@@ -982,7 +1007,7 @@ fn run_probe(
         sample_age: true,
         stats_every_us: cfg.link_stats_every_ms * 1000,
         mixed: mixed_transfer.map(|(chunks, pace_interval_us)| MixedWindow {
-            target: host_peers[0][0],
+            target_count,
             start_us: send_end_us / 4,
             chunks,
             pace_interval_us,
@@ -1046,10 +1071,9 @@ fn run_probe(
         client_links.extend(c.link);
         traces.extend(c.trace);
     }
-    let mixed = timing.mixed.map(|window| {
-        let target = traces.remove(0);
-        window.report(send_end_us, transfer, target, traces)
-    });
+    let mixed = timing
+        .mixed
+        .map(|window| window.report(send_end_us, transfer, traces));
     Ok(Report {
         label: cfg.label.clone(),
         rooms: cfg.rooms,
@@ -1065,6 +1089,7 @@ fn run_probe(
         up: up.report(up_sent),
         rtt_us: Quant::of(&mut rtts),
         shaper: after.since(&before),
+        host_uplink: cfg.host_uplink,
         disconnected,
         lossy_send_queue_bytes: cfg.lossy_send_queue_bytes,
         host_links,

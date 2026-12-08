@@ -4,7 +4,8 @@
 //! front address; the shaper gives each distinct client source address its own
 //! upstream socket to the host, so the host sees distinct peers and replies
 //! find their way back. Each client has its own path model for each direction
-//! (rate, order and burst state are not shared between clients).
+//! (rate, order and burst state are not shared between clients). An optional
+//! host uplink serialises all host packets before their individual paths.
 //!
 //! Per direction, a packet goes through, in this order:
 //!
@@ -24,6 +25,7 @@ use std::cmp::Ordering as CmpOrdering;
 use std::collections::{BinaryHeap, HashMap};
 use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket};
+use std::num::NonZeroU64;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::{self, JoinHandle};
@@ -122,6 +124,20 @@ impl DirProfile {
 pub struct Profile {
     pub up: DirProfile,
     pub down: DirProfile,
+}
+
+/// A single host-to-client rate cap shared by all client flows.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct HostUplink {
+    pub rate_bytes_per_s: NonZeroU64,
+    pub queue_bytes: usize,
+}
+
+impl HostUplink {
+    pub(crate) fn max_hold_ms(self) -> u64 {
+        ((self.queue_bytes as u128 * 1000).div_ceil(u128::from(self.rate_bytes_per_s.get())))
+            .min(u128::from(u64::MAX)) as u64
+    }
 }
 
 /// The names [`Profile::named`] knows.
@@ -243,6 +259,8 @@ impl DirStats {
 pub struct ShaperStats {
     pub up: DirStats,
     pub down: DirStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_uplink: Option<UplinkStats>,
 }
 
 impl ShaperStats {
@@ -250,6 +268,15 @@ impl ShaperStats {
         ShaperStats {
             up: self.up.since(&earlier.up),
             down: self.down.since(&earlier.down),
+            host_uplink: self.host_uplink.map(|now| {
+                let before = earlier.host_uplink.unwrap_or_default();
+                UplinkStats {
+                    admitted_ip_bytes: now
+                        .admitted_ip_bytes
+                        .saturating_sub(before.admitted_ip_bytes),
+                    dropped_packets: now.dropped_packets.saturating_sub(before.dropped_packets),
+                }
+            }),
         }
     }
 
@@ -257,8 +284,23 @@ impl ShaperStats {
         ShaperStats {
             up: self.up.plus(&other.up),
             down: self.down.plus(&other.down),
+            host_uplink: self.host_uplink.or(other.host_uplink).map(|_| {
+                let a = self.host_uplink.unwrap_or_default();
+                let b = other.host_uplink.unwrap_or_default();
+                UplinkStats {
+                    admitted_ip_bytes: a.admitted_ip_bytes + b.admitted_ip_bytes,
+                    dropped_packets: a.dropped_packets + b.dropped_packets,
+                }
+            }),
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct UplinkStats {
+    /// Bytes admitted by the shared limiter, including base IP and UDP headers.
+    pub admitted_ip_bytes: u64,
+    pub dropped_packets: u64,
 }
 
 #[derive(Default)]
@@ -297,12 +339,51 @@ enum Dropped {
     Queue,
 }
 
+struct RateQueue {
+    rate: NonZeroU64,
+    capacity: usize,
+    busy_until: Instant,
+}
+
+impl RateQueue {
+    fn admit(&mut self, now: Instant, len: usize) -> Result<Instant, Dropped> {
+        let rate = self.rate.get() as f64;
+        let backlog = self.busy_until.saturating_duration_since(now).as_secs_f64() * rate;
+        if backlog + len as f64 > self.capacity as f64 {
+            return Err(Dropped::Queue);
+        }
+        self.busy_until = self.busy_until.max(now) + Duration::from_secs_f64(len as f64 / rate);
+        Ok(self.busy_until)
+    }
+}
+
+struct Uplink {
+    queue: RateQueue,
+    header_bytes: usize,
+    stats: UplinkStats,
+}
+
+impl Uplink {
+    fn admit(&mut self, len: usize) -> Result<Instant, Dropped> {
+        let ip_bytes = len + self.header_bytes;
+        match self.queue.admit(Instant::now(), ip_bytes) {
+            Ok(release) => {
+                self.stats.admitted_ip_bytes += ip_bytes as u64;
+                Ok(release)
+            }
+            Err(drop) => {
+                self.stats.dropped_packets += 1;
+                Err(drop)
+            }
+        }
+    }
+}
+
 /// One client's one direction: the path model's state.
 struct Link {
     p: DirProfile,
     rng: Rng,
-    /// When the rate cap's transmitter is next free.
-    busy_until: Instant,
+    rate_queue: Option<RateQueue>,
     /// The release time of the last packet, so order is kept.
     last_release: Instant,
     epoch: Instant,
@@ -320,7 +401,11 @@ impl Link {
         Link {
             p,
             rng,
-            busy_until: now,
+            rate_queue: NonZeroU64::new(p.rate_bytes_per_s).map(|rate| RateQueue {
+                rate,
+                capacity: p.queue_bytes,
+                busy_until: now,
+            }),
             last_release: now,
             epoch: now,
             burst_phase,
@@ -334,15 +419,8 @@ impl Link {
             return Err(Dropped::Loss);
         }
         let mut t = now;
-        if p.rate_bytes_per_s > 0 {
-            let rate = p.rate_bytes_per_s as f64;
-            let backlog = self.busy_until.saturating_duration_since(now).as_secs_f64() * rate;
-            if backlog + len as f64 > p.queue_bytes as f64 {
-                return Err(Dropped::Queue);
-            }
-            let start = self.busy_until.max(now);
-            self.busy_until = start + Duration::from_secs_f64(len as f64 / rate);
-            t = self.busy_until;
+        if let Some(queue) = &mut self.rate_queue {
+            t = queue.admit(now, len)?;
         }
         let extra = if p.jitter_ms > 0 {
             self.rng.f64() * p.jitter_ms as f64
@@ -415,6 +493,7 @@ struct Inner {
     wake: Condvar,
     up: DirCounters,
     down: DirCounters,
+    host_uplink: Option<Mutex<Uplink>>,
     threads: Mutex<Vec<JoinHandle<()>>>,
 }
 
@@ -451,7 +530,10 @@ impl Inner {
             let verdict = if self.offline.load(Ordering::Relaxed) {
                 Err(Dropped::Loss)
             } else {
-                l.admit(now, data.len())
+                let host_egress = self.host_uplink.as_ref().filter(|_| !up);
+                let released =
+                    host_egress.map_or(Ok(now), |uplink| uplink.lock().unwrap().admit(data.len()));
+                released.and_then(|sent| l.admit(sent, data.len()))
             };
             (verdict, large)
         };
@@ -514,6 +596,16 @@ impl Shaper {
     /// Start a shaper in front of `host_addr`. `seed` makes loss and jitter
     /// repeatable (each client's links derive their own seeds from it).
     pub fn spawn(host_addr: SocketAddr, profile: Profile, seed: u64) -> io::Result<Shaper> {
+        Self::spawn_with_host_uplink(host_addr, profile, seed, None)
+    }
+
+    /// Apply an optional host-to-client rate cap before each player's path.
+    pub fn spawn_with_host_uplink(
+        host_addr: SocketAddr,
+        profile: Profile,
+        seed: u64,
+        host_uplink: Option<HostUplink>,
+    ) -> io::Result<Shaper> {
         let front = bind_loopback(host_addr)?;
         front.set_read_timeout(Some(READ_TICK))?;
         let front_addr = front.local_addr()?;
@@ -528,6 +620,17 @@ impl Shaper {
             wake: Condvar::new(),
             up: DirCounters::default(),
             down: DirCounters::default(),
+            host_uplink: host_uplink.map(|cfg| {
+                Mutex::new(Uplink {
+                    queue: RateQueue {
+                        rate: cfg.rate_bytes_per_s,
+                        capacity: cfg.queue_bytes,
+                        busy_until: Instant::now(),
+                    },
+                    header_bytes: if host_addr.is_ipv4() { 28 } else { 48 },
+                    stats: UplinkStats::default(),
+                })
+            }),
             threads: Mutex::new(Vec::new()),
         });
         let sched = {
@@ -561,6 +664,11 @@ impl Shaper {
         ShaperStats {
             up: self.inner.up.snapshot(),
             down: self.inner.down.snapshot(),
+            host_uplink: self
+                .inner
+                .host_uplink
+                .as_ref()
+                .map(|uplink| uplink.lock().unwrap().stats),
         }
     }
 }

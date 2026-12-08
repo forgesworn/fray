@@ -9,8 +9,10 @@
 //!                 [--sleep-ms N | --wait-ms N] [--down-bytes N] [--down-hz N]
 //!                 [--up-bytes N] [--up-hz N] [--loss F] [--delay-ms N]
 //!                 [--lossy-queue-bytes N] [--stats-every-ms N]
+//!                 [--host-up-kbit N] [--host-up-queue-bytes N]
 //! fray-netlab mixed [--seconds N] [--family ipv4|ipv6] [--seed N] [--down-kbit N]
-//!                   [--pace-kib N]
+//!                   [--pace-kib N] [--transfer-clients N]
+//!                   [--host-up-kbit N] [--host-up-queue-bytes N]
 //! fray-netlab capacity [--sizes 8,16,32,64,128] [--modes sleep,wait] [--ms N]
 //!                      [--seconds N] [--down-bytes N] [--down-hz N] [--up-bytes N]
 //!                      [--up-hz N] [--join-timeout-s N] [--stats-every-ms N]
@@ -21,10 +23,11 @@
 //!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
 //! fray-netlab shape --addr LOOPBACK:PORT [--profile NAME] [--seed N]
 //!                   [--delay-ms N] [--down-kbit N]
+//!                   [--host-up-kbit N] [--host-up-queue-bytes N]
 //! ```
 
 use std::collections::HashMap;
-use std::num::NonZeroU64;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::process::ExitCode;
 use std::str::FromStr;
 
@@ -32,7 +35,7 @@ use fray_net::UdpAddressFamily;
 use fray_netlab::baseline_scenarios;
 use fray_netlab::capacity::{self, CapacityConfig, HostArgs};
 use fray_netlab::probe::{self, Dial, LoopMode, ProbeConfig, RemoteHostConfig, RemoteProbeConfig};
-use fray_netlab::shaper::{DirProfile, Profile, Shaper, PROFILE_NAMES};
+use fray_netlab::shaper::{DirProfile, HostUplink, Profile, Shaper, PROFILE_NAMES};
 use serde_json::json;
 
 struct Args {
@@ -107,6 +110,14 @@ fn real_main() -> Result<(), String> {
         && !matches!(args.command.as_str(), "run" | "baseline" | "mixed")
     {
         return Err("--family is available on run, baseline and mixed".into());
+    }
+    if (args.flags.contains_key("host-up-kbit") || args.flags.contains_key("host-up-queue-bytes"))
+        && !matches!(args.command.as_str(), "run" | "mixed" | "shape")
+    {
+        return Err("host uplink options are available on run, mixed and shape".into());
+    }
+    if args.flags.contains_key("transfer-clients") && args.command != "mixed" {
+        return Err("--transfer-clients is available on mixed".into());
     }
     match args.command.as_str() {
         "baseline" => baseline(&args),
@@ -191,6 +202,7 @@ fn run(args: &Args) -> Result<(), String> {
         lossy_send_queue_bytes: args.get("lossy-queue-bytes")?,
         link_stats_every_ms: args.or("stats-every-ms", d.link_stats_every_ms)?,
         profile,
+        host_uplink: host_uplink(args)?,
         ..d
     };
     print_json(&probe::run(&cfg)?)
@@ -208,6 +220,8 @@ fn mixed(args: &Args) -> Result<(), String> {
         profile,
         seed: args.or("seed", 1)?,
         link_stats_every_ms: 250,
+        host_uplink: host_uplink(args)?,
+        transfer_clients: args.or("transfer-clients", NonZeroUsize::MIN)?,
         ..ProbeConfig::default()
     };
     let workloads = [(0, "control", None), (128, "burst", None)];
@@ -246,6 +260,24 @@ fn apply_down_cap(args: &Args, profile: &mut Profile) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+fn host_uplink(args: &Args) -> Result<Option<HostUplink>, String> {
+    let queue = args.get::<NonZeroUsize>("host-up-queue-bytes")?;
+    let Some(kbit) = args.get::<u64>("host-up-kbit")? else {
+        if queue.is_some() {
+            return Err("--host-up-queue-bytes requires --host-up-kbit".into());
+        }
+        return Ok(None);
+    };
+    let rate_bytes_per_s = kbit
+        .checked_mul(125)
+        .and_then(NonZeroU64::new)
+        .ok_or("--host-up-kbit must be a positive rate that fits in bytes per second")?;
+    Ok(Some(HostUplink {
+        rate_bytes_per_s,
+        queue_bytes: queue.map_or(65536, NonZeroUsize::get),
+    }))
 }
 
 /// A list of values, comma-separated.
@@ -363,8 +395,14 @@ fn shape(args: &Args) -> Result<(), String> {
     }
     apply_down_cap(args, &mut profile)?;
     let seed = args.or("seed", 1)?;
-    let shaper = Shaper::spawn(host, profile, seed).map_err(|e| e.to_string())?;
-    print_json(&json!({"addr": shaper.front_addr(), "profile": profile, "seed": seed}))?;
+    let host_uplink = host_uplink(args)?;
+    let shaper = Shaper::spawn_with_host_uplink(host, profile, seed, host_uplink)
+        .map_err(|e| e.to_string())?;
+    let mut ready = json!({"addr": shaper.front_addr(), "profile": profile, "seed": seed});
+    if let Some(config) = host_uplink {
+        ready["host_uplink"] = json!(config);
+    }
+    print_json(&ready)?;
     io::stdout().flush().map_err(|e| e.to_string())?;
     for command in io::stdin().lock().lines() {
         let command = command.map_err(|e| e.to_string())?;
