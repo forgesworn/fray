@@ -168,6 +168,9 @@ pub struct DirReport {
     pub sent: u64,
     pub delivered: u64,
     pub delivered_share: f64,
+    /// Fewest datagrams delivered to the receiving game loop on any link.
+    /// `None` when there were no receivers.
+    pub min_peer_delivered: Option<u64>,
     /// One way, send to the pass that handed it over.
     pub delay_us: Quant,
     /// Delay variation between consecutive in-order arrivals.
@@ -960,6 +963,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
 #[derive(Default)]
 pub(crate) struct Collected {
     delivered: u64,
+    min_peer_delivered: Option<u64>,
     stale: u64,
     delays: Vec<u32>,
     jitters: Vec<u32>,
@@ -969,6 +973,10 @@ pub(crate) struct Collected {
 impl Collected {
     pub(crate) fn take(&mut self, r: &mut Recv) {
         self.delivered += r.delivered;
+        self.min_peer_delivered = Some(
+            self.min_peer_delivered
+                .map_or(r.delivered, |min| min.min(r.delivered)),
+        );
         self.stale += r.stale;
         self.delays.append(&mut r.delays);
         self.jitters.append(&mut r.jitters);
@@ -984,11 +992,32 @@ impl Collected {
             } else {
                 self.delivered as f64 / sent as f64
             },
+            min_peer_delivered: self.min_peer_delivered,
             delay_us: Quant::of(&mut self.delays),
             jitter_us: Quant::of(&mut self.jitters),
             age_us: Quant::of(&mut self.ages),
             stale: self.stale,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Collected, Recv};
+
+    #[test]
+    fn pooled_delivery_includes_a_peer_that_received_nothing() {
+        let mut collected = Collected::default();
+        for delivered in [24, 0, 30] {
+            collected.take(&mut Recv {
+                delivered,
+                ..Recv::default()
+            });
+        }
+        let report = collected.report(90);
+        assert_eq!(report.delivered, 54);
+        assert_eq!(report.min_peer_delivered, Some(0));
+        assert_eq!(Collected::default().report(0).min_peer_delivered, None);
     }
 }
 

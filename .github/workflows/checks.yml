@@ -39,8 +39,10 @@ jobs:
           cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Test libraries, discovery conformance and starter
         run: cargo test --workspace --locked --exclude fray-netlab --no-fail-fast -- --test-threads=4
-      - name: Check native IPv6 gameplay through the shaper
-        run: cargo test --locked -p fray-netlab --test probe ipv6_rooms_exchange_datagrams_on_native_ipv6 -- --exact
+      - name: Check Netlab reporting and native IPv6 gameplay
+        run: |
+          cargo test --locked -p fray-netlab --lib
+          cargo test --locked -p fray-netlab --test probe ipv6_rooms_exchange_datagrams_on_native_ipv6 -- --exact
 
   netlab:
     name: Netlab measurements (ubuntu-24.04)
@@ -75,27 +77,14 @@ jobs:
           measure_wifi ipv4 two-rooms-wifi.json
           measure_wifi ipv6 two-rooms-wifi-ipv6.json
           target/release/fray-netlab capacity --sizes 8,16 --modes wait --seconds 30 > "$REPORT_DIR/capacity.json"
-      - name: Check that peers joined and gameplay flowed
+      - name: Check connections, send rates and gameplay delivery
         run: |
-          jq -e '
-            [.scenarios[].id] == ["P0", "P0-wait"] and
-            all(.scenarios[].report; .disconnected == 0 and .up.delivered > 0 and .down.delivered > 0)
-          ' "$REPORT_DIR/loopback.json"
-          check_wifi() {
-            jq -e --arg family "$1" '
-              .rooms == 2 and .clients == 16 and .disconnected == 0 and
-              (.host_links | length) == .clients and (.client_links | length) == .clients and
-              all(.host_links[], .client_links[];
-                .udp_address_family == $family and .lossy_sent > 0 and .lossy_received > 0)
-            ' "$REPORT_DIR/$2"
-          }
-          check_wifi ipv4 two-rooms-wifi.json
-          check_wifi ipv6 two-rooms-wifi-ipv6.json
-          jq -e '
-            [.rows[].clients] == [8, 16] and
-            all(.rows[]; .error == null and .all_joined and .host_peers == .clients and
-              .disconnected == 0 and .up.delivered > 0 and .down.delivered > 0)
-          ' "$REPORT_DIR/capacity.json"
+          jq -ner \
+            --slurpfile loopback "$REPORT_DIR/loopback.json" \
+            --slurpfile wifi4 "$REPORT_DIR/two-rooms-wifi.json" \
+            --slurpfile wifi6 "$REPORT_DIR/two-rooms-wifi-ipv6.json" \
+            --slurpfile capacity "$REPORT_DIR/capacity.json" \
+            -f .github/scripts/check-netlab.jq
       - name: Retain netlab reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

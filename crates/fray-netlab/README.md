@@ -103,10 +103,15 @@ job uploads JSON reports for clean
 loopback in both polling modes, two eight-client rooms on the Wi-Fi profile
 over IPv4 and IPv6, and an isolated host with eight and sixteen clients.
 Each artifact records the tested commit, toolchain and runner. The job checks
-that joins and traffic complete and that every Wi-Fi link uses the requested
-address family. Use the latency and resource measurements to spot changes, and
-reproduce them on a controlled machine with the same commands before drawing
-performance conclusions. Run the netlab timing assertions on that machine.
+that all peers join and stay connected, and that every Wi-Fi link uses the
+requested address family. Each direction must send at least 98% of the planned
+60 updates per second per peer overall. Clean runs must deliver at least 99%
+of sends, and shaped Wi-Fi runs at least 98%. The least-served peer must receive
+at least the product of those two floors times its planned update count. This
+keeps a room-wide average from hiding a peer that receives too few updates.
+Use the latency, state age, jitter and resource measurements to spot changes.
+Reproduce them on a controlled machine with the same commands before drawing
+performance conclusions, and run the Netlab timing assertions there.
 
 ## Capacity
 
@@ -146,7 +151,8 @@ the parent on every way out of a row.
 
 One JSON line. For each direction (`down` is host to client, `up` the other way):
 
-- `sent`, `delivered`, `delivered_share`;
+- `sent`, `delivered`, `delivered_share`, and `min_peer_delivered` (the fewest
+  updates delivered to any one receiving game loop, or `null` with no receivers);
 - `delay_us`: one way, from the moment the sender handed the datagram to Fray to
   the loop pass that handed it to the game. It includes the receiving loop's own
   wait. Reported as p50, p95, p99, max;
