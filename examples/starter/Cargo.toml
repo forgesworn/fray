@@ -8,3 +8,4 @@ publish = false
 
 [dependencies]
 fray-net = { path = "../../crates/decented-net" }
+serde_json = "1"

@@ -3,12 +3,17 @@
 //! LAN only by default. `--code` switches to room codes over public Nostr
 //! relays, which see the lookup (not the game messages).
 
+mod report;
+
+use std::fmt::Arguments;
+use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use fray_net::{discovery, ClientHandle, Identity, LanRoom, NetConfig, RoomInfo, UdpAddressFamily};
 use fray_starter::{ClientNote, ClientSession, HostNote, HostSession, APP_TAG};
+use report::{MatchReport, Outcome};
 
 const USAGE: &str = "\
 fray-starter: a tiny game that shows how to use Fray.
@@ -38,7 +43,9 @@ JOIN OPTIONS
   --addr HOST:PORT   Join a host directly, with --token (skips LAN discovery)
   --token HEX        The LAN token the host printed
   --room-code CODE   With --code: the room code the host printed
-  --find-seconds N   How long to look for a room on the LAN (default 10)
+  --find-seconds N   How long to look for a LAN or public room (default 10)
+  --report-json      Write one match report to stdout and progress to stderr.
+                     Requires --seconds N with N greater than zero.
 ";
 
 #[derive(Default)]
@@ -56,6 +63,7 @@ struct Options {
     token: Option<String>,
     room_code: Option<String>,
     find_seconds: Option<u64>,
+    report_json: bool,
 }
 
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
@@ -76,6 +84,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--token" => o.token = Some(value("the token")?),
             "--room-code" => o.room_code = Some(value("the code")?),
             "--find-seconds" => o.find_seconds = Some(number(&flag, &value("a number")?)?),
+            "--report-json" => o.report_json = true,
             other => return Err(format!("unknown option {other}")),
         }
     }
@@ -102,6 +111,12 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.report_json
+        && (command.as_deref() != Some("join") || options.seconds.unwrap_or(0) == 0)
+    {
+        eprintln!("--report-json requires join with a positive --seconds value");
+        return ExitCode::from(2);
+    }
     let result = match command.as_deref() {
         Some("host") => run_host(&options),
         Some("join") => run_join(&options),
@@ -257,13 +272,17 @@ fn start_join(
     o: &Options,
     config: &NetConfig,
     identity: &Identity,
+    report: &mut MatchReport,
 ) -> Result<ClientHandle, String> {
+    let timeout = Duration::from_secs(o.find_seconds.unwrap_or(10));
     if o.public_discovery.is_some() {
+        report.discovery_started = Some(Instant::now());
         let mut browser = discovery::Browser::new(starter_scope(config)?, config)?;
-        let deadline = Instant::now() + Duration::from_secs(o.find_seconds.unwrap_or(10));
-        while Instant::now() < deadline {
+        let started = Instant::now();
+        while started.elapsed() < timeout {
             if let Some(listing) = browser.poll().max_by_key(|room| room.created_at()) {
-                println!("Found public room {}", listing.room_key());
+                report.join_started = Some(Instant::now());
+                join_log(o, format_args!("Found public room {}", listing.room_key()));
                 return listing.join(config, identity);
             }
             std::thread::sleep(Duration::from_millis(50));
@@ -275,6 +294,7 @@ fn start_join(
             .room_code
             .as_deref()
             .ok_or("--code needs --room-code CODE")?;
+        report.join_started = Some(Instant::now());
         return Ok(fray_net::join(config, identity, code));
     }
     if let Some(addr) = &o.addr {
@@ -282,11 +302,16 @@ fn start_join(
             .parse()
             .map_err(|e| format!("'{addr}' is not HOST:PORT ({e})"))?;
         let token = o.token.as_deref().ok_or("--addr needs --token")?;
+        report.join_started = Some(Instant::now());
         return Ok(fray_net::join_addr(config, identity, addr, token));
     }
-    let wait = Duration::from_secs(o.find_seconds.unwrap_or(10));
-    let room = find_lan_room(config, wait).ok_or("No room found on the LAN.")?;
-    println!("Found room {:?} ({})", room.name, room.code);
+    report.discovery_started = Some(Instant::now());
+    let room = find_lan_room(config, timeout).ok_or("No room found on the LAN.")?;
+    report.join_started = Some(Instant::now());
+    join_log(
+        o,
+        format_args!("Found room {:?} ({})", room.name, room.code),
+    );
     Ok(fray_net::join_lan(config, identity, &room))
 }
 
@@ -296,8 +321,8 @@ fn starter_scope(config: &NetConfig) -> Result<discovery::Scope, String> {
 
 fn find_lan_room(config: &NetConfig, timeout: Duration) -> Option<LanRoom> {
     let mut browser = fray_net::lan_browse(config);
-    let deadline = Instant::now() + timeout;
-    while Instant::now() < deadline {
+    let started = Instant::now();
+    while started.elapsed() < timeout {
         if let Some(room) = browser.poll().into_iter().next() {
             return Some(room);
         }
@@ -307,70 +332,133 @@ fn find_lan_room(config: &NetConfig, timeout: Duration) -> Option<LanRoom> {
 }
 
 fn run_join(o: &Options) -> Result<(), String> {
+    let mut report = MatchReport::default();
+    let result = play(o, &mut report);
+    if o.report_json {
+        let method = if o.public_discovery.is_some() {
+            "public_discovery"
+        } else if o.public_relays {
+            "room_code"
+        } else if o.addr.is_some() {
+            "direct"
+        } else {
+            "lan"
+        };
+        let value = report.json(
+            method,
+            o.seconds.unwrap_or_default(),
+            &result,
+            Instant::now(),
+        );
+        let mut stdout = io::stdout().lock();
+        writeln!(stdout, "{value}").map_err(|e| format!("Could not write match report: {e}"))?;
+    }
+    match result? {
+        Outcome::Completed => Ok(()),
+        _ if !o.report_json => Ok(()),
+        Outcome::Disconnected => Err("The connection ended before the match deadline.".into()),
+        Outcome::JoinTimedOut => {
+            Err("The match deadline passed before the connection opened.".into())
+        }
+        Outcome::NoGameplay => Err("The match ended without exchanging gameplay updates.".into()),
+    }
+}
+
+fn join_log(o: &Options, message: Arguments<'_>) {
+    if o.report_json {
+        eprintln!("{message}");
+    } else {
+        println!("{message}");
+    }
+}
+
+fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
     let (config, identity) = setup(o)?;
     let name = o.name.clone().unwrap_or_else(|| "player".into());
-    let mut session = ClientSession::new(start_join(o, &config, &identity)?, &name);
-    let end = o.seconds.map(|s| Instant::now() + Duration::from_secs(s));
+    let mut session = ClientSession::new(start_join(o, &config, &identity, report)?, &name);
+    let started = Instant::now();
+    report.match_started = Some(started);
+    let duration = o.seconds.map(Duration::from_secs);
     let mut next_position = Instant::now();
-    let (mut sent, mut states) = (0u32, 0u32);
-    let mut last_link = None;
-    let result = loop {
+    let result = 'frames: loop {
         let now = Instant::now();
-        last_link = session.link_stats().or(last_link);
+        report.sample_link(session.link_stats(), now, o.report_json);
         for note in session.poll() {
             match note {
-                ClientNote::Joining(stage) => println!("joining: {stage:?}"),
-                ClientNote::Connected { host_name } => println!("connected to {host_name:?}"),
-                ClientNote::Welcome { player } => println!("welcome: you are player {player}"),
+                ClientNote::Joining(stage) => {
+                    report.last_join_stage = Some(stage);
+                    join_log(o, format_args!("joining: {stage:?}"));
+                }
+                ClientNote::Connected { host_name } => {
+                    report.connected = Some(now);
+                    join_log(o, format_args!("connected to {host_name:?}"));
+                }
+                ClientNote::Welcome { player } => {
+                    report.welcomed = Some(now);
+                    join_log(o, format_args!("welcome: you are player {player}"));
+                }
                 ClientNote::State { tick, players } => {
-                    states += 1;
-                    if states % 20 == 1 {
-                        println!("state {tick}: {players:?}");
+                    report.state(now, tick);
+                    if report.states_received % 20 == 1 {
+                        join_log(o, format_args!("state {tick}: {players:?}"));
                     }
                 }
-                ClientNote::JoinFailed(text) => return Err(text),
-                ClientNote::HostGone(text) => println!("{text}"),
-                ClientNote::BadMessage(text) => println!("ignored a message: {text}"),
+                ClientNote::JoinFailed(text) => break 'frames Err(text),
+                ClientNote::HostGone(text) => join_log(o, format_args!("{text}")),
+                ClientNote::BadMessage(text) => {
+                    join_log(o, format_args!("ignored a message: {text}"))
+                }
             }
         }
         if session.is_finished() {
-            break Ok(());
+            break Ok(Outcome::Disconnected);
         }
         if now >= next_position {
-            let n = i16::try_from(sent % 100).unwrap_or(0) * 10;
+            let n = i16::try_from(report.positions_submitted % 100).unwrap_or(0) * 10;
             if session.send_position(n, i16::from(session.player().unwrap_or(0)) * 100) {
-                sent += 1;
+                report.positions_submitted += 1;
             }
             next_position = now + POSITION_EVERY;
         }
-        if end.is_some_and(|end| now >= end) {
-            println!("Time is up; leaving.");
-            break Ok(());
+        if duration.is_some_and(|duration| now.duration_since(started) >= duration) {
+            join_log(o, format_args!("Time is up; leaving."));
+            break Ok(report.at_deadline());
         }
         std::thread::sleep(FRAME);
     };
-    println!("sent {sent} positions, saw {states} states");
+    report.match_ended = Some(Instant::now());
+    let outcome = result?;
+    join_log(
+        o,
+        format_args!(
+            "sent {} positions, saw {} states",
+            report.positions_submitted, report.states_received,
+        ),
+    );
     // Fray's view of the link: the last reading taken while it was up (the
     // link is gone once the host has left).
-    if let Some(s) = last_link {
+    if let Some(s) = report.last_link {
         let path = match s.udp_address_family {
             Some(UdpAddressFamily::Ipv4) => "IPv4 UDP",
             Some(UdpAddressFamily::Ipv6) => "IPv6 UDP",
             None => "virtual link",
         };
-        println!(
-            "link: round trip {:.1} ms, {} of {} packets lost, packet size {}, \
+        join_log(
+            o,
+            format_args!(
+                "link: round trip {:.1} ms, {} of {} packets lost, packet size {}, \
              lossy queue {} bytes, {} overflows, {} refused, {} dropped on arrival, {path}",
-            f64::from(s.rtt_us) / 1000.0,
-            s.lost_packets,
-            s.sent_packets,
-            s.mtu,
-            s.lossy_send_queue_bytes,
-            s.lossy_send_overflows,
-            s.lossy_send_refused,
-            s.lossy_inbound_dropped,
+                f64::from(s.rtt_us) / 1000.0,
+                s.lost_packets,
+                s.sent_packets,
+                s.mtu,
+                s.lossy_send_queue_bytes,
+                s.lossy_send_overflows,
+                s.lossy_send_refused,
+                s.lossy_inbound_dropped,
+            ),
         );
     }
     session.shutdown();
-    result
+    Ok(outcome)
 }

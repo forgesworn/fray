@@ -419,6 +419,7 @@ name = "fray-starter"
 version = "0.1.0"
 dependencies = [
  "fray-net",
+ "serde_json",
 ]
 
 [[package]]

@@ -27,6 +27,41 @@ The host prints `Discoverable room` and the public room key. The client prints
 game state. Add `--data-dir` with a directory dedicated to the public host if
 the starter should keep its identity across restarts.
 
+### Record a field test
+
+Add `--report-json` and a positive `--seconds` to the join command. The
+client writes one JSON object to stdout and sends progress to stderr.
+
+```sh
+cargo run --locked -p fray-starter -- join \
+  --public-relay wss://node.example.org/fray/relay \
+  --find-seconds 30 --seconds 30 --report-json > match.json
+```
+
+The JSON contains timings and counters. It omits names, relay URLs, addresses,
+keys, tokens and free-text errors. Keep the same build and run length when
+comparing connections. Record the revision, network type and host region
+alongside each report.
+
+| Field | Meaning |
+| --- | --- |
+| `status` | `completed` when the client reaches the deadline, has submitted positions and has received game state. Other outcomes exit non-zero and still write the report. |
+| `discovery_ms`, `join_ms`, `welcome_ms`, `first_state_ms` | Time spent looking for a listing, followed by times from selecting it to a connected transport, the game's welcome and the first accepted state. Unreached milestones are `null`. |
+| `requested_seconds`, `elapsed_ms` | The client loop's time limit and actual elapsed time, including connection setup after discovery. |
+| `link.gameplay_path`, `rtt_us` | The last gameplay path (`ipv4_udp`, `ipv6_udp` or `virtual`) and p50, p95, p99 and maximum of the smoothed QUIC RTT sampled about every 250 ms. The count of samples is included. |
+| `link` | The last link counters for QUIC packets and Fray datagrams, plus the largest sampled lossy send queue. The whole object is `null` if the client saw no link. |
+| `states_received`, `state_ticks_skipped` | Accepted newer states and tick gaps between the first and last accepted states. A late or discarded update can produce a gap. |
+| `max_state_gap_ms`, `time_since_last_state_ms` | The longest gap between accepted states and the time from the last state to the end of the test. These are measured by the client's poll loop. |
+
+The report uses `schema_version: 1`. Failure statuses are `setup_failed`
+for an error before lookup or connection, `discovery_failed` when lookup
+fails, `join_failed` when the attempt returns an error, `join_timed_out`
+when the client deadline expires before connection, `no_gameplay` when it
+expires without both a submitted position and an accepted state, and
+`disconnected` when the session ends early. Use stderr and `last_join_stage`
+for details. The option also works with LAN, direct address and room-code
+joins.
+
 ## Add discovery to a game
 
 Use `fray_net::discovery` with the Fray transport already used by the game.
