@@ -341,6 +341,11 @@ impl HostSession {
         });
     }
 
+    /// Tick number of the most recently built snapshot, wrapping after 65,535.
+    pub fn state_tick(&self) -> u16 {
+        self.tick
+    }
+
     /// Send every player the positions of everybody, as one datagram each.
     /// Call it at the game's own rate. A lost datagram is replaced by the next.
     pub fn broadcast_state(&mut self) {
