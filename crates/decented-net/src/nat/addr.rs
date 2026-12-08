@@ -1,6 +1,6 @@
 //! IPv4 and IPv6 on one socket.
 //!
-//! Every QUIC socket this crate binds is **dual-stack**: `[::]:port` with
+//! QUIC sockets in this crate prefer **dual-stack**: `[::]:port` with
 //! `IPV6_V6ONLY` off, so IPv6 peers and IPv4 peers both reach the one port the
 //! candidates name. On such a socket an IPv4 peer appears as a v4-mapped
 //! address (`::ffff:a.b.c.d`), and IPv4 destinations must be written that way
@@ -18,12 +18,40 @@ use std::net::{IpAddr, Ipv6Addr, SocketAddr, UdpSocket};
 
 /// Bind a dual-stack UDP socket on `port` (0 = ephemeral), falling back to
 /// IPv4-only if the dual-stack bind fails.
+#[cfg(not(target_os = "macos"))]
 pub fn bind_dual_stack(port: u16) -> std::io::Result<UdpSocket> {
     match bind_v6_any(port) {
         Ok(s) => Ok(s),
         Err(e) => {
             log::info!("[nat] dual-stack bind of port {port} failed ({e}); IPv4 only");
             UdpSocket::bind(("0.0.0.0", port))
+        }
+    }
+}
+
+/// Bind a dual-stack UDP socket on `port` (0 = ephemeral), falling back to
+/// IPv4-only if the dual-stack bind fails.
+#[cfg(target_os = "macos")]
+pub fn bind_dual_stack(port: u16) -> std::io::Result<UdpSocket> {
+    // Darwin can assign an IPv6 wildcard a port already held by an IPv4
+    // socket. Reserve IPv4 first, then use Darwin's explicit cross-family
+    // wildcard bind to acquire the dual-stack socket before releasing it.
+    let mut retries = if port == 0 { 7 } else { 0 };
+    loop {
+        let reservation = UdpSocket::bind(("0.0.0.0", port))?;
+        let reserved_port = reservation.local_addr()?.port();
+        match bind_v6_any(reserved_port) {
+            Ok(socket) => return Ok(socket),
+            // An IPv6-only listener can already own this ephemeral port.
+            Err(error) if retries > 0 && error.kind() == std::io::ErrorKind::AddrInUse => {
+                retries -= 1;
+            }
+            Err(error) => {
+                log::info!(
+                    "[nat] dual-stack bind of port {reserved_port} failed ({error}); IPv4 only"
+                );
+                return Ok(reservation);
+            }
         }
     }
 }
@@ -97,6 +125,36 @@ mod tests {
             Some(sa("1.2.3.4:5"))
         );
         assert_eq!(for_socket(false, sa("[2a00::1]:5")), None);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_fixed_port_already_owned_by_ipv4_is_rejected() {
+        let incumbent = UdpSocket::bind("0.0.0.0:0").unwrap();
+        let port = incumbent.local_addr().unwrap().port();
+        let error = bind_dual_stack(port).unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn ephemeral_dual_stack_ports_do_not_overlap_ipv4_listeners() {
+        use std::collections::HashSet;
+
+        let listeners: Vec<_> = ["0.0.0.0:0", "127.0.0.1:0"]
+            .into_iter()
+            .flat_map(|addr| (0..64).map(move |_| UdpSocket::bind(addr).unwrap()))
+            .collect();
+        let occupied: HashSet<_> = listeners
+            .iter()
+            .map(|socket| socket.local_addr().unwrap().port())
+            .collect();
+        for _ in 0..2048 {
+            let socket = bind_dual_stack(0).unwrap();
+            let addr = socket.local_addr().unwrap();
+            assert!(addr.is_ipv6(), "{addr} should support IPv4 and IPv6");
+            assert!(!occupied.contains(&addr.port()), "overlapping port {addr}");
+        }
     }
 
     #[test]
