@@ -154,8 +154,9 @@ pub struct LinkStats {
     /// [`HostHandle::send_lossy`] and [`ClientHandle::send_lossy`] enforce is
     /// [`MAX_LOSSY_LEN`], whatever this says.
     pub max_lossy_len: u16,
-    /// Lossy messages this end has put on the wire. A message dropped from the
-    /// send queue (see `lossy_send_overflows`) is never counted here.
+    /// Lossy messages QUIC has encoded into outgoing packet frames. A message
+    /// dropped from the send queue (see `lossy_send_overflows`) is never
+    /// counted here. UDP send and delivery are later steps.
     pub lossy_sent: u64,
     /// Lossy messages that have arrived at this end, before Fray's inbound cap.
     pub lossy_received: u64,

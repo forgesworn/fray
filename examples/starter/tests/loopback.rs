@@ -277,6 +277,7 @@ fn players_are_numbered_from_one_and_numbers_are_reused() {
     pump("first welcome", &mut host, &mut [&mut a], |_, c| {
         welcomed(c[0])
     });
+    let (first_peer, _) = host.session.single_remote_link_stats().expect("one remote");
     let mut b = join(&host, "Bo");
     pump(
         "second welcome",
@@ -286,11 +287,14 @@ fn players_are_numbered_from_one_and_numbers_are_reused() {
     );
     assert_eq!(a.session.player(), Some(1));
     assert_eq!(b.session.player(), Some(2));
+    assert!(host.session.single_remote_link_stats().is_none());
 
     a.session.shutdown();
     pump("player 1 leaves", &mut host, &mut [&mut b], |h, _| {
         h.session.players().len() == 1
     });
+    let (second_peer, _) = host.session.single_remote_link_stats().expect("one remote");
+    assert_ne!(first_peer, second_peer);
     let mut c = join(&host, "Cy");
     pump("third welcome", &mut host, &mut [&mut b, &mut c], |_, c| {
         welcomed(c[1])

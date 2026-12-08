@@ -66,8 +66,8 @@ joins.
 
 ### Locate a stall in state updates
 
-Start a fresh host for the test and add `--state-trace host-states.json`. Use a
-time limit or `--until-empty` so the host writes its trace when it exits.
+Start a fresh host for a single client and add `--state-trace host-states.json`.
+Use a time limit or `--until-empty` so the host writes its trace when it exits.
 
 ```sh
 cargo run --locked -p fray-starter -- host --dedicated \
@@ -79,8 +79,11 @@ Use the [JSON match command](#record-a-field-test) for the client. Keep both
 files from the same room and run. The host trace records the first 12,000
 snapshots, about ten minutes at the starter's 20 Hz rate. Each entry in
 `states` is `[tick, elapsed_us]` with the host's elapsed time at handoff to
-Fray. `samples_omitted` counts later entries. The trace contains only ticks
-and timings. Choose a fresh output path for each run.
+Fray. `samples_omitted` counts later entries. Each `send_progress` entry
+describes the same tick as the entry at that index in `states`. It samples
+sender counters immediately before the snapshot is handed off. `peer` is a
+room-local connection number. The entry is `null` unless exactly one remote
+player has a link to sample. Choose a fresh output path for each run.
 
 Compare the total span and the longest interval between sends on the host
 with the reported client gap. Each duration uses its own local clock.
@@ -91,6 +94,8 @@ jq -e --slurpfile match match.json '
   .states as $states |
   ($states | map(.[0]) | index($gap.from_tick) // error("first tick missing")) as $first |
   ($states | map(.[0]) | index($gap.to_tick) // error("last tick missing")) as $last |
+  ((.send_progress // [])[$first:$last + 1]) as $progress |
+  $progress[0] as $before | $progress[-1] as $after |
   if $last <= $first then error("ticks out of order") else
   {
     host_span_ms: (($states[$last][1] - $states[$first][1]) / 1000),
@@ -99,6 +104,18 @@ jq -e --slurpfile match match.json '
     client_gap_ms: $match[0].max_state_gap_ms,
     max_client_poll_gap_ms: $gap.max_client_poll_gap_ms,
     client_receive_timing: $gap.client_receive_timing,
+    host_send_progress: (
+      if ($progress | length) == ($last - $first + 1) and
+         all($progress[]; . != null and .peer == $before.peer)
+      then {
+        snapshots_handed_off: ($last - $first),
+        quic_datagram_frames: ($after.quic_datagram_frames - $before.quic_datagram_frames),
+        peak_sampled_queue_bytes: ($progress | map(.lossy_send_queue_bytes) | max),
+        overflows: ($after.lossy_send_overflows - $before.lossy_send_overflows),
+        refused: ($after.lossy_send_refused - $before.lossy_send_refused)
+      }
+      else null end
+    ),
     skipped_ticks: $gap.skipped_ticks
   }
   end
@@ -111,7 +128,15 @@ was already present when Fray read the datagrams from QUIC. This measurement
 includes any time spent in the sender, the network and the receiver up to
 that read. The two receive-to-accept times show how much time each state
 then spent in the client's event queue and poll, including decoding.
-Compare skipped ticks and link counters when looking for drops.
+
+In `host_send_progress`, compare snapshots handed off with datagram frames
+encoded by QUIC between the two samples. A shortfall alongside a growing
+queue or an increase in overflows or refusals points to sender pressure.
+Frame counts confirm progress through QUIC packet construction. Packet
+departure and arrival for individual ticks require separate timestamps. Queue
+samples can miss a stall that starts and clears between two ticks.
+`host_send_progress` is `null` for older traces or when the interval lacks
+continuous samples for one connection.
 
 Games can collect the same local receive timestamps with
 [`ClientHandle::enable_lossy_receive_timing`](../crates/decented-net/src/client.rs)
