@@ -117,7 +117,7 @@ fn random_token() -> [u8; 32] {
 }
 
 pub(crate) struct Shared {
-    peers: Mutex<HashMap<PeerId, Link>>,
+    peers: Mutex<HashMap<PeerId, Arc<Link>>>,
     session_policy: Mutex<Option<crate::migration::EndpointPolicy>>,
     app_tag: String,
     /// The app's exporter label ([`NetConfig::app_binding_label`]).
@@ -363,9 +363,9 @@ impl Shared {
 
     /// Detach and optionally ban in the same lock order as final admission.
     /// A concurrent authenticated reconnect cannot slip between removal/ban.
-    fn detach_peer(&self, peer: PeerId, ban: bool) -> Option<Link> {
+    fn detach_peer(&self, peer: PeerId, ban: bool) -> Option<Arc<Link>> {
         let mut peers = self.peers.lock().ok()?;
-        let link = peers.get(&peer)?.clone();
+        peers.get(&peer)?;
         let mut keys = self.peer_keys.lock().ok()?;
         let mut denied = if ban {
             Some(self.denied.lock().ok()?)
@@ -377,8 +377,7 @@ impl Shared {
                 denied.insert(key);
             }
         }
-        peers.remove(&peer);
-        Some(link)
+        peers.remove(&peer)
     }
     /// The room is going: nobody is seated from now on (a handshake still
     /// running is refused at its seat), and it leaves its listener.
@@ -499,7 +498,7 @@ impl Shared {
 
     /// Close every connection (host gone).
     pub(crate) fn close_all(&self, code: u32, why: &'static [u8]) {
-        let links: Vec<Link> = self
+        let links: Vec<_> = self
             .peers
             .lock()
             .map(|mut p| p.drain().map(|(_, l)| l).collect())
@@ -1415,8 +1414,8 @@ impl HostHandle {
     }
 
     pub fn broadcast_reliable(&self, bytes: Bytes) {
-        let links: Vec<Link> = match self.shared.peers.lock() {
-            Ok(p) => p.values().cloned().collect(),
+        let links: Vec<_> = match self.shared.peers.lock() {
+            Ok(p) => p.values().map(Arc::clone).collect(),
             Err(_) => return,
         };
         for l in links {
@@ -1587,8 +1586,8 @@ impl HostHandle {
         }
     }
 
-    fn link(&self, peer: PeerId) -> Option<Link> {
-        self.shared.peers.lock().ok()?.get(&peer).cloned()
+    fn link(&self, peer: PeerId) -> Option<Arc<Link>> {
+        self.shared.peers.lock().ok()?.get(&peer).map(Arc::clone)
     }
 
     pub(crate) fn shared_arc(&self) -> Arc<Shared> {
@@ -2739,7 +2738,7 @@ impl Drop for PeerGuard {
 }
 
 /// Why a seat can't be given right now, if it can't.
-fn seat_refusal(shared: &Shared, peers: &HashMap<PeerId, Link>) -> Option<u32> {
+fn seat_refusal(shared: &Shared, peer_count: usize) -> Option<u32> {
     let session = match shared.session_policy.lock() {
         Ok(p) => p.clone(),
         Err(_) => return Some(close::CLOSED),
@@ -2753,7 +2752,7 @@ fn seat_refusal(shared: &Shared, peers: &HashMap<PeerId, Link>) -> Option<u32> {
         Some(close::HOST_SHUTDOWN)
     } else if session.is_none() && !shared.open.load(Ordering::Relaxed) {
         Some(close::CLOSED)
-    } else if peers.len() >= capacity {
+    } else if peer_count >= capacity {
         Some(close::FULL)
     } else {
         None
@@ -2929,7 +2928,7 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
             .peers
             .lock()
             .ok()
-            .and_then(|p| seat_refusal(&shared, &p));
+            .and_then(|p| seat_refusal(&shared, p.len()));
         if let Some(code) = early {
             return refuse(&conn, code, "refused".into());
         }
@@ -3071,7 +3070,7 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
     link.migration = hello.migration.clone();
     link.app_binding = quic::app_binding(&conn, shared.app_binding_label.as_deref());
     link.generation = generation;
-    let refused = match shared.peers.lock() {
+    let registration = match shared.peers.lock() {
         Ok(mut peers) => {
             let mut r = if shared.generation.load(Ordering::Acquire) != generation
                 || shared
@@ -3096,7 +3095,7 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
                 // was revoked while the handshake ran: not seated.
                 Some(close::NOT_ADMITTED)
             } else {
-                seat_refusal(&shared, &peers)
+                seat_refusal(&shared, peers.len())
             };
             match shared.peer_keys.lock() {
                 Ok(mut keys) => match shared.denied.lock() {
@@ -3114,17 +3113,24 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
                 },
                 Err(_) => r = Some(close::CLOSED),
             }
-            if r.is_none() {
-                peers.insert(peer, link.clone());
+            match r {
+                Some(code) => Err(code),
+                None => {
+                    let link = Arc::new(link);
+                    peers.insert(peer, Arc::clone(&link));
+                    Ok(link)
+                }
             }
-            r
         }
         Err(_) => return,
     };
-    if let Some(code) = refused {
-        conn.close(code.into(), b"refused");
-        return;
-    }
+    let link = match registration {
+        Ok(link) => link,
+        Err(code) => {
+            conn.close(code.into(), b"refused");
+            return;
+        }
+    };
     let mut guard = PeerGuard {
         shared: Arc::clone(&shared),
         peer,

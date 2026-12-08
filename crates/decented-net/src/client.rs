@@ -48,7 +48,7 @@ struct Queued {
 
 struct Shared {
     local_key: [u8; 32],
-    link: Mutex<Option<Link>>,
+    link: Mutex<Option<Arc<Link>>>,
     /// The event queue. Every send on it goes through `signal`
     /// ([`EventSignal::push`]), so a thread in [`EventWaiter::wait`] cannot
     /// miss an event.
@@ -471,8 +471,8 @@ impl ClientHandle {
         }
     }
 
-    fn link(&self) -> Option<Link> {
-        self.shared.link.lock().ok()?.clone()
+    fn link(&self) -> Option<Arc<Link>> {
+        self.shared.link.lock().ok()?.as_ref().map(Arc::clone)
     }
 }
 
@@ -831,11 +831,12 @@ async fn run(
     link.migration = proof.migration.clone();
     link.app_binding = quic::app_binding(&conn, cfg.app_binding_label.as_deref());
     link.session_key = Some(proof.pubkey.to_bytes());
+    let link = Arc::new(link);
     if let Ok(mut binding) = shared.migration.lock() {
         *binding = proof.migration.clone();
     }
     if let Ok(mut l) = shared.link.lock() {
-        *l = Some(link.clone());
+        *l = Some(Arc::clone(&link));
     }
     if shared.closing.load(Ordering::Relaxed) {
         conn.close(close::LEAVE.into(), b"bye");

@@ -1143,8 +1143,9 @@ pub(crate) async fn server_send_accepted(send: &mut quinn::SendStream) -> Result
 
 // ─── Sending ────────────────────────────────────────────────────────────────
 
-/// The app-facing half of a live connection.
-#[derive(Clone)]
+/// The app-facing half of a live connection. The game handle and pump share
+/// one `Arc` after admission. A send takes a shared reference under the game
+/// handle's lock and calls Quinn after releasing it.
 pub(crate) struct Link {
     pub session_key: Option<[u8; 32]>,
     pub session_player: Option<u64>,
@@ -1169,7 +1170,7 @@ pub(crate) struct Link {
 }
 
 /// The link statistics Fray counts itself, because quinn counts no drops.
-/// Shared by every clone of one connection's [`Link`] and by its pump.
+/// Shared by the connection's [`Link`] and its pump.
 #[derive(Default)]
 pub(crate) struct LinkCounters {
     pub send_overflows: AtomicU64,
