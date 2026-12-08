@@ -405,6 +405,9 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
     let (config, identity) = setup(o)?;
     let name = o.name.clone().unwrap_or_else(|| "player".into());
     let handle = start_join(o, &config, &identity, report)?;
+    if o.report_json {
+        handle.enable_lossy_receive_timing();
+    }
     let waiter = handle.waiter();
     let mut session = ClientSession::new(handle, &name);
     let started = Instant::now();
@@ -415,7 +418,9 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
         let now = Instant::now();
         report.sample_link(session.link_stats(), now, o.report_json);
         report.polled(now);
-        for note in session.poll() {
+        let notes = session.poll_with_receive_times();
+        let accepted_at = Instant::now();
+        for (note, received_at) in notes {
             match note {
                 ClientNote::Joining(stage) => {
                     report.last_join_stage = Some(stage);
@@ -430,7 +435,7 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
                     join_log(o, format_args!("welcome: you are player {player}"));
                 }
                 ClientNote::State { tick, players } => {
-                    report.state(now, tick);
+                    report.state(accepted_at, tick, received_at);
                     if report.states_received % 20 == 1 {
                         join_log(o, format_args!("state {tick}: {players:?}"));
                     }

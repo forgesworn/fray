@@ -3,7 +3,6 @@
 
 use super::*;
 use crate::quic::{self, close};
-use std::net::UdpSocket;
 
 const MARKER: &[u8] = b"marker";
 
@@ -66,7 +65,7 @@ impl Raw {
     fn join(addr: std::net::SocketAddr, token_hex: &str, tag: &str) -> Raw {
         let token: [u8; 32] = hex::decode(token_hex).unwrap().try_into().unwrap();
         crate::runtime().block_on(async {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = bind_dual_stack(0).unwrap();
             let endpoint = quic::client_endpoint(socket, tag, quic::Liveness::DEFAULT).unwrap();
             let conn = endpoint
                 .connect(addr, quic::SERVER_NAME)
@@ -254,7 +253,7 @@ fn a1_the_handshake_frame_cap_does_not_grow_with_the_app_cap() {
     let token: [u8; 32] = hex::decode(h.lan_token()).unwrap().try_into().unwrap();
     let padded_hello = |total: usize| {
         crate::runtime().block_on(async {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = bind_dual_stack(0).unwrap();
             let ep = quic::client_endpoint(socket, &c.app_tag, quic::Liveness::DEFAULT).unwrap();
             let conn = ep.connect(addr, quic::SERVER_NAME).unwrap().await.unwrap();
             let b = quic::binding(&conn).unwrap();
@@ -302,7 +301,7 @@ fn a1_the_handshake_frame_cap_does_not_grow_with_the_app_cap() {
     // over (before admission, so nothing is buffered for a stranger).
     let padded_identify = |total: usize| {
         crate::runtime().block_on(async {
-            let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+            let socket = bind_dual_stack(0).unwrap();
             let ep = quic::client_endpoint(socket, &c.app_tag, quic::Liveness::DEFAULT).unwrap();
             let conn = ep.connect(addr, quic::SERVER_NAME).unwrap().await.unwrap();
             let check: quic::HostCheck = Arc::new(|_| Ok(()));

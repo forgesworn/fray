@@ -4,7 +4,7 @@
 
 use super::*;
 use crate::quic::{self, PEER_BIDI_STREAMS, PEER_UNI_STREAMS};
-use std::net::{SocketAddr, UdpSocket};
+use std::net::SocketAddr;
 use std::sync::Arc;
 
 /// Long enough for any credit the peer meant to give to have arrived.
@@ -25,7 +25,7 @@ fn e2_the_cap_is_one_two_way_stream_and_no_one_way_streams() {
 
 /// A raw QUIC connection to `addr` as app `tag`, before any Fray handshake.
 async fn dial(addr: SocketAddr, tag: &str) -> (quinn::Endpoint, quinn::Connection) {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = bind_dual_stack(0).unwrap();
     let ep = quic::client_endpoint(socket, tag, quic::Liveness::DEFAULT).unwrap();
     let conn = ep.connect(addr, quic::SERVER_NAME).unwrap().await.unwrap();
     (ep, conn)
@@ -68,7 +68,7 @@ fn e2_a_listener_room_lets_a_joiner_open_one_two_way_stream_and_no_one_way_strea
 #[test]
 fn e2_a_joiner_lets_the_host_open_one_two_way_stream_and_no_one_way_stream() {
     let c = cfg();
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = loopback_fixture_socket();
     let addr = socket.local_addr().unwrap();
     let ep = crate::runtime()
         .block_on(async { quic::server_endpoint(socket, &c.app_tag, quic::Liveness::DEFAULT) })

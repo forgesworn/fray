@@ -108,7 +108,7 @@ fn raw_hello(tag: &str, addr: SocketAddr, token: [u8; 32]) -> (bool, Option<Ende
     let w = Arc::clone(&welcomed);
     let tag = tag.to_string();
     let ended = crate::runtime().block_on(async move {
-        let socket = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let socket = bind_dual_stack(0).unwrap();
         let ep = quic::client_endpoint(socket, &tag, quic::Liveness::DEFAULT).unwrap();
         let conn = match ep.connect(addr, quic::SERVER_NAME).unwrap().await {
             Ok(c) => c,

@@ -95,6 +95,33 @@ fn a_waiting_host_wakes_on_a_join_and_a_message_and_times_out_when_idle() {
     );
     assert!(matches!(cl.poll(), Some(ClientEvent::Reliable(b)) if &b[..] == b"down"));
     assert!(!cw.wait(Duration::ZERO), "drained");
+
+    // Receive timing is opt-in and recorded before the event wakes the game.
+    h.send_lossy(peer, Bytes::from_static(b"untimed"));
+    assert!(cw.wait(Duration::from_secs(5)));
+    assert!(matches!(
+        cl.poll_with_receive_time(),
+        Some((ClientEvent::Lossy(bytes), None)) if bytes == b"untimed"[..]
+    ));
+
+    cl.enable_lossy_receive_timing();
+    let sent_at = Instant::now();
+    h.send_lossy(peer, Bytes::from_static(b"timed"));
+    assert!(cw.wait(Duration::from_secs(5)));
+    let ready_at = Instant::now();
+    let Some((ClientEvent::Lossy(bytes), Some(received_at))) = cl.poll_with_receive_time() else {
+        panic!("expected a timed lossy event");
+    };
+    assert_eq!(bytes, b"timed"[..]);
+    assert!((sent_at..=ready_at).contains(&received_at));
+
+    h.send_reliable(peer, Bytes::from_static(b"reliable"));
+    assert!(cw.wait(Duration::from_secs(5)));
+    assert!(matches!(
+        cl.poll_with_receive_time(),
+        Some((ClientEvent::Reliable(bytes), None)) if bytes == b"reliable"[..]
+    ));
+    assert!(!cw.wait(Duration::ZERO), "drained");
 }
 
 fn local_addr_of(h: &HostHandle) -> std::net::SocketAddr {
@@ -196,7 +223,7 @@ fn a_client_whose_host_goes_wakes_its_waiter() {
 /// A client that never connects: the failure wakes it.
 #[test]
 fn a_client_that_fails_to_connect_wakes_its_waiter() {
-    let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = loopback_fixture_socket();
     let cl = join_addr(
         &cfg(),
         &Identity::ephemeral(),
