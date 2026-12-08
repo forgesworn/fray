@@ -53,6 +53,7 @@ alongside each report.
 | `states_received`, `state_ticks_skipped` | Accepted newer states and tick gaps between the first and last accepted states. A late or discarded update can produce a gap. |
 | `max_state_gap_ms`, `time_since_last_state_ms` | The longest gap between accepted states and the time from the last state to the end of the test. These are measured by the client's poll loop. |
 | `worst_state_gap` | The two tick numbers, the number of skipped ticks and the longest client poll interval during that gap. This is `null` until two states arrive. |
+| `worst_state_gap.client_receive_timing` | `gap_us` is the elapsed time between Fray reading those two states from QUIC. `from_receive_to_accept_us` and `to_receive_to_accept_us` are the time from each read to acceptance by the game. The object is `null` if either read lacks a timestamp. |
 
 The report uses `schema_version: 1`. Failure statuses are `setup_failed`
 for an error before lookup or connection, `discovery_failed` when lookup
@@ -97,17 +98,25 @@ jq -e --slurpfile match match.json '
       ($states[.][1] - $states[. - 1][1])] | max / 1000),
     client_gap_ms: $match[0].max_state_gap_ms,
     max_client_poll_gap_ms: $gap.max_client_poll_gap_ms,
+    client_receive_timing: $gap.client_receive_timing,
     skipped_ticks: $gap.skipped_ticks
   }
   end
 ' host-states.json
 ```
 
-A long interval between adjacent host ticks points to host scheduling. A long
-client poll interval shows that the application went without polling. If the
-host sends regularly and the client keeps polling, compare skipped ticks and
-link counters to investigate delivery. The host trace measures the game's
-handoff to Fray. The match report measures when the client accepts the state.
+A long interval between adjacent host ticks points to host scheduling. Compare
+the host span with `client_receive_timing.gap_us` to see whether the gap
+was already present when Fray read the datagrams from QUIC. This measurement
+includes any time spent in the sender, the network and the receiver up to
+that read. The two receive-to-accept times show how much time each state
+then spent in the client's event queue and poll, including decoding.
+Compare skipped ticks and link counters when looking for drops.
+
+Games can collect the same local receive timestamps with
+[`ClientHandle::enable_lossy_receive_timing`](../crates/decented-net/src/client.rs)
+and `poll_with_receive_time`. The timestamps are local monotonic clock
+readings. A game can associate them with its own sequence numbers.
 
 ## Add discovery to a game
 

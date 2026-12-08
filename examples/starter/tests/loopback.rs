@@ -204,6 +204,10 @@ fn cli_reports_a_match_over_quic() {
     assert!(report["worst_state_gap"]["from_tick"].is_u64());
     assert!(report["worst_state_gap"]["to_tick"].is_u64());
     assert!(report["worst_state_gap"]["max_client_poll_gap_ms"].is_u64());
+    let receive = &report["worst_state_gap"]["client_receive_timing"];
+    assert!(receive["gap_us"].is_u64());
+    assert!(receive["from_receive_to_accept_us"].is_u64());
+    assert!(receive["to_receive_to_accept_us"].is_u64());
     assert!(report["link"]["lossy_sent"].as_u64().unwrap() > 0);
     assert!(report["rtt_us"]["samples"].as_u64().unwrap() > 0);
     let stdout = String::from_utf8_lossy(&output.stdout);

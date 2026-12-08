@@ -438,45 +438,58 @@ impl ClientSession {
     /// Drain Fray's events and react to each one. Never blocks; call it once
     /// per frame.
     pub fn poll(&mut self) -> Vec<ClientNote> {
+        self.poll_notes(|note, _| note)
+    }
+
+    /// Drain events with the local time Fray read each state from QUIC, if
+    /// timing was enabled on the client handle before wrapping it.
+    pub fn poll_with_receive_times(&mut self) -> Vec<(ClientNote, Option<Instant>)> {
+        self.poll_notes(|note, received_at| (note, received_at))
+    }
+
+    fn poll_notes<T>(&mut self, make_note: impl Fn(ClientNote, Option<Instant>) -> T) -> Vec<T> {
         let mut notes = Vec::new();
-        while let Some(event) = self.client.poll() {
-            match event {
-                ClientEvent::Progress { stage } => notes.push(ClientNote::Joining(stage)),
+        while let Some((event, received_at)) = self.client.poll_with_receive_time() {
+            let note = match event {
+                ClientEvent::Progress { stage } => ClientNote::Joining(stage),
                 ClientEvent::Connected { host_name, .. } => {
                     let hello = Message::Hello {
                         name: self.name.clone(),
                     };
                     self.client.send_reliable(hello.encode());
-                    notes.push(ClientNote::Connected { host_name });
+                    ClientNote::Connected { host_name }
                 }
                 ClientEvent::Failed { stage, reason } => {
                     self.finished = true;
-                    notes.push(ClientNote::JoinFailed(failure_text(stage, &reason)));
+                    ClientNote::JoinFailed(failure_text(stage, &reason))
                 }
                 ClientEvent::Reliable(bytes) => match Message::decode(&bytes) {
                     Ok(Message::Welcome { player }) if self.player.is_none() => {
                         self.player = Some(player);
-                        notes.push(ClientNote::Welcome { player });
+                        ClientNote::Welcome { player }
                     }
-                    Ok(_) => notes.push(ClientNote::BadMessage("unexpected message".into())),
-                    Err(e) => notes.push(ClientNote::BadMessage(e.to_string())),
+                    Ok(_) => ClientNote::BadMessage("unexpected message".into()),
+                    Err(e) => ClientNote::BadMessage(e.to_string()),
                 },
                 ClientEvent::Lossy(bytes) => {
                     // Datagrams can arrive late, twice or not at all. Take only
                     // a snapshot newer than the last one, and drop junk quietly.
-                    if let Ok(Message::State { tick, players }) = Message::decode(&bytes) {
-                        if self.last_tick.is_none_or(|last| is_newer(tick, last)) {
-                            self.last_tick = Some(tick);
-                            notes.push(ClientNote::State { tick, players });
-                        }
+                    let Ok(Message::State { tick, players }) = Message::decode(&bytes) else {
+                        continue;
+                    };
+                    if self.last_tick.is_some_and(|last| !is_newer(tick, last)) {
+                        continue;
                     }
+                    self.last_tick = Some(tick);
+                    ClientNote::State { tick, players }
                 }
                 ClientEvent::Disconnected { reason } => {
                     self.finished = true;
                     self.player = None;
-                    notes.push(ClientNote::HostGone(gone_text(&reason)));
+                    ClientNote::HostGone(gone_text(&reason))
                 }
-            }
+            };
+            notes.push(make_note(note, received_at));
         }
         notes
     }

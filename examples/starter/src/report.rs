@@ -60,6 +60,19 @@ struct StateGap {
     to_tick: u16,
     skipped_ticks: u16,
     max_client_poll_gap: Duration,
+    client_receive_timing: Option<ReceiveTiming>,
+}
+
+struct StateSample {
+    tick: u16,
+    accepted_at: Instant,
+    received_at: Option<Instant>,
+}
+
+struct ReceiveTiming {
+    gap: Duration,
+    from_receive_to_accept: Duration,
+    to_receive_to_accept: Duration,
 }
 
 #[derive(Default)]
@@ -75,7 +88,7 @@ pub struct MatchReport {
     pub states_received: u64,
     pub last_link: Option<LinkStats>,
     first_state: Option<Instant>,
-    last_state: Option<(Instant, u16)>,
+    last_state: Option<StateSample>,
     worst_state_gap: Option<StateGap>,
     last_poll: Option<Instant>,
     max_poll_gap_since_state: Duration,
@@ -105,13 +118,13 @@ impl MatchReport {
         }
     }
 
-    pub fn state(&mut self, now: Instant, tick: u16) {
+    pub fn state(&mut self, accepted_at: Instant, tick: u16, received_at: Option<Instant>) {
         // ClientSession only emits states with a newer tick.
         self.states_received += 1;
-        self.first_state.get_or_insert(now);
-        if let Some((previous, previous_tick)) = self.last_state {
-            let elapsed = now - previous;
-            let skipped_ticks = tick.wrapping_sub(previous_tick) - 1;
+        self.first_state.get_or_insert(accepted_at);
+        if let Some(previous) = &self.last_state {
+            let elapsed = accepted_at - previous.accepted_at;
+            let skipped_ticks = tick.wrapping_sub(previous.tick) - 1;
             self.state_ticks_skipped += u64::from(skipped_ticks);
             if self
                 .worst_state_gap
@@ -120,14 +133,25 @@ impl MatchReport {
             {
                 self.worst_state_gap = Some(StateGap {
                     elapsed,
-                    from_tick: previous_tick,
+                    from_tick: previous.tick,
                     to_tick: tick,
                     skipped_ticks,
                     max_client_poll_gap: self.max_poll_gap_since_state,
+                    client_receive_timing: previous.received_at.zip(received_at).map(
+                        |(from, to)| ReceiveTiming {
+                            gap: to - from,
+                            from_receive_to_accept: previous.accepted_at - from,
+                            to_receive_to_accept: accepted_at - to,
+                        },
+                    ),
                 });
             }
         }
-        self.last_state = Some((now, tick));
+        self.last_state = Some(StateSample {
+            tick,
+            accepted_at,
+            received_at,
+        });
         self.max_poll_gap_since_state = Duration::ZERO;
     }
 
@@ -211,9 +235,14 @@ impl MatchReport {
                 "to_tick": gap.to_tick,
                 "skipped_ticks": gap.skipped_ticks,
                 "max_client_poll_gap_ms": gap.max_client_poll_gap.as_millis(),
+                "client_receive_timing": gap.client_receive_timing.as_ref().map(|timing| json!({
+                    "gap_us": timing.gap.as_micros(),
+                    "from_receive_to_accept_us": timing.from_receive_to_accept.as_micros(),
+                    "to_receive_to_accept_us": timing.to_receive_to_accept.as_micros(),
+                })),
             })),
-            "time_since_last_state_ms": self.last_state.map(|(last, _)| {
-                ended.duration_since(last).as_millis()
+            "time_since_last_state_ms": self.last_state.as_ref().map(|last| {
+                ended.duration_since(last.accepted_at).as_millis()
             }),
             "rtt_us": quantiles(&mut self.rtt),
             "link": link,
@@ -249,16 +278,16 @@ mod tests {
             ..MatchReport::default()
         };
         report.polled(start);
-        report.state(start, u16::MAX - 1);
+        report.state(start, u16::MAX - 1, Some(start));
         report.polled(start + Duration::from_millis(30));
         let resumed = start + Duration::from_millis(120);
         report.polled(resumed);
-        report.state(resumed, 0);
+        report.state(resumed, 0, Some(start + Duration::from_millis(50)));
         // A later gap that is shorter still must leave the first gap's
         // endpoints and polling interval intact.
         let next = start + Duration::from_millis(225);
         report.polled(next);
-        report.state(next, 1);
+        report.state(next, 1, Some(next));
 
         let json = report.json("direct", 1, &Ok(Outcome::Disconnected), Instant::now());
         assert_eq!(json["states_received"], 3);
@@ -271,6 +300,11 @@ mod tests {
                 "to_tick": 0,
                 "skipped_ticks": 1,
                 "max_client_poll_gap_ms": 90,
+                "client_receive_timing": {
+                    "gap_us": 50_000,
+                    "from_receive_to_accept_us": 0,
+                    "to_receive_to_accept_us": 70_000,
+                },
             })
         );
         assert_eq!(json["time_since_last_state_ms"], 175);

@@ -39,9 +39,12 @@ pub const MAX_QUEUED_RELIABLE: usize = 1024;
 /// Datagrams from the host waiting for `poll`; more are dropped.
 pub const MAX_QUEUED_LOSSY: usize = 128;
 
-/// An event for `poll`; the counter, when set, is the inbound queue it was
-/// counted in and the payload bytes to release when it leaves.
-type Queued = (ClientEvent, Option<(Arc<Inbound>, usize)>);
+struct Queued {
+    event: ClientEvent,
+    /// The inbound queue and payload bytes to release when the event leaves.
+    counted: Option<(Arc<Inbound>, usize)>,
+    lossy_received_at: Option<Instant>,
+}
 
 struct Shared {
     local_key: [u8; 32],
@@ -53,6 +56,7 @@ struct Shared {
     /// The count of queued events and the condition variable behind
     /// [`ClientHandle::waiter`].
     signal: Arc<EventSignal>,
+    time_lossy_receives: AtomicBool,
     closing: AtomicBool,
     migration: Mutex<Option<crate::migration::ConnectionBinding>>,
 }
@@ -60,7 +64,14 @@ struct Shared {
 impl Shared {
     fn emit(&self, ev: ClientEvent) {
         if let Ok(tx) = self.ev_tx.lock() {
-            self.signal.push(|| tx.send((ev, None)).is_ok());
+            self.signal.push(|| {
+                tx.send(Queued {
+                    event: ev,
+                    counted: None,
+                    lossy_received_at: None,
+                })
+                .is_ok()
+            });
         }
     }
 
@@ -70,6 +81,7 @@ impl Shared {
         counter: &Arc<Inbound>,
         cap: usize,
         max_bytes: usize,
+        lossy_received_at: Option<Instant>,
     ) -> bool {
         let len = match &ev {
             ClientEvent::Reliable(b) | ClientEvent::Lossy(b) => b.len(),
@@ -79,7 +91,11 @@ impl Shared {
             return false;
         }
         if let Ok(tx) = self.ev_tx.lock() {
-            let item = (ev, Some((Arc::clone(counter), len)));
+            let item = Queued {
+                event: ev,
+                counted: Some((Arc::clone(counter), len)),
+                lossy_received_at,
+            };
             self.signal.push(|| tx.send(item).is_ok());
         }
         true
@@ -260,6 +276,7 @@ pub(crate) fn spawn(cfg: &NetConfig, id: &Identity, target: Target) -> ClientHan
         link: Mutex::new(None),
         ev_tx: Mutex::new(ev_tx),
         signal: EventSignal::new(),
+        time_lossy_receives: AtomicBool::new(false),
         closing: AtomicBool::new(false),
         migration: Mutex::new(None),
     });
@@ -366,13 +383,33 @@ impl ClientHandle {
     }
 
     pub fn poll(&self) -> Option<ClientEvent> {
+        self.poll_with_receive_time().map(|(event, _)| event)
+    }
+
+    /// Opt in to recording a local monotonic timestamp when Fray reads each
+    /// lossy message from QUIC. Call when you get the handle to include the
+    /// first messages. Events already queued keep their original timing.
+    pub fn enable_lossy_receive_timing(&self) {
+        self.shared
+            .time_lossy_receives
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Poll the same queue as [`Self::poll`], returning the optional local
+    /// timestamp taken just after reading a lossy message from QUIC, before
+    /// it was queued for the game. The read occurs after any time the
+    /// datagram spent waiting within QUIC or for the transport task to run.
+    ///
+    /// The timestamp is absent for other events and when
+    /// [`Self::enable_lossy_receive_timing`] has yet to take effect.
+    pub fn poll_with_receive_time(&self) -> Option<(ClientEvent, Option<Instant>)> {
         let receiver = self.events.lock().ok()?;
-        let (ev, counter) = self.shared.signal.pop(|| receiver.try_recv().ok())?;
+        let queued = self.shared.signal.pop(|| receiver.try_recv().ok())?;
         drop(receiver);
-        if let Some((c, len)) = counter {
+        if let Some((c, len)) = queued.counted {
             c.release(len);
         }
-        Some(ev)
+        Some((queued.event, queued.lossy_received_at))
     }
 
     pub fn send_reliable(&self, bytes: Bytes) {
@@ -829,14 +866,20 @@ async fn run(
                 &reliable_q,
                 inbound.messages,
                 inbound.bytes,
+                None,
             )
         },
         move |b| {
+            let received_at = s2
+                .time_lossy_receives
+                .load(Ordering::Relaxed)
+                .then(Instant::now);
             if !s2.emit_counted(
                 ClientEvent::Lossy(b),
                 &lossy_q,
                 MAX_QUEUED_LOSSY,
                 usize::MAX,
+                received_at,
             ) {
                 counters.inbound_dropped.fetch_add(1, Ordering::Relaxed);
             }
