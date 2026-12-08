@@ -95,7 +95,7 @@ Import it as `fray_net`. Pin a revision rather than a branch, so an update is a 
 
 Fray's API is synchronous and does not wait on the network. The only calls that block are shutting a handle down and dropping one, covered below, and the event waiter, which a loop with no display to pace it can use in place of sleeping (see [Waiting for an event](#waiting-for-an-event)). Work that takes time happens on a runtime inside the crate and comes back as events from `poll`. Your game never starts that runtime, never enters it and never awaits anything from Fray.
 
-Each `poll()` on a Fray handle returns one event, so a frame drains the handle with `while let Some(event) = handle.poll()`. The starter's `HostSession::poll` and `ClientSession::poll` do this, and return the game's own notes. The shape of a host is a loop that polls, reacts, and sleeps for the rest of the frame. This is the example at the top of [`examples/starter/src/lib.rs`](../examples/starter/src/lib.rs); `cargo test -p fray-starter --doc` compiles it.
+Each `poll()` on a Fray handle returns one event, so a frame drains the handle with `while let Some(event) = handle.poll()`. The starter's `HostSession::poll` and `ClientSession::poll` do this, and return the game's own notes. The host loop polls, reacts, then waits for the next event or scheduled update. This example is at the top of [`examples/starter/src/lib.rs`](../examples/starter/src/lib.rs). `cargo test -p fray-starter --doc` compiles it.
 
 ```rust
 use std::time::{Duration, Instant};
@@ -111,6 +111,8 @@ fn main() {
         max_players: 4,
     };
     let mut session = HostSession::new(fray_net::host(&config, &identity, room));
+    let waiter = session.handle().waiter();
+    let state_period = Duration::from_millis(50);
     let mut next_state = Instant::now();
     loop {
         let now = Instant::now();
@@ -128,9 +130,12 @@ fn main() {
         }
         if now >= next_state {
             session.broadcast_state();
-            next_state = now + Duration::from_millis(50);
+            next_state += state_period;
+            if next_state <= now {
+                next_state = now + state_period;
+            }
         }
-        std::thread::sleep(Duration::from_millis(16));
+        waiter.wait(next_state.saturating_duration_since(Instant::now()));
     }
 }
 ```
@@ -141,14 +146,11 @@ A game paced by its display keeps this shape: it polls once a frame and does not
 
 A dedicated host, a headless client or a game's own network thread has no display to pace it, and a loop that sleeps adds up to a whole sleep to every message it handles. Such a loop can wait instead. `HostHandle::waiter()` and `ClientHandle::waiter()` return an `EventWaiter`, and `wait(timeout)` blocks the calling thread until an event is ready for `poll` or `timeout` passes.
 
-The loop keeps its shape: drain `poll`, tick when a tick is due, send, then wait where it would have slept. The starter's host (in [`examples/starter/src/main.rs`](../examples/starter/src/main.rs)) takes `let waiter = session.handle().waiter();` before its loop and ends each pass with:
+Drain `poll`, send updates when due, then wait only until the earliest local deadline. Advance the next send from its previous deadline to preserve the update cadence through small scheduling delays. If a full interval has already passed, send one current update and resume from there. The starter host also has a status report and an optional stop time. [Starter CLI](../examples/starter/src/main.rs)
 
 ```rust
-if o.dedicated {
-    waiter.wait(FRAME);
-} else {
-    std::thread::sleep(FRAME);
-}
+        let wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        waiter.wait(wake_at.saturating_duration_since(Instant::now()));
 ```
 
 `wait` returns true when an event is ready, and returns at once while one is. It may return true and `poll` then return nothing (an event from a peer that has since been replaced is dropped by `poll`), so always drain with `poll`. When the handle is shut down or dropped, or its room or connection ends, a waiting thread wakes and every later call returns true at once, as a closed socket reads as ready, so stop the loop there (on `HostEvent::Failed`, `ClientEvent::Disconnected` or `ClientEvent::Failed`, or `EventWaiter::is_closed`), or it will spin. Once the waiter reads closed (`EventWaiter::is_closed`), the handle's final event is already queued: poll until `poll` returns nothing, then leave. A loop that watches `HostHandle::is_closed` instead stops on the `Failed` event or on `closed_by_listener()`, because the handle can read closed a moment before that event is queued. A virtual-link host reports its end by its `Failed` event only, so stop its loop on that event, not on `HostHandle::is_closed`. The waiter can be cloned and moved to another thread, and a thread that holds only the waiter asks `EventWaiter::is_closed` to tell the end from an event. A waiter belongs to one handle: after a reconnect or a host takeover, take a new one from the new handle. Try it with `fray-starter host --dedicated`.
