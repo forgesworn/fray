@@ -52,6 +52,7 @@ alongside each report.
 | `link` | The last link counters for QUIC packets and Fray datagrams, plus the largest sampled lossy send queue. The whole object is `null` if the client saw no link. |
 | `states_received`, `state_ticks_skipped` | Accepted newer states and tick gaps between the first and last accepted states. A late or discarded update can produce a gap. |
 | `max_state_gap_ms`, `time_since_last_state_ms` | The longest gap between accepted states and the time from the last state to the end of the test. These are measured by the client's poll loop. |
+| `worst_state_gap` | The two tick numbers, the number of skipped ticks and the longest client poll interval during that gap. This is `null` until two states arrive. |
 
 The report uses `schema_version: 1`. Failure statuses are `setup_failed`
 for an error before lookup or connection, `discovery_failed` when lookup
@@ -61,6 +62,52 @@ expires without both a submitted position and an accepted state, and
 `disconnected` when the session ends early. Use stderr and `last_join_stage`
 for details. The option also works with LAN, direct address and room-code
 joins.
+
+### Locate a stall in state updates
+
+Start a fresh host for the test and add `--state-trace host-states.json`. Use a
+time limit or `--until-empty` so the host writes its trace when it exits.
+
+```sh
+cargo run --locked -p fray-starter -- host --dedicated \
+  --public-relay wss://node.example.org/fray/relay \
+  --seconds 120 --until-empty --state-trace host-states.json
+```
+
+Use the [JSON match command](#record-a-field-test) for the client. Keep both
+files from the same room and run. The host trace records the first 12,000
+snapshots, about ten minutes at the starter's 20 Hz rate. Each entry in
+`states` is `[tick, elapsed_us]` with the host's elapsed time at handoff to
+Fray. `samples_omitted` counts later entries. The trace contains only ticks
+and timings. Choose a fresh output path for each run.
+
+Compare the total span and the longest interval between sends on the host
+with the reported client gap. Each duration uses its own local clock.
+
+```sh
+jq -e --slurpfile match match.json '
+  ($match[0].worst_state_gap // error("no complete client state gap")) as $gap |
+  .states as $states |
+  ($states | map(.[0]) | index($gap.from_tick) // error("first tick missing")) as $first |
+  ($states | map(.[0]) | index($gap.to_tick) // error("last tick missing")) as $last |
+  if $last <= $first then error("ticks out of order") else
+  {
+    host_span_ms: (($states[$last][1] - $states[$first][1]) / 1000),
+    max_host_tick_gap_ms: ([range($first + 1; $last + 1) |
+      ($states[.][1] - $states[. - 1][1])] | max / 1000),
+    client_gap_ms: $match[0].max_state_gap_ms,
+    max_client_poll_gap_ms: $gap.max_client_poll_gap_ms,
+    skipped_ticks: $gap.skipped_ticks
+  }
+  end
+' host-states.json
+```
+
+A long interval between adjacent host ticks points to host scheduling. A long
+client poll interval shows that the application went without polling. If the
+host sends regularly and the client keeps polling, compare skipped ticks and
+link counters to investigate delivery. The host trace measures the game's
+handoff to Fray. The match report measures when the client accepts the state.
 
 ## Add discovery to a game
 

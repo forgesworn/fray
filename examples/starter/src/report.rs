@@ -1,11 +1,50 @@
-//! Client-side measurements for a single starter match.
+//! Local measurements for a single starter match.
 
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
 use std::time::{Duration, Instant};
 
 use fray_net::{JoinStage, LinkStats, UdpAddressFamily, NET_PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
 pub const RTT_SAMPLE_EVERY: Duration = Duration::from_millis(250);
+const HOST_TRACE_LIMIT: usize = 12_000;
+
+pub struct HostStateTrace {
+    file: File,
+    samples: Vec<(u16, u128)>,
+    omitted: usize,
+}
+
+impl HostStateTrace {
+    pub fn open(path: &Path) -> io::Result<Self> {
+        Ok(Self {
+            file: File::create_new(path)?,
+            samples: Vec::with_capacity(HOST_TRACE_LIMIT),
+            omitted: 0,
+        })
+    }
+
+    pub fn record(&mut self, tick: u16, elapsed: Duration) {
+        if self.samples.len() < HOST_TRACE_LIMIT {
+            self.samples.push((tick, elapsed.as_micros()));
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    pub fn finish(self) -> io::Result<()> {
+        let value = json!({
+            "schema_version": 1,
+            "samples_omitted": self.omitted,
+            "states": self.samples,
+        });
+        let mut writer = BufWriter::new(self.file);
+        writeln!(writer, "{value}")?;
+        writer.flush()
+    }
+}
 
 #[derive(Clone, Copy)]
 pub enum Outcome {
@@ -13,6 +52,14 @@ pub enum Outcome {
     Disconnected,
     JoinTimedOut,
     NoGameplay,
+}
+
+struct StateGap {
+    elapsed: Duration,
+    from_tick: u16,
+    to_tick: u16,
+    skipped_ticks: u16,
+    max_client_poll_gap: Duration,
 }
 
 #[derive(Default)]
@@ -29,7 +76,9 @@ pub struct MatchReport {
     pub last_link: Option<LinkStats>,
     first_state: Option<Instant>,
     last_state: Option<(Instant, u16)>,
-    max_state_gap: Option<Duration>,
+    worst_state_gap: Option<StateGap>,
+    last_poll: Option<Instant>,
+    max_poll_gap_since_state: Duration,
     state_ticks_skipped: u64,
     rtt: Vec<u32>,
     next_rtt: Option<Instant>,
@@ -37,6 +86,12 @@ pub struct MatchReport {
 }
 
 impl MatchReport {
+    pub fn polled(&mut self, now: Instant) {
+        if let Some(last_poll) = self.last_poll.replace(now) {
+            self.max_poll_gap_since_state = self.max_poll_gap_since_state.max(now - last_poll);
+        }
+    }
+
     pub fn sample_link(&mut self, link: Option<LinkStats>, now: Instant, collect: bool) {
         let Some(link) = link else { return };
         self.last_link = Some(link);
@@ -55,11 +110,25 @@ impl MatchReport {
         self.states_received += 1;
         self.first_state.get_or_insert(now);
         if let Some((previous, previous_tick)) = self.last_state {
-            let gap = now.duration_since(previous);
-            self.max_state_gap = Some(self.max_state_gap.unwrap_or_default().max(gap));
-            self.state_ticks_skipped += u64::from(tick.wrapping_sub(previous_tick) - 1);
+            let elapsed = now - previous;
+            let skipped_ticks = tick.wrapping_sub(previous_tick) - 1;
+            self.state_ticks_skipped += u64::from(skipped_ticks);
+            if self
+                .worst_state_gap
+                .as_ref()
+                .is_none_or(|gap| elapsed > gap.elapsed)
+            {
+                self.worst_state_gap = Some(StateGap {
+                    elapsed,
+                    from_tick: previous_tick,
+                    to_tick: tick,
+                    skipped_ticks,
+                    max_client_poll_gap: self.max_poll_gap_since_state,
+                });
+            }
         }
         self.last_state = Some((now, tick));
+        self.max_poll_gap_since_state = Duration::ZERO;
     }
 
     pub fn at_deadline(&self) -> Outcome {
@@ -136,7 +205,13 @@ impl MatchReport {
             "positions_submitted": self.positions_submitted,
             "states_received": self.states_received,
             "state_ticks_skipped": self.state_ticks_skipped,
-            "max_state_gap_ms": self.max_state_gap.map(|gap| gap.as_millis()),
+            "max_state_gap_ms": self.worst_state_gap.as_ref().map(|gap| gap.elapsed.as_millis()),
+            "worst_state_gap": self.worst_state_gap.as_ref().map(|gap| json!({
+                "from_tick": gap.from_tick,
+                "to_tick": gap.to_tick,
+                "skipped_ticks": gap.skipped_ticks,
+                "max_client_poll_gap_ms": gap.max_client_poll_gap.as_millis(),
+            })),
             "time_since_last_state_ms": self.last_state.map(|(last, _)| {
                 ended.duration_since(last).as_millis()
             }),
@@ -173,14 +248,31 @@ mod tests {
             match_ended: Some(start + Duration::from_millis(400)),
             ..MatchReport::default()
         };
+        report.polled(start);
         report.state(start, u16::MAX - 1);
-        report.state(start + Duration::from_millis(120), 0);
-        report.state(start + Duration::from_millis(180), 1);
+        report.polled(start + Duration::from_millis(30));
+        let resumed = start + Duration::from_millis(120);
+        report.polled(resumed);
+        report.state(resumed, 0);
+        // A later gap that is shorter still must leave the first gap's
+        // endpoints and polling interval intact.
+        let next = start + Duration::from_millis(225);
+        report.polled(next);
+        report.state(next, 1);
 
         let json = report.json("direct", 1, &Ok(Outcome::Disconnected), Instant::now());
         assert_eq!(json["states_received"], 3);
         assert_eq!(json["state_ticks_skipped"], 1);
         assert_eq!(json["max_state_gap_ms"], 120);
-        assert_eq!(json["time_since_last_state_ms"], 220);
+        assert_eq!(
+            json["worst_state_gap"],
+            json!({
+                "from_tick": u16::MAX - 1,
+                "to_tick": 0,
+                "skipped_ticks": 1,
+                "max_client_poll_gap_ms": 90,
+            })
+        );
+        assert_eq!(json["time_since_last_state_ms"], 175);
     }
 }

@@ -201,6 +201,9 @@ fn cli_reports_a_match_over_quic() {
     assert!(report["join_ms"].is_u64());
     assert!(report["first_state_ms"].is_u64());
     assert!(report["states_received"].as_u64().unwrap() > 0);
+    assert!(report["worst_state_gap"]["from_tick"].is_u64());
+    assert!(report["worst_state_gap"]["to_tick"].is_u64());
+    assert!(report["worst_state_gap"]["max_client_poll_gap_ms"].is_u64());
     assert!(report["link"]["lossy_sent"].as_u64().unwrap() > 0);
     assert!(report["rtt_us"]["samples"].as_u64().unwrap() > 0);
     let stdout = String::from_utf8_lossy(&output.stdout);
@@ -231,6 +234,7 @@ fn cli_reports_when_no_public_room_is_found() {
     assert!(report["discovery_ms"].is_u64());
     assert!(report["join_ms"].is_null());
     assert!(report["link"].is_null());
+    assert!(report["worst_state_gap"].is_null());
     assert_eq!(report["rtt_us"]["samples"], 0);
     assert!(report["rtt_us"]["p99"].is_null());
 }

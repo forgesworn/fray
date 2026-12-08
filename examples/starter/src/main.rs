@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 
 use fray_net::{discovery, ClientHandle, Identity, LanRoom, NetConfig, RoomInfo, UdpAddressFamily};
 use fray_starter::{ClientNote, ClientSession, HostNote, HostSession, APP_TAG};
-use report::{MatchReport, Outcome};
+use report::{HostStateTrace, MatchReport, Outcome};
 
 const USAGE: &str = "\
 fray-starter: a tiny game that shows how to use Fray.
@@ -38,6 +38,7 @@ HOST OPTIONS
   --max-players N    Seats (2 to 8, default 4); the host's own seat counts unless --dedicated
   --dedicated        The host has no player of its own (all seats are for remote players)
   --until-empty      Stop once a player has joined and then everyone has left
+  --state-trace FILE Write snapshot ticks and send timing to a new JSON file on exit
 
 JOIN OPTIONS
   --addr HOST:PORT   Join a host directly, with --token (skips LAN discovery)
@@ -59,6 +60,7 @@ struct Options {
     max_players: Option<u8>,
     dedicated: bool,
     until_empty: bool,
+    state_trace: Option<PathBuf>,
     addr: Option<String>,
     token: Option<String>,
     room_code: Option<String>,
@@ -80,6 +82,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--max-players" => o.max_players = Some(number(&flag, &value("a number")?)?),
             "--dedicated" => o.dedicated = true,
             "--until-empty" => o.until_empty = true,
+            "--state-trace" => o.state_trace = Some(value("a trace file path")?.into()),
             "--addr" => o.addr = Some(value("HOST:PORT")?),
             "--token" => o.token = Some(value("the token")?),
             "--room-code" => o.room_code = Some(value("the code")?),
@@ -115,6 +118,10 @@ fn main() -> ExitCode {
         && (command.as_deref() != Some("join") || options.seconds.unwrap_or(0) == 0)
     {
         eprintln!("--report-json requires join with a positive --seconds value");
+        return ExitCode::from(2);
+    }
+    if options.state_trace.is_some() && command.as_deref() != Some("host") {
+        eprintln!("--state-trace requires host");
         return ExitCode::from(2);
     }
     let result = match command.as_deref() {
@@ -186,12 +193,18 @@ fn run_host(o: &Options) -> Result<(), String> {
             "Room-code lookups go through public Nostr relays, which can see them and your IP address."
         );
     }
-    let mut session = HostSession::new(fray_net::host(&config, &identity, room));
     let scope = o
         .public_discovery
         .as_ref()
         .map(|_| starter_scope(&config))
         .transpose()?;
+    let mut trace = o
+        .state_trace
+        .as_deref()
+        .map(HostStateTrace::open)
+        .transpose()
+        .map_err(|e| format!("Could not open host state trace: {e}"))?;
+    let mut session = HostSession::new(fray_net::host(&config, &identity, room));
     let end = o.seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let started = Instant::now();
     let mut next_state = started;
@@ -200,15 +213,17 @@ fn run_host(o: &Options) -> Result<(), String> {
     // The CLI has no display to pace it. Poll as soon as an event arrives
     // or a local deadline comes due.
     let waiter = session.handle().waiter();
-    let result = loop {
+    let result = 'hosting: loop {
         let now = Instant::now();
         let mut failed = None;
         for note in session.poll(now) {
             match note {
                 HostNote::Ready { code } => {
                     if let Some(scope) = &scope {
-                        let opening = session.handle().enable_public_discovery(scope.clone())?;
-                        println!("Discoverable room: {}", opening.room_key);
+                        match session.handle().enable_public_discovery(scope.clone()) {
+                            Ok(opening) => println!("Discoverable room: {}", opening.room_key),
+                            Err(error) => break 'hosting Err(error),
+                        }
                     } else {
                         announce(&session, &code);
                     }
@@ -237,6 +252,9 @@ fn run_host(o: &Options) -> Result<(), String> {
         }
         if now >= next_state {
             session.broadcast_state();
+            if let Some(trace) = &mut trace {
+                trace.record(session.state_tick(), started.elapsed());
+            }
             next_state = next_deadline(next_state, now, STATE_EVERY);
         }
         if now >= next_report {
@@ -257,7 +275,12 @@ fn run_host(o: &Options) -> Result<(), String> {
         waiter.wait(wake_at.saturating_duration_since(Instant::now()));
     };
     session.shutdown();
-    result
+    let written = trace
+        .map(HostStateTrace::finish)
+        .transpose()
+        .map(|_| ())
+        .map_err(|e| format!("Could not write host state trace: {e}"));
+    result.and(written)
 }
 
 fn announce(session: &HostSession, code: &str) {
@@ -391,6 +414,7 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
     let result = 'frames: loop {
         let now = Instant::now();
         report.sample_link(session.link_stats(), now, o.report_json);
+        report.polled(now);
         for note in session.poll() {
             match note {
                 ClientNote::Joining(stage) => {
