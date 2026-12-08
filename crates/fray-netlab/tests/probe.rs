@@ -3,6 +3,7 @@
 
 use std::sync::{Mutex, MutexGuard};
 
+use fray_net::UdpAddressFamily;
 use fray_netlab::probe::{self, LoopMode, ProbeConfig, Report};
 use fray_netlab::shaper::{DirProfile, Profile};
 
@@ -146,6 +147,26 @@ fn rooms_on_one_listener_all_deliver() {
     assert_eq!(r.clients, 4);
     assert!(r.down.delivered_share > 0.99, "{:?}", r.down);
     assert!(r.up.delivered_share > 0.99, "{:?}", r.up);
+}
+
+#[test]
+fn ipv6_rooms_exchange_datagrams_on_native_ipv6() {
+    let _g = serial();
+    let r = run(&ProbeConfig {
+        address_family: UdpAddressFamily::Ipv6,
+        rooms: 2,
+        clients_per_room: 2,
+        seconds: 1.0,
+        ..ProbeConfig::default()
+    });
+    assert_eq!(r.clients, 4);
+    for links in [&r.host_links, &r.client_links] {
+        assert_eq!(links.len(), r.clients);
+        for link in links {
+            assert_eq!(link.udp_address_family, Some("ipv6"));
+            assert!(link.lossy_sent > 0 && link.lossy_received > 0);
+        }
+    }
 }
 
 /// Both ends wait for an event (timeout 4 ms) in place of sleeping 4 ms: a
