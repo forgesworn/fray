@@ -303,7 +303,7 @@ A game that needs a larger room asks for it: set `NetConfig::max_room_players` (
 - **Joining by room code or invite is rate limited.** A host answers at most 16 new joiners by room code or invite in any 10 seconds and ignores the rest, who fail with `NoAnswer` and must try again. A 128-seat room filled by code takes over a minute. Joins by LAN beacon or address are not limited.
 - **Two network threads.** Every connection in the process shares Fray's two network threads, so the host's processor time grows with the room.
 - **A room on virtual links** (`host_virtual`) holds at most 32 links, so it is clamped to 32 seats whatever `max_room_players` says.
-- **Measured here only.** Rooms above 8, 16 included, have been measured on one machine on loopback (the `capacity` command of `crates/fray-netlab`), not on real links.
+- **Measured capacity.** Netlab's `capacity` command measures larger rooms on loopback. Its 16-seat, 60 Hz WAN workload also passed with a dedicated host on home broadband and clients on cellular IPv4 CGNAT, using a temporary inbound UDP mapping at the host. See the [WAN field results](../crates/fray-netlab/wan-field-results.md) for the workload and path. Native IPv6 field testing is pending.
 
 ### Low latency
 
