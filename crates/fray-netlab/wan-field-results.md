@@ -32,6 +32,20 @@ The [two-seat preflight](README.md#native-ipv6-preflight) checks the path
 before starting the measured arms. The local IPv6 loopback control exercised
 the measurement tool.
 
+A follow-up on the home Mac's active Wi-Fi interface found only a link-local
+IPv6 address and no IPv6 default router on that interface. For the off-site
+client, a Linux x86-64 release build of
+`f96d0bf5116574de20d2a8bd23c5e2d72ad8ebf1` passed the two-seat preflight on
+`::1`. Both seats received 300 snapshots, and the host received 300 inputs
+per seat. Both off-site hosts had global IPv6 routes. The cross-host Fray
+attempts failed to join, and a separate UDP echo test received no datagrams
+in either direction on temporary ports. The residential run remains pending.
+The Linux build used the following command on macOS.
+
+```sh
+cargo zigbuild --locked --release -p fray-netlab --target x86_64-unknown-linux-gnu
+```
+
 ## Commands
 
 Build the host and run the [Netlab host, client and checker commands](README.md#mixed-traffic-across-machines).
@@ -169,15 +183,107 @@ the address family seen by both ends. Use Bash or Zsh from the repository root.
 
 ```sh
 PAIR=3
+FAMILY=ipv4
 EVIDENCE=crates/fray-netlab/evidence/2026-12-09-ipv4.jsonl
 arm_report() {
   jq -c --argjson pair "$PAIR" --arg arm "$1" \
     "select(.pair == \$pair and .arm == \$arm) | $2" "$EVIDENCE"
 }
-jq -ne --arg family ipv4 \
+jq -ne --arg family "$FAMILY" \
   --slurpfile control_host <(arm_report control '.host') \
   --slurpfile control_clients <(arm_report control '.clients[]') \
   --slurpfile bulk_host <(arm_report bulk '.host') \
   --slurpfile bulk_clients <(arm_report bulk '.clients[]') \
   -f .github/scripts/check-fray-wan.jq
 ```
+
+## Tunnelled IPv6 over home broadband
+
+Two pairs passed over WireGuard between a wired ARM64 Linux host on the same
+Virgin Media home broadband and an off-site x86-64 Linux machine with all
+16 client seats. Fray used IPv6 QUIC between the tunnel addresses. The
+router carried WireGuard UDP over its public IPv4 uplink. The tunnel used
+an MTU of 1,420 and a unique local `/128` per peer. On the router, a spare
+UDP port forwarded to the home WireGuard socket with a 600-second lease.
+The home firewall allowed the Fray UDP port only on the tunnel interface
+from the off-site peer's `/128`. The native residential IPv6 run remains
+pending.
+
+The two-seat preflight delivered 300 snapshots to each client and the host
+received 301 and 300 inputs. Tunnel counters advanced in both directions
+during every arm. Three preflight tunnel pings took 48.4–54.5 ms. The
+unpaced IPv4 SSH upload delivered 21,610,496 bytes in 7.014 s (24.65 Mbit/s).
+The separate TCP upload targeted 3.5 Mbit/s for 33 seconds in each arm,
+leaving headroom for gameplay, bulk and encapsulation. The off-site receiver
+counted the bytes and saw the home public IPv4 as the upload source. Home
+monotonic timestamps confirmed the upload covered the gameplay measurement
+in each arm.
+
+| Pair and order | Arm | Snapshot / input delivery | Worst p99 age from echoes | Ordered chunks | Last transfer | TCP upload |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 1, control first | Control | 100% / 100% | 28.9–83.2 ms | 0 | — | 3.493 Mbit/s |
+| 1, control first | Bulk | 99.83% / 100% | 27.2–81.4 ms | 512 | 5.781–5.834 s | 3.486 Mbit/s |
+| 2, bulk first | Control | 100% / 100% | 33.2–83.5 ms | 0 | — | 3.499 Mbit/s |
+| 2, bulk first | Bulk | 100% / 100% | 27.7–81.7 ms | 512 | 5.790–5.843 s | 3.498 Mbit/s |
+
+All four transfers in each bulk arm completed in order. With paired
+monotonic anchors, the possible increase in the worst player's p99 snapshot
+age was −12.145 to +8.319 ms in pair 1 and −11.837 to +8.447 ms in pair 2.
+Both upper bounds were within one 60 Hz tick (16.7 ms).
+
+### Reproduce the tunnelled run
+
+Both Linux builds used `f96d0bf5116574de20d2a8bd23c5e2d72ad8ebf1`. Build
+natively on each machine with the [Netlab commands](README.md#mixed-traffic-across-machines)
+or cross-build from macOS with the following targets.
+
+```sh
+cargo zigbuild --locked --release -p fray-netlab --target aarch64-unknown-linux-gnu
+cargo zigbuild --locked --release -p fray-netlab --target x86_64-unknown-linux-gnu
+```
+
+Create a temporary WireGuard interface on each host. Use a private key file
+readable only by its owner, the other host's public key, and two distinct
+unique local IPv6 addresses. On each host, set `LOCAL_V6` and `PEER_V6` to the
+respective addresses and `WG_PORT` to a spare local UDP port. Forward the
+home WireGuard port on the home router and set `HOME_ENDPOINT` on the off-site
+host to the router's public IPv4 and forwarded port. See the
+[WireGuard quick start](https://www.wireguard.com/quickstart/).
+
+```sh
+sudo ip link add dev "$WG_IF" type wireguard
+sudo wg set "$WG_IF" listen-port "$WG_PORT" private-key "$WG_PRIVATE_KEY_FILE" \
+  peer "$PEER_PUBLIC_KEY" allowed-ips "$PEER_V6/128"
+sudo ip link set dev "$WG_IF" mtu 1420 up
+sudo ip -6 addr add "$LOCAL_V6/128" dev "$WG_IF"
+sudo ip -6 route add "$PEER_V6/128" dev "$WG_IF" src "$LOCAL_V6"
+
+# On the off-site host
+sudo wg set "$WG_IF" peer "$PEER_PUBLIC_KEY" endpoint "$HOME_ENDPOINT" \
+  persistent-keepalive 15
+ip -6 route get "$PEER_V6"
+ping -6 -I "$WG_IF" -c 3 "$PEER_V6"
+sudo wg show "$WG_IF" transfer
+```
+
+On the home host, permit UDP to `NETLAB_PORT` from the remote tunnel
+`/128` on this interface. Ensure the setup permits the preflight ICMPv6 echo
+and its replies. Run the [two-seat checks](README.md#native-ipv6-preflight)
+with the home tunnel address and test port. For the full
+[host and client commands](README.md#mixed-traffic-across-machines), append
+`--clock-group home-linux` to both host arms and `--clock-group offsite-linux`
+to every client process. Use `ADDR="[$HOME_V6]:$NETLAB_PORT"` on the off-site
+host.
+
+For each arm, run the [IPv4 upload command](#commands) from the home host
+with a 33-second duration. To run it from a controller with the SSH
+credentials, add `-o "ProxyCommand=ssh -S none -o BatchMode=yes HOME_HOST -W %h:%p"`
+to its SSH options, replacing `HOME_HOST` with the home host's SSH alias.
+Use an IPv4 destination and confirm the receiver sees the home public IPv4
+in `SSH_CONNECTION`. Run the control first in one pair and bulk first in
+the other. Remove the temporary firewall rule, router forward, WireGuard
+interfaces and peer key files afterwards. The field run verified their removal.
+
+To check the [retained tunnel measurements](evidence/2026-12-09-ipv6-tunnel.jsonl),
+use the checker command above with `PAIR=1` or `PAIR=2`, `FAMILY=ipv6`, and
+`EVIDENCE=crates/fray-netlab/evidence/2026-12-09-ipv6-tunnel.jsonl`.
