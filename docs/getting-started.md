@@ -149,7 +149,12 @@ A dedicated host, a headless client or a game's own network thread has no displa
 Drain `poll`, send updates when due, then wait only until the earliest local deadline. Advance the next send from its previous deadline to preserve the update cadence through small scheduling delays. If a full interval has already passed, send one current update and resume from there. The starter host also has a status report and an optional stop time. [Starter CLI](../examples/starter/src/main.rs)
 
 ```rust
-        let wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        let mut wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        if o.bulk_demo {
+            let now = Instant::now();
+            session.poll_bulk(now);
+            wake_at = wake_at.min(now + Duration::from_millis(4));
+        }
         waiter.wait(wake_at.saturating_duration_since(Instant::now()));
 ```
 
@@ -172,6 +177,9 @@ match event {
     }
     HostEvent::PeerLeft { peer, reason } => {
         self.waiting.remove(&peer);
+        if let Some(bulk) = &mut self.bulk {
+            bulk.peer_left(peer);
+        }
         if let Some(p) = self.players.remove(&peer) {
             notes.push(HostNote::PlayerLeft {
                 player: p.number,
@@ -209,6 +217,20 @@ let note = match event {
     ClientEvent::Failed { stage, reason } => {
         self.finished = true;
         ClientNote::JoinFailed(failure_text(stage, &reason))
+    }
+    ClientEvent::Reliable(bytes) if bytes.first() == Some(&BULK_CHUNK) => {
+        if self.player.is_some()
+            && !self.bulk_demo_complete()
+            && bytes.len() == MAX_RELIABLE_LEN
+            && bytes[1] == self.bulk_received
+            && bytes[2..].iter().all(|byte| *byte == 0)
+        {
+            self.client
+                .send_reliable(Bytes::copy_from_slice(&[BULK_RECEIPT, bytes[1]]));
+            self.bulk_received += 1;
+            continue;
+        }
+        ClientNote::BadMessage("unexpected bulk demo chunk".into())
     }
     ClientEvent::Reliable(bytes) => match Message::decode(&bytes) {
         Ok(Message::Welcome { player }) if self.player.is_none() => {
@@ -317,7 +339,8 @@ stream can delay later reliable messages behind the outstanding chunks.
 
 Try the [Starter](../examples/starter) with `fray-starter host --bulk-demo`
 and a current Starter joiner. The client confirms all 32 chunks while
-continuing to exchange positions and snapshots. See [Netlab](../crates/fray-netlab/README.md#mixed-traffic)
+continuing to exchange positions and snapshots. See
+[Netlab's gameplay and transfer measurements](../crates/fray-netlab/README.md#gameplay-during-a-reliable-transfer)
 for workload comparisons and how to choose a budget.
 
 ### Namespacing with `app_tag`

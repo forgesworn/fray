@@ -198,10 +198,11 @@ One second later the downstream path drops traffic for 150 ms while upstream
 continues. The first recipient's game loop also defers bulk receipts by 250 ms.
 
 Run the release probe on an otherwise idle machine. The following check
-requires 16 connected players with freshness data and all 512 ordered chunks
-delivered to the correct four peers. The worst player's time-weighted p99
-snapshot age with pacing must be within 16,667 µs of the gameplay-only control
-with the same 3,072-byte datagram queue.
+requires 16 connected players with freshness data, at least 98% of the
+planned gameplay sends in each direction in both runs, and all 512 ordered
+chunks delivered to the correct four peers. The worst player's time-weighted
+p99 snapshot age with pacing must be no more than 16,667 µs above the
+gameplay-only control with the same 3,072-byte datagram queue.
 
 ```sh
 jq -e --argjson max_delta_us 16667 -f .github/scripts/check-fray-bulk.jq bulk-10.json
@@ -234,11 +235,34 @@ transfers completed. Client index 0 is `target` and indices 1 onward are in
 `other_clients` in order. `reliable_completion_us` runs from the first
 submission to the last valid chunk reaching the last receiving game loop.
 It is `null` when any intended transfer is incomplete or invalid, or when
-there is no transfer. Linux CI retains the per-client comparison and both
-shared uplink comparisons. It checks that every player sees fresh updates,
-each transfer reaches its recipient in order, and paced submissions meet
-their configured spacing. CI records freshness and completion times without
-shared-runner thresholds.
+there is no transfer. Linux CI retains the per-client comparison, both
+shared uplink comparisons and the room-budget runs on IPv4, IPv6 and the
+interrupted IPv4 path. It checks that every player sees fresh updates, each
+transfer reaches its recipient in order, and paced submissions meet their
+configured spacing. CI records freshness and completion times without
+applying the one-tick threshold to shared runners.
+
+### Measured room budget
+
+The release probe on an Apple M1 Mac mini (macOS 14.6.1, Rust 1.94.1) used
+16 players at 60 Hz, with 1,000-byte snapshots, 100-byte inputs and the
+3,072-byte datagram queues. The budget was 96 KiB/s for the whole room with
+four 128 KiB transfers. Gameplay and traffic shaping ran on the same machine.
+
+| Shaped host uplink | Seed | Worst player p99 with gameplay only | Worst player p99 with bulk | Last transfer complete |
+| --- | ---: | ---: | ---: | ---: |
+| IPv4, 10 Mbit/s | 2 | 50.5 ms | 52.5 ms | 5.90 s |
+| IPv6, 20 Mbit/s | 1 | 55.4 ms | 43.7 ms | 5.82 s |
+| IPv4, 20 → 10 Mbit/s with downstream blackout and a slow recipient | 1 | 313.5 ms | 289.8 ms | 6.07 s |
+
+All 512 ordered chunks arrived in each run above. The interrupted run
+includes the blackout in its freshness window. During periods of high machine
+load, a second interrupted run completed 473 chunks and a second IPv6 run
+completed 284. Both fell below the gameplay send floor. A first IPv4
+10 Mbit/s comparison had a scheduling stall in its control and delivered 94.8%
+of the control snapshots. The figures above describe the measured shaped
+workload. Real links and multiple rooms sharing one uplink need their own
+qualification.
 
 ## Capacity
 

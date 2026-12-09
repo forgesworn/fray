@@ -18,6 +18,11 @@ if .bulk_bytes_per_second == null or
     [.transfers[].client_index] != [0, 1, 2, 3] or
     any(.transfers[]; .chunks_received != 128 or .invalid_chunks != 0))
 then error("incomplete room or incorrect ordered transfers")
+elif $max_delta_us != null and
+     any($control, $budgeted;
+         (.clients * .seconds * 0.98) as $minimum |
+         .down.sent < ($minimum * .down_hz) or .up.sent < ($minimum * .up_hz))
+then error("control or treatment sent fewer than 98% of the planned gameplay updates")
 else
   .bulk_bytes_per_second as $rate |
   if $budgeted.mixed.reliable_min_submission_gap_us < (1024000000 / $rate | floor)
