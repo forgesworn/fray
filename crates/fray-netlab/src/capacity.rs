@@ -372,6 +372,7 @@ fn run_row(
         sample_age: false,
         stats_every_us: cfg.link_stats_every_ms * 1000,
         mixed: None,
+        delivery_window: None,
     };
     let usage = measure_window(base, timing.stop_us);
     thread::sleep(base.saturating_duration_since(Instant::now()));
@@ -504,6 +505,7 @@ pub fn host_child(args: &HostArgs) -> Result<(), String> {
         sample_age: false,
         stats_every_us: args.link_stats_every_ms * 1000,
         mixed: None,
+        delivery_window: None,
     };
     let usage = measure_window(base, timing.stop_us);
     thread::sleep(base.saturating_duration_since(Instant::now()));

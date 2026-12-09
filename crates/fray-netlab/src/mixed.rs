@@ -197,7 +197,7 @@ pub(crate) struct TransferSend {
     pub(crate) submitted: usize,
     pub(crate) first_us: Option<u64>,
     last_us: Option<u64>,
-    min_gap_us: Option<u64>,
+    pub(crate) min_gap_us: Option<u64>,
 }
 
 impl TransferSend {

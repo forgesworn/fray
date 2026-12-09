@@ -112,15 +112,24 @@ fn room_budget_delivers_every_chunk_with_receipts() {
 
 #[test]
 fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
+    let bulk_rate = NonZeroU64::new(96 * 1024);
+    let clock_group = cfg!(any(
+        target_os = "android",
+        target_os = "linux",
+        target_os = "macos"
+    ))
+    .then_some("local-device");
     let (ready, dial) = mpsc::channel();
     let host = thread::spawn(move || {
         probe::wan_host(
             &probe::WanHostConfig {
                 port: 0,
                 clients: 2,
-                transfer_clients: 2,
-                pace_kib: NonZeroU64::new(48),
+                transfer_clients: 1,
+                pace_kib: None,
+                bulk_rate,
                 seconds: 5.0,
+                clock_group: clock_group.map(str::to_owned),
             },
             |port, token| {
                 ready
@@ -137,24 +146,47 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
     let clients: Vec<_> = (0..2)
         .map(|_| {
             let dial = dial.clone();
-            thread::spawn(move || probe::wan_probe(&dial, 5.0).unwrap())
+            thread::spawn(move || probe::wan_probe(&dial, 5.0, bulk_rate, clock_group).unwrap())
         })
         .collect();
-    for client in clients {
-        let result = client.join().unwrap();
+    let clients: Vec<_> = clients.into_iter().map(|c| c.join().unwrap()).collect();
+    let host = host.join().unwrap();
+    assert_eq!(host.clients, 2);
+    assert_eq!(host.joined_seats, 2);
+    assert_eq!(host.offered_updates_per_seat, 300);
+    assert_eq!(host.bulk_bytes_per_second, bulk_rate);
+    assert_eq!(host.reliable_chunks_submitted, 128);
+    assert!(host.transfer_start_host_us.is_some_and(|t| t >= 2_000_000));
+    assert!(host.reliable_min_submission_gap_us.unwrap() >= 10_416);
+    assert_eq!(host.clock_anchor.is_some(), clock_group.is_some());
+    for (index, seat) in host.seats.iter().enumerate() {
+        let result = clients
+            .iter()
+            .find(|c| c.client_id == seat.client_id)
+            .unwrap();
         assert!(!result.disconnected);
-        assert_eq!(result.reliable_chunks_received, 128);
+        assert!(!seat.left_during_window);
+        assert_eq!(seat.transfer_recipient, index == 0);
+        assert_eq!(
+            result.reliable_chunks_received,
+            if index == 0 { 128 } else { 0 }
+        );
         assert_eq!(result.invalid_reliable_chunks, 0);
-        assert!(result.transfer_complete_client_us.is_some());
-        let bounds = result.freshness.unwrap();
+        assert_eq!(result.transfer_complete_client_us.is_some(), index == 0);
+        assert!((1..=seat.snapshots_sent).contains(&result.snapshots_received_in_window));
+        assert!((1..=result.inputs_sent_in_window).contains(&seat.inputs_received));
+        let bounds = result.freshness.as_ref().unwrap();
         assert!(bounds.age_lower.p99_age_us.unwrap() <= bounds.age_upper.p99_age_us.unwrap());
+        if let (Some(host), Some(client)) = (&host.clock_anchor, &result.clock_anchor) {
+            assert_eq!(host.group, client.group);
+            // On this one machine the two process origins can also be
+            // derived from the echo exchange, whose bounds must overlap.
+            assert!(host.lower_us - client.upper_us <= bounds.clock_offset.upper_us);
+            assert!(host.upper_us - client.lower_us >= bounds.clock_offset.lower_us);
+        }
         assert_eq!(
             bounds.age_lower.fresh_updates,
             bounds.age_upper.fresh_updates
         );
     }
-    let result = host.join().unwrap();
-    assert_eq!(result.clients, 2);
-    assert_eq!(result.chunks_submitted_per_recipient, 128);
-    assert!(result.transfer_start_host_us.is_some());
 }

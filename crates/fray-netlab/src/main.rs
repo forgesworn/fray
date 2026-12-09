@@ -23,8 +23,10 @@
 //! fray-netlab probe --addr HOST:PORT --token HEX [--seconds N] [--up-bytes N]
 //!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
 //! fray-netlab wan-host [--port N] [--clients N] [--seconds N]
-//!                      [--transfer-clients N] [--pace-kib N]
-//! fray-netlab wan-probe --addr HOST:PORT --token HEX [--seconds N]
+//!                      [--transfer-clients N] [--pace-kib N | --bulk-kib N]
+//!                      [--clock-group LABEL]
+//! fray-netlab wan-probe --addr HOST:PORT --token HEX [--seconds N] [--bulk-kib N]
+//!                      [--clock-group LABEL]
 //! fray-netlab shape --addr LOOPBACK:PORT [--profile NAME] [--seed N]
 //!                   [--delay-ms N] [--down-kbit N]
 //!                   [--host-up-kbit N] [--host-up-queue-bytes N]
@@ -78,6 +80,16 @@ impl Args {
         Ok(self.get(name)?.unwrap_or(default))
     }
 
+    fn bulk_rate(&self) -> Result<Option<NonZeroU64>, String> {
+        self.get::<u64>("bulk-kib")?
+            .map(|kib| {
+                kib.checked_mul(1024).and_then(NonZeroU64::new).ok_or(
+                    "--bulk-kib must be a positive rate that fits in bytes per second".into(),
+                )
+            })
+            .transpose()
+    }
+
     fn address_family(&self) -> Result<UdpAddressFamily, String> {
         match self.flags.get("family").map(String::as_str) {
             None | Some("ipv4") => Ok(UdpAddressFamily::Ipv4),
@@ -127,6 +139,11 @@ fn real_main() -> Result<(), String> {
     {
         return Err("--transfer-clients is available on mixed and wan-host".into());
     }
+    if args.flags.contains_key("bulk-kib")
+        && !matches!(args.command.as_str(), "mixed" | "wan-host" | "wan-probe")
+    {
+        return Err("--bulk-kib is available on mixed, wan-host and wan-probe".into());
+    }
     match args.command.as_str() {
         "baseline" => baseline(&args),
         "run" => run(&args),
@@ -137,7 +154,12 @@ fn real_main() -> Result<(), String> {
         "host" => host(&args),
         "probe" => remote_probe(&args),
         "wan-host" => wan_host(&args),
-        "wan-probe" => print_json(&probe::wan_probe(&dial(&args)?, args.or("seconds", 10.0)?)?),
+        "wan-probe" => print_json(&probe::wan_probe(
+            &dial(&args)?,
+            args.or("seconds", 10.0)?,
+            args.bulk_rate()?,
+            args.flags.get("clock-group").map(String::as_str),
+        )?),
         "shape" => shape(&args),
         other => Err(format!("unknown command {other}")),
     }
@@ -220,14 +242,7 @@ fn run(args: &Args) -> Result<(), String> {
 
 fn mixed(args: &Args) -> Result<(), String> {
     let pace = args.get::<NonZeroU64>("pace-kib")?;
-    let bulk_rate = args
-        .get::<u64>("bulk-kib")?
-        .map(|kib| {
-            kib.checked_mul(1024)
-                .and_then(NonZeroU64::new)
-                .ok_or("--bulk-kib must be a positive rate that fits in bytes per second")
-        })
-        .transpose()?;
+    let bulk_rate = args.bulk_rate()?;
     let mut profile = named_profile("wifi")?;
     apply_down_cap(args, &mut profile)?;
     let host_uplink = host_uplink(args)?;
@@ -426,10 +441,12 @@ fn wan_host(args: &Args) -> Result<(), String> {
         clients: args.or("clients", 16)?,
         transfer_clients: args.or("transfer-clients", 0)?,
         pace_kib: args.get("pace-kib")?,
+        bulk_rate: args.bulk_rate()?,
         seconds: args.or("seconds", 10.0)?,
+        clock_group: args.get("clock-group")?,
     };
     print_json(&probe::wan_host(&cfg, |port, token| {
-        println!("{}", json!({"port": port, "token": token}));
+        eprintln!("{}", json!({"port": port, "token": token}));
     })?)
 }
 
