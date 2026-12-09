@@ -17,6 +17,23 @@ env:
   FRAY_RUST_TOOLCHAIN: '1.94.1'
 
 jobs:
+  discovery-go:
+    name: Independent discovery client (Go)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: examples/discovery-go
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: examples/discovery-go/go.mod
+          cache: false
+      - run: go test -mod=readonly ./...
+
   tests:
     name: Tests (${{ matrix.os }})
     strategy:
@@ -100,6 +117,17 @@ jobs:
             jq -e --argjson recipients 4 --argjson pace_us 20834 --argjson host_kbit "$rate" \
               -f .github/scripts/check-netlab-mixed.jq "$report"
           done
+      - name: Measure room-wide pacing on fixed and interrupted uplinks
+        run: |
+          measure_bulk() {
+            report="$REPORT_DIR/bulk-$1.json"
+            shift
+            target/release/fray-netlab mixed --transfer-clients 4 --bulk-kib 96 "$@" > "$report"
+            jq -e --argjson max_delta_us null -f .github/scripts/check-fray-bulk.jq "$report"
+          }
+          measure_bulk ipv4-10 --host-up-kbit 10000
+          measure_bulk ipv6-20 --host-up-kbit 20000 --family ipv6
+          measure_bulk ipv4-step --host-up-kbit 20000 --step-down-kbit 10000
       - name: Retain netlab reports
         if: ${{ !cancelled() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

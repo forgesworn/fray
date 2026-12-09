@@ -168,6 +168,9 @@ cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 32
 cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 48 --family ipv6 --seed 2
 cargo run -p fray-netlab --release -- mixed --host-up-kbit 10000 --transfer-clients 4 --pace-kib 48
 cargo run -p fray-netlab --release -- mixed --host-up-kbit 20000 --transfer-clients 4 --pace-kib 48
+target/release/fray-netlab mixed --host-up-kbit 10000 --transfer-clients 4 --bulk-kib 96 > bulk-10.json
+target/release/fray-netlab mixed --host-up-kbit 20000 --family ipv6 --transfer-clients 4 --bulk-kib 96 > bulk-20.json
+target/release/fray-netlab mixed --host-up-kbit 20000 --step-down-kbit 10000 --transfer-clients 4 --bulk-kib 96 > bulk-step.json
 ```
 
 `mixed` runs one room of 16 players at 60 Hz on the Wi-Fi profile for 12 seconds
@@ -185,6 +188,24 @@ pass, spacing submissions at least `ceil(1000000 / N)` microseconds apart.
 A late pass can delay the transfer further. Recipients join in order to pair
 their shaper flows across scenarios. Use the same seed for paired comparisons
 and repeat across seeds.
+
+`--bulk-kib N` adds the library's opt-in `BulkSender` at `N` KiB/s total
+for the room. Netlab lets each recipient hold up to 8 KiB of unacknowledged
+chunks and sends a reliable receipt after validating each chunk. With
+`--step-down-kbit N`, both the control and treatment start at the specified
+host uplink rate and fall to `N` kbit/s at the planned transfer start.
+One second later the downstream path drops traffic for 150 ms while upstream
+continues. The first recipient's game loop also defers bulk receipts by 250 ms.
+
+Run the release probe on an otherwise idle machine. The following check
+requires 16 connected players with freshness data and all 512 ordered chunks
+delivered to the correct four peers. The worst player's time-weighted p99
+snapshot age with pacing must be within 16,667 µs of the gameplay-only control
+with the same 3,072-byte datagram queue.
+
+```sh
+jq -e --argjson max_delta_us 16667 -f .github/scripts/check-fray-bulk.jq bulk-10.json
+```
 
 `--host-up-kbit N` caps the combined traffic leaving the host. Every player's
 packets enter one FIFO before crossing their individual paths. You can apply

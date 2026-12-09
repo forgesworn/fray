@@ -291,6 +291,35 @@ For state that only matters when fresh, such as snapshots, set `NetConfig::lossy
 
 To see what a link is doing, call `HostHandle::link_stats(peer)` or `ClientHandle::link_stats()`. It returns a `LinkStats`: round trip in microseconds, congestion window, packets sent and lost, packet size, how full the send queue is, and counts of the lossy sends that overflowed the queue, were refused, or were dropped on arrival over the inbound cap. Packet loss is counted for what this end sent. Loss on the way in is yours to work out from your own sequence numbers. The starter's `join` prints one line of it when it leaves.
 
+### Pace reliable bulk transfers
+
+Optional transfers such as assets or full resyncs can compete with game
+updates on a shared uplink. Use one [`BulkSender`](../crates/decented-net/src/bulk.rs)
+per hosted room. Choose an aggregate payload rate, a bound on unsent room
+bytes and a per-peer window of sent bytes awaiting a receipt. Allow room
+for gameplay, QUIC overhead and other traffic when setting the rate. Rooms
+on the same physical uplink need budgets that fit the connection together.
+
+Split the transfer into numbered reliable chunks no larger than 1 KiB.
+`queue` accepts a chunk or reports backpressure. Keep ownership of work you
+plan to retry. Send gameplay and time-sensitive messages as usual, then
+call `BulkSender::poll` with the current `Instant`. A call hands over at
+most one eligible chunk, rotating between peers. Poll at least as often as
+the desired chunk interval allows, or accept a lower effective rate.
+
+When the remote game has accepted a chunk, send a receipt with its transfer
+ID and sequence number. Have the sender validate that receipt and call
+`acknowledge` once with the newly accepted payload length, including the
+game's framing bytes. A stalled peer stops receiving bulk when its window
+fills. Call `peer_left` on disconnect to release that peer's pending work.
+Chunks already submitted share the ordinary ordered stream. A loss on the
+stream can delay later reliable messages behind the outstanding chunks.
+
+Try the [Starter](../examples/starter) with `fray-starter host --bulk-demo`
+and a current Starter joiner. The client confirms all 32 chunks while
+continuing to exchange positions and snapshots. See [Netlab](../crates/fray-netlab/README.md#mixed-traffic)
+for workload comparisons and how to choose a budget.
+
 ### Namespacing with `app_tag`
 
 `NetConfig::new(data_dir, app_tag)` takes your game's id. It namespaces room codes, the QUIC protocol name and the LAN beacon, so two apps built on Fray never find each other's rooms. There is no default. Choose a tag unique to your game, and change it when your own protocol changes in a way old builds cannot read. The starter uses `"fray-starter"`.

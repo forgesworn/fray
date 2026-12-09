@@ -11,7 +11,7 @@
 //! In remote mode ([`remote_host`], [`remote_probe`]) there is no shared clock:
 //! only round trip by echo, delay variation and delivered share are reported.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::net::{Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ use fray_net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::mixed::{ClientTrace, Freshness, MixedReport, MixedWindow, TransferSend};
+use crate::mixed::{BulkTransfer, ClientTrace, Freshness, MixedReport, MixedWindow, TransferSend};
 use crate::shaper::{HostUplink, Profile, Rng, Shaper, ShaperStats};
 
 /// The app tag of every room the probe opens.
@@ -103,6 +103,9 @@ pub struct ProbeConfig {
     pub profile: Profile,
     /// Optional host upload cap across every client and room.
     pub host_uplink: Option<HostUplink>,
+    /// In a mixed test, step to this rate at transfer start, interrupt the
+    /// downlink for 150 ms one second later, and delay the first peer's receipts.
+    pub mixed_uplink_step: Option<NonZeroU64>,
     /// Number of recipients in mixed probes.
     pub transfer_clients: NonZeroUsize,
     pub seed: u64,
@@ -132,6 +135,7 @@ impl Default for ProbeConfig {
             loop_mode: LoopMode::Sleep(4),
             profile: Profile::CLEAN,
             host_uplink: None,
+            mixed_uplink_step: None,
             transfer_clients: NonZeroUsize::MIN,
             seed: 1,
             lossy_send_queue_bytes: None,
@@ -585,6 +589,7 @@ pub(crate) fn client_loop(
     let mut disconnected = false;
     let mut watch = LinkWatch::default();
     let mut trace = t.mixed.map(|_| ClientTrace::default());
+    let mut delayed_receipts = VecDeque::new();
     let waiter = handle.waiter();
     loop {
         let now = t.clock.now_us();
@@ -604,7 +609,15 @@ pub(crate) fn client_loop(
                 }
                 ClientEvent::Reliable(bytes) => {
                     if let (Some(window), Some(trace)) = (t.mixed, trace.as_mut()) {
-                        trace.reliable(&bytes, window.chunks, t.clock.now_us());
+                        let valid = trace.reliable(&bytes, window.chunks, t.clock.now_us());
+                        if window.bulk_rate.is_some() && valid {
+                            let receipt = bytes.slice(..4);
+                            if window.slow_receipts {
+                                delayed_receipts.push_back((t.clock.now_us() + 250_000, receipt));
+                            } else {
+                                handle.send_reliable(receipt);
+                            }
+                        }
                     }
                 }
                 ClientEvent::Disconnected { .. } | ClientEvent::Failed { .. } => {
@@ -614,6 +627,9 @@ pub(crate) fn client_loop(
             }
         }
         let now = t.clock.now_us();
+        while delayed_receipts.front().is_some_and(|(due, _)| now >= *due) {
+            handle.send_reliable(delayed_receipts.pop_front().unwrap().1);
+        }
         if now <= t.send_end_us {
             if t.sample_age {
                 recv.sample_age(now);
@@ -683,6 +699,12 @@ pub(crate) fn host_passes(
         .collect();
     let waiter = host.waiter();
     let mut transfer = TransferSend::default();
+    let mut bulk = t.mixed.and_then(|window| {
+        window
+            .bulk_rate
+            .map(|rate| BulkTransfer::new(host, window, rate))
+    });
+    let mut bulk_started = false;
     loop {
         let now = t.clock.now_us();
         if now >= t.stop_us {
@@ -697,6 +719,14 @@ pub(crate) fn host_passes(
                     if let Some((p, _)) = peers.get_mut(&peer) {
                         p.gone = true;
                     }
+                    if let Some(bulk) = &mut bulk {
+                        bulk.peer_left(peer);
+                    }
+                }
+                HostEvent::Reliable { peer, bytes } => {
+                    if let Some(bulk) = &mut bulk {
+                        bulk.receipt(peer, &bytes);
+                    }
                 }
                 HostEvent::Lossy { peer, bytes } => {
                     if let (Some((p, _)), Some(h)) = (peers.get_mut(&peer), Header::decode(&bytes))
@@ -709,7 +739,7 @@ pub(crate) fn host_passes(
         }
         let now = t.clock.now_us();
         if now <= t.send_end_us {
-            if let Some(window) = t.mixed {
+            if let Some(window) = t.mixed.filter(|window| window.bulk_rate.is_none()) {
                 if let Some(sequences) = transfer.due(window, now) {
                     MixedWindow::submit(host, &targets, sequences);
                 }
@@ -727,6 +757,18 @@ pub(crate) fn host_passes(
                         p.watch.sample(host.link_stats(*id));
                     }
                 }
+            }
+            if let (Some(window), Some(bulk)) = (t.mixed, &mut bulk) {
+                if !bulk_started && now >= window.start_us {
+                    bulk.start(&targets, window.chunks);
+                    bulk_started = true;
+                }
+                let handoff = Instant::now();
+                bulk.poll(
+                    handoff,
+                    handoff.duration_since(t.clock.0).as_micros() as u64,
+                    &mut transfer,
+                );
             }
         }
         t.mode.pause(skew, &waiter, host.is_closed());
@@ -861,7 +903,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
 /// Start ordered reliable transfers to the configured first clients a quarter
 /// of the way through one room's run. Zero chunks gives a matching control.
 pub fn run_mixed(cfg: &ProbeConfig, chunks: usize) -> Result<Report, String> {
-    run_mixed_probe(cfg, chunks, None)
+    run_mixed_probe(cfg, chunks, None, None)
 }
 
 /// Run the same transfers, submitting at most one 1 KiB chunk per recipient
@@ -872,13 +914,19 @@ pub fn run_paced(
     kib_per_second: NonZeroU64,
 ) -> Result<Report, String> {
     let interval_us = 1_000_000_u64.div_ceil(kib_per_second.get());
-    run_mixed_probe(cfg, chunks, Some(interval_us))
+    run_mixed_probe(cfg, chunks, Some(interval_us), None)
+}
+
+/// Run the transfers with the library's room-wide bulk budget and real receipts.
+pub fn run_budgeted(cfg: &ProbeConfig, chunks: usize, rate: NonZeroU64) -> Result<Report, String> {
+    run_mixed_probe(cfg, chunks, None, Some(rate))
 }
 
 fn run_mixed_probe(
     cfg: &ProbeConfig,
     chunks: usize,
     pace_interval_us: Option<u64>,
+    bulk_rate: Option<NonZeroU64>,
 ) -> Result<Report, String> {
     if cfg.rooms != 1 || cfg.clients_per_room < 2 {
         return Err("mixed traffic needs one room with at least two clients".into());
@@ -893,7 +941,17 @@ fn run_mixed_probe(
     if chunks > 1024 {
         return Err("at most 1024 reliable chunks fit the default queue bounds".into());
     }
-    run_probe(cfg, Some((chunks, pace_interval_us)))
+    run_probe(
+        cfg,
+        Some(MixedWindow {
+            target_count: cfg.transfer_clients.get(),
+            start_us: 0,
+            chunks,
+            pace_interval_us,
+            bulk_rate,
+            slow_receipts: false,
+        }),
+    )
 }
 
 fn wait_setup(
@@ -941,10 +999,7 @@ fn wait_setup(
     }
 }
 
-fn run_probe(
-    cfg: &ProbeConfig,
-    mixed_transfer: Option<(usize, Option<u64>)>,
-) -> Result<Report, String> {
+fn run_probe(cfg: &ProbeConfig, mixed_transfer: Option<MixedWindow>) -> Result<Report, String> {
     if cfg.rooms == 0 || cfg.clients_per_room == 0 {
         return Err("need at least one room and one client".into());
     }
@@ -989,7 +1044,7 @@ fn run_probe(
     // The shaper, and the clients through it.
     let shaper = Shaper::spawn_with_host_uplink(target, cfg.profile, cfg.seed, cfg.host_uplink)
         .map_err(io)?;
-    let target_count = mixed_transfer.map_or(0, |_| cfg.transfer_clients.get());
+    let target_count = mixed_transfer.map_or(0, |window| window.target_count);
     let mut clients = Vec::new();
     let mut connected = Vec::new();
     for host in &hosts {
@@ -1046,11 +1101,9 @@ fn run_probe(
         shared_clock: true,
         sample_age: true,
         stats_every_us: cfg.link_stats_every_ms * 1000,
-        mixed: mixed_transfer.map(|(chunks, pace_interval_us)| MixedWindow {
-            target_count,
+        mixed: mixed_transfer.map(|window| MixedWindow {
             start_us: send_end_us / 4,
-            chunks,
-            pace_interval_us,
+            ..window
         }),
     };
     let before = shaper.stats();
@@ -1068,9 +1121,23 @@ fn run_probe(
         .map(|(i, c)| {
             let (size, hz) = (cfg.up_bytes, cfg.up_hz);
             let skew = client_skew(cfg.seed, i);
-            thread::spawn(move || client_loop(c, timing, size, hz, skew))
+            let mut client_timing = timing;
+            if let Some(window) = &mut client_timing.mixed {
+                window.slow_receipts = i == 0 && cfg.mixed_uplink_step.is_some();
+            }
+            thread::spawn(move || client_loop(c, client_timing, size, hz, skew))
         })
         .collect();
+    if let (Some(rate), Some(window)) = (cfg.mixed_uplink_step, timing.mixed) {
+        let start = timing.clock.0 + Duration::from_micros(window.start_us);
+        thread::sleep(start.saturating_duration_since(Instant::now()));
+        shaper.set_host_uplink_rate(rate);
+        let offline = start + Duration::from_secs(1);
+        thread::sleep(offline.saturating_duration_since(Instant::now()));
+        shaper.set_downstream_offline(true);
+        thread::sleep(Duration::from_millis(150));
+        shaper.set_downstream_offline(false);
+    }
     let host_outs: Vec<HostOut> = host_threads
         .into_iter()
         .map(|t| t.join().map_err(|_| "a host thread panicked".to_string()))
@@ -1491,6 +1558,8 @@ pub fn wan_host(cfg: &WanHostConfig, say: impl FnOnce(u16, &str)) -> Result<WanH
             start_us: WAN_TRANSFER_AT_US,
             chunks: WAN_CHUNKS,
             pace_interval_us,
+            bulk_rate: None,
+            slow_receipts: false,
         }),
     };
     let out = host_passes(&host, peers.clone(), timing, 1000, 60, 1.0);
@@ -1547,6 +1616,8 @@ pub fn wan_probe(dial: &Dial, seconds: f64) -> Result<WanClientReport, String> {
             start_us: 0,
             chunks: WAN_CHUNKS,
             pace_interval_us: None,
+            bulk_rate: None,
+            slow_receipts: false,
         }),
     };
     let out = client_loop(client, timing, 100, 60, 1.0);

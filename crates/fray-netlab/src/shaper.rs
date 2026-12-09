@@ -689,6 +689,14 @@ impl Shaper {
         }
     }
 
+    /// Change the shared uplink rate for newly arriving packets. Packets
+    /// already scheduled keep their delivery times.
+    pub fn set_host_uplink_rate(&self, rate: NonZeroU64) {
+        if let Some(uplink) = &self.inner.host_uplink {
+            uplink.lock().unwrap().queue.rate = rate;
+        }
+    }
+
     /// The counters now.
     pub fn stats(&self) -> ShaperStats {
         ShaperStats {

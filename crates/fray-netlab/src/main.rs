@@ -11,7 +11,8 @@
 //!                 [--lossy-queue-bytes N] [--stats-every-ms N]
 //!                 [--host-up-kbit N] [--host-up-queue-bytes N]
 //! fray-netlab mixed [--seconds N] [--family ipv4|ipv6] [--seed N] [--down-kbit N]
-//!                   [--pace-kib N] [--transfer-clients N]
+//!                   [--pace-kib N] [--bulk-kib N] [--transfer-clients N]
+//!                   [--step-down-kbit N]
 //!                   [--host-up-kbit N] [--host-up-queue-bytes N]
 //! fray-netlab capacity [--sizes 8,16,32,64,128] [--modes sleep,wait] [--ms N]
 //!                      [--seconds N] [--down-bytes N] [--down-hz N] [--up-bytes N]
@@ -219,17 +220,40 @@ fn run(args: &Args) -> Result<(), String> {
 
 fn mixed(args: &Args) -> Result<(), String> {
     let pace = args.get::<NonZeroU64>("pace-kib")?;
+    let bulk_rate = args
+        .get::<u64>("bulk-kib")?
+        .map(|kib| {
+            kib.checked_mul(1024)
+                .and_then(NonZeroU64::new)
+                .ok_or("--bulk-kib must be a positive rate that fits in bytes per second")
+        })
+        .transpose()?;
     let mut profile = named_profile("wifi")?;
     apply_down_cap(args, &mut profile)?;
+    let host_uplink = host_uplink(args)?;
+    let mixed_uplink_step = args
+        .get::<u64>("step-down-kbit")?
+        .map(|kbit| {
+            kbit.checked_mul(125)
+                .and_then(NonZeroU64::new)
+                .filter(|rate| host_uplink.is_some_and(|uplink| *rate < uplink.rate_bytes_per_s))
+                .ok_or("--step-down-kbit needs a positive rate below --host-up-kbit")
+        })
+        .transpose()?;
+    let seconds = args.or("seconds", 12.0)?;
+    if mixed_uplink_step.is_some() && seconds < 3.0 {
+        return Err("the combined fault test requires at least three seconds".into());
+    }
     let mut cfg = ProbeConfig {
         address_family: args.address_family()?,
         clients_per_room: 16,
-        seconds: args.or("seconds", 12.0)?,
+        seconds,
         loop_mode: LoopMode::Wait(4),
         profile,
         seed: args.or("seed", 1)?,
         link_stats_every_ms: 250,
-        host_uplink: host_uplink(args)?,
+        host_uplink,
+        mixed_uplink_step,
         transfer_clients: args.or("transfer-clients", NonZeroUsize::MIN)?,
         ..ProbeConfig::default()
     };
@@ -249,11 +273,18 @@ fn mixed(args: &Args) -> Result<(), String> {
             }?;
             scenarios.push(report);
         }
+        if let Some(rate) = bulk_rate {
+            cfg.label = format!("{label}-budgeted");
+            eprintln!("running {} ({} s)", cfg.label, cfg.seconds);
+            scenarios.push(probe::run_budgeted(&cfg, 128, rate)?);
+        }
     }
     print_json(&json!({
         "family": args.flags.get("family").map_or("ipv4", String::as_str),
         "profile": profile,
         "seed": cfg.seed,
+        "bulk_bytes_per_second": bulk_rate,
+        "step_down_bytes_per_second": mixed_uplink_step,
         "scenarios": scenarios,
     }))
 }

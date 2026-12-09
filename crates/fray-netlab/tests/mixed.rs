@@ -85,6 +85,32 @@ fn multiple_transfers_complete_on_one_host_uplink() {
 }
 
 #[test]
+fn room_budget_delivers_every_chunk_with_receipts() {
+    let cfg = ProbeConfig {
+        clients_per_room: 3,
+        seconds: 2.0,
+        loop_mode: LoopMode::Wait(2),
+        transfer_clients: NonZeroUsize::new(2).unwrap(),
+        ..ProbeConfig::default()
+    };
+    let rate = NonZeroU64::new(64 * 1024).unwrap();
+    let report = probe::run_budgeted(&cfg, 16, rate).unwrap();
+    let mixed = report.mixed.unwrap();
+    assert_eq!(report.disconnected, 0);
+    assert_eq!(mixed.reliable_chunks_submitted, 32);
+    assert_eq!(mixed.reliable_chunks_received, 32);
+    assert_eq!(mixed.invalid_reliable_chunks, 0);
+    assert_eq!(mixed.unexpected_reliable_chunks, 0);
+    assert!(mixed.reliable_completion_us.is_some());
+    assert!(mixed.reliable_submission_span_us.unwrap() >= 31 * 15_625);
+    assert!(mixed.target.fresh_updates > 0);
+    assert!(mixed
+        .other_clients
+        .iter()
+        .all(|client| client.fresh_updates > 0));
+}
+
+#[test]
 fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
     let (ready, dial) = mpsc::channel();
     let host = thread::spawn(move || {

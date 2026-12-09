@@ -19,6 +19,7 @@ use std::sync::OnceLock;
 pub use bytes::Bytes;
 pub use nostr::{Keys, PublicKey};
 
+mod bulk;
 mod client;
 pub mod discovery;
 #[cfg(test)]
@@ -38,6 +39,7 @@ pub mod room;
 mod virt;
 mod wait;
 
+pub use bulk::{BulkQueueError, BulkSender};
 pub use client::{
     join, join_addr, join_invite, join_invite_with_relay, join_lan, join_session_addr,
     join_with_relay, ClientHandle,
