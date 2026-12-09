@@ -129,13 +129,14 @@ else
   paired_delta($control; $bulk; $baseline.paired_ages; $treatment.paired_ages) as $paired |
   {lower: ($treatment.worst_p99_age_us.lower - $baseline.worst_p99_age_us.upper),
    upper: ($treatment.worst_p99_age_us.upper - $baseline.worst_p99_age_us.lower)} as $absolute |
-  [([$absolute.lower, $paired.lower] | max), ([$absolute.upper, $paired.upper] | min)] as $bounds |
-  if $bounds[0] > $bounds[1] then error("paired and absolute freshness bounds disagree") else
-  $bounds[0] as $lower | $bounds[1] as $upper |
+  (if $paired == null then $absolute else
+     {lower: ([$absolute.lower, $paired.lower] | max), upper: ([$absolute.upper, $paired.upper] | min)}
+   end) as $bounds |
+  if $bounds.lower > $bounds.upper then error("paired and absolute freshness bounds disagree") else
   {family: $family, offered_updates_per_seat: $control.offered_updates_per_seat,
    control: ($baseline | del(.paired_ages)), bulk: ($treatment | del(.paired_ages)),
-   p99_increase_us: {lower: $lower, upper: $upper}, paired_clock_p99_increase_us: $paired,
-   freshness: (if $upper <= 16667 then "pass" elif $lower > 16667 then "fail" else "inconclusive" end)} |
+   p99_increase_us: $bounds, paired_clock_p99_increase_us: $paired,
+   freshness: (if $bounds.upper <= 16667 then "pass" elif $bounds.lower > 16667 then "fail" else "inconclusive" end)} |
   if .freshness == "pass" then . else halt_error(1) end
   end
 end

@@ -244,6 +244,9 @@ the limit, the result is inconclusive and the checker exits nonzero.
 [RFC 6598 shared space]: https://www.rfc-editor.org/rfc/rfc6598.html
 [iperf3]: https://software.es.net/iperf/invoking.html
 
+The [home internet field results](wan-field-results.md) record the measured
+IPv4 CGNAT runs and the available IPv6 route.
+
 ## CI measurements
 
 The [Fray checks workflow](../../.github/workflows/checks.yml) runs the library
