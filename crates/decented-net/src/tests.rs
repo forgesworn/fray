@@ -590,6 +590,25 @@ fn room_code_join_works_with_the_top_relay_dead_from_the_start() {
 }
 
 #[test]
+fn room_code_reports_a_rejected_join_offer() {
+    let relay = crate::fake_ws::FakeWsRelay::rejecting_offers();
+    let mut config = cfg();
+    config.relays = vec![relay.url.clone()];
+    let client = join(&config, &Identity::ephemeral(), "ABCDEF");
+    let event = wait_client(&client, 20, |e| matches!(e, ClientEvent::Failed { .. }));
+    assert!(
+        matches!(
+            event,
+            ClientEvent::Failed {
+                stage: JoinStage::FindingHost,
+                reason: FailReason::Network(ref reason),
+            } if reason.contains("rejected a join offer")
+        ),
+        "{event:?}"
+    );
+}
+
+#[test]
 fn a_bad_code_fails_immediately() {
     let cl = join_with_relay(
         &cfg(),

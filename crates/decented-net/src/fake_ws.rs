@@ -57,6 +57,14 @@ fn matches(ev: &Event, f: &TagFilter) -> bool {
 
 impl FakeWsRelay {
     pub fn start() -> FakeWsRelay {
+        Self::start_with_offer_rejection(false)
+    }
+
+    pub fn rejecting_offers() -> FakeWsRelay {
+        Self::start_with_offer_rejection(true)
+    }
+
+    fn start_with_offer_rejection(reject_offers: bool) -> FakeWsRelay {
         let listener = crate::runtime()
             .block_on(tokio::net::TcpListener::bind("127.0.0.1:0"))
             .expect("bind");
@@ -121,6 +129,10 @@ impl FakeWsRelay {
                                     Some("EVENT") => {
                                         let Some(Ok(ev)) = a.get(1).map(|v| serde_json::from_value::<Event>(v.clone())) else { continue };
                                         let id = ev.id.to_hex();
+                                        if reject_offers && ev.kind == nostr::Kind::Custom(crate::rendezvous::KIND_JOIN_OFFER) {
+                                            let _ = sink.send(Message::Text(json!(["OK", id, false, "blocked: test relay"]).to_string().into())).await;
+                                            continue;
+                                        }
                                         st.received.lock().expect("received").push(ev.clone());
                                         let _ = st.bus.send(ev);
                                         let _ = sink.send(Message::Text(json!(["OK", id, true, ""]).to_string().into())).await;

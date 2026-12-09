@@ -20,13 +20,13 @@
 //! `native_mailbox/relay.rs` (MIT).
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use decented_relays::{RelayPool, WRITE_FANOUT};
 use futures_util::{SinkExt, StreamExt};
-use nostr::Event;
+use nostr::{Event, EventId, Kind};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -70,6 +70,10 @@ pub trait RendezvousRelay: Send + Sync {
     fn set_accept(&self, _accept: Option<AcceptFn>) {}
     /// Whether an accepted event was ever dropped because the queue was full.
     fn overflowed(&self) -> bool {
+        false
+    }
+    /// A relay rejected a sent join offer and none acknowledged accepting one.
+    fn offer_rejected(&self) -> bool {
         false
     }
 }
@@ -180,9 +184,12 @@ fn parse_frame_where(text: &str, ours: impl Fn(&str) -> bool) -> Frame {
             None => Frame::Other,
         },
         Some("EOSE") if s(1).is_some_and(&ours) => Frame::Eose,
-        Some("OK") => Frame::Ok {
-            id: s(1).unwrap_or_default().to_string(),
-            accepted: arr.get(2).and_then(|x| x.as_bool()).unwrap_or(false),
+        Some("OK") => match (s(1), arr.get(2).and_then(|x| x.as_bool())) {
+            (Some(id), Some(accepted)) => Frame::Ok {
+                id: id.to_string(),
+                accepted,
+            },
+            _ => Frame::Other,
         },
         _ => Frame::Other,
     }
@@ -362,6 +369,7 @@ type RelaySocket =
     tokio_tungstenite::WebSocketStream<tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>>;
 
 const MAX_PENDING_PUBLISH: usize = 8;
+const MAX_RECENT_OFFERS: usize = 32;
 const DIAL_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_POLL: Duration = Duration::from_millis(30);
 const MAX_READS_PER_TURN: usize = 32;
@@ -385,8 +393,15 @@ async fn send_text(ws: &mut RelaySocket, text: String) -> bool {
 
 struct PendingPublish {
     frame: String,
+    offer_id: Option<EventId>,
     sent: Vec<bool>,
     expires: Instant,
+}
+
+enum OfferAck {
+    None,
+    Rejected,
+    Accepted,
 }
 
 /// One websocket per relay, on the crate runtime. Dropping it stops the worker.
@@ -397,6 +412,7 @@ pub struct MultiRelay {
     total: usize,
     shutdown: Arc<AtomicBool>,
     overflow: Arc<AtomicBool>,
+    offer_ack: Arc<AtomicU8>,
 }
 
 impl MultiRelay {
@@ -417,6 +433,7 @@ impl MultiRelay {
         let connected = Arc::new(AtomicUsize::new(0));
         let shutdown = Arc::new(AtomicBool::new(false));
         let overflow = Arc::new(AtomicBool::new(false));
+        let offer_ack = Arc::new(AtomicU8::new(OfferAck::None as u8));
         let listed = pool.order(&urls);
         let total = listed.len();
         let worker = relay_worker(
@@ -428,6 +445,7 @@ impl MultiRelay {
             Arc::clone(&connected),
             Arc::clone(&shutdown),
             Arc::clone(&overflow),
+            Arc::clone(&offer_ack),
         );
         crate::runtime().spawn(async move {
             use futures_util::FutureExt;
@@ -446,6 +464,7 @@ impl MultiRelay {
             total,
             shutdown,
             overflow,
+            offer_ack,
         }
     }
 }
@@ -490,6 +509,10 @@ impl RendezvousRelay for MultiRelay {
     fn overflowed(&self) -> bool {
         self.overflow.load(Ordering::Relaxed)
     }
+
+    fn offer_rejected(&self) -> bool {
+        self.offer_ack.load(Ordering::Relaxed) == OfferAck::Rejected as u8
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -502,6 +525,7 @@ async fn relay_worker(
     connected: Arc<AtomicUsize>,
     shutdown: Arc<AtomicBool>,
     overflow: Arc<AtomicBool>,
+    offer_ack: Arc<AtomicU8>,
 ) {
     // The listed relays, in the player's order; then the defaults, which are
     // dialled only while every listed relay is failing.
@@ -532,6 +556,7 @@ async fn relay_worker(
         tokio::sync::mpsc::unbounded_channel::<(usize, Result<RelaySocket, String>, Duration)>();
     let mut standing: Option<TagFilter> = None;
     let mut pending: Vec<PendingPublish> = Vec::new();
+    let mut recent_offers = VecDeque::new();
     let publish_ttl = Duration::from_secs(crate::rendezvous::CLOCK_SKEW_SECS);
     let mut dropped = 0usize;
     let mut accept: Option<AcceptFn> = None;
@@ -653,6 +678,8 @@ async fn relay_worker(
                 Cmd::Publish(ev) => {
                     pending.push(PendingPublish {
                         frame: event_frame(&ev),
+                        offer_id: (ev.kind == Kind::Custom(crate::rendezvous::KIND_JOIN_OFFER))
+                            .then_some(ev.id),
                         sent: vec![false; n],
                         expires: Instant::now() + publish_ttl,
                     });
@@ -681,6 +708,12 @@ async fn relay_worker(
                     if send_text(ws, p.frame.clone()).await {
                         p.sent[i] = true;
                         have += 1;
+                        if let Some(id) = p.offer_id {
+                            if recent_offers.len() == MAX_RECENT_OFFERS {
+                                recent_offers.pop_front();
+                            }
+                            recent_offers.push_back((i, id));
+                        }
                     }
                 }
             }
@@ -717,13 +750,25 @@ async fn relay_worker(
                                     }
                                 }
                             }
-                            Frame::Ok {
-                                id,
-                                accepted: false,
-                            } => {
-                                log::warn!("{}", rejected_line(&urls[i], &id));
+                            Frame::Ok { id, accepted } => {
+                                if !accepted {
+                                    log::warn!("{}", rejected_line(&urls[i], &id));
+                                }
+                                let sent = EventId::from_hex(&id).ok().and_then(|id| {
+                                    recent_offers.iter().position(|&entry| entry == (i, id))
+                                });
+                                if let Some(sent) = sent {
+                                    recent_offers.remove(sent);
+                                    let ack = if accepted {
+                                        OfferAck::Accepted
+                                    } else {
+                                        OfferAck::Rejected
+                                    };
+                                    // One acceptance outweighs any rejections in this attempt.
+                                    offer_ack.fetch_max(ack as u8, Ordering::Relaxed);
+                                }
                             }
-                            Frame::Ok { .. } | Frame::Eose | Frame::Other => {}
+                            Frame::Eose | Frame::Other => {}
                         }
                     }
                     Ok(Some(Err(_)) | None) => {
@@ -985,6 +1030,28 @@ mod tests {
             assert!(Instant::now() < deadline, "timed out waiting for {what}");
             std::thread::sleep(ms(10));
         }
+    }
+
+    #[test]
+    fn an_offer_acceptance_outweighs_another_relays_rejection() {
+        let rejecting = FakeWsRelay::rejecting_offers();
+        let accepting = FakeWsRelay::start();
+        accepting.kill();
+        let relay = MultiRelay::start_in(
+            fast_pool(vec![]),
+            vec![rejecting.url.clone(), accepting.url.clone()],
+            false,
+        );
+        relay
+            .publish(&ev(crate::rendezvous::KIND_JOIN_OFFER, "t", "room"))
+            .unwrap();
+        eventually("the offer rejection", || {
+            relay.offer_rejected().then_some(())
+        });
+        accepting.revive();
+        eventually("acceptance of the same offer", || {
+            (!relay.offer_rejected() && !accepting.received().is_empty()).then_some(())
+        });
     }
 
     fn drain(m: &MultiRelay, settle: Duration) -> Vec<Event> {

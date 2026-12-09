@@ -1119,6 +1119,11 @@ async fn find_host(
             }
         }
         if first.elapsed() > ANSWER_DEADLINE {
+            if relay.offer_rejected() {
+                return Err(FailReason::Network(
+                    "A relay rejected a join offer and no host answered. Check that both peers use a relay that accepts Fray room-code events.".into(),
+                ));
+            }
             return Err(FailReason::NoAnswer);
         }
         tokio::time::sleep(Duration::from_millis(25)).await;

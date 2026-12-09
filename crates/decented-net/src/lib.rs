@@ -855,7 +855,7 @@ impl std::fmt::Display for FailReason {
             }
             FailReason::NoAnswer => write!(
                 f,
-                "Code not found (check the code, or the host may have started)."
+                "No host answered. Check the code, that the room is open and that both peers share a relay."
             ),
             FailReason::PunchFailed => {
                 write!(f, "Found the host but couldn't connect to it.")
