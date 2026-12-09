@@ -27,10 +27,11 @@ COMMON OPTIONS
   --data-dir DIR     Keep a persistent identity key in DIR (default: a new identity each run)
   --lan-port PORT    UDP port of the LAN beacon (default: Fray's default)
   --seconds N        Stop after N seconds (default: run until the other side goes)
-  --code             Use room codes over PUBLIC Nostr relays instead of LAN only.
+  --code             Use room codes over Nostr relays instead of LAN only.
                      The relays you reach can see that a lookup happened and your
                      IP address, and so can the STUN servers asked for your public
                      address; they do not see game messages.
+  --code-relay URL   With --code: use just this WebSocket relay on both peers.
   --public-relay URL List or find an open game at the given relay. The host's
                      game identity is public. STUN and UDP work as in --code.
 
@@ -57,6 +58,7 @@ struct Options {
     lan_port: Option<u16>,
     seconds: Option<u64>,
     public_relays: bool,
+    code_relay: Option<String>,
     public_discovery: Option<String>,
     max_players: Option<u8>,
     dedicated: bool,
@@ -80,6 +82,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--lan-port" => o.lan_port = Some(number(&flag, &value("a port")?)?),
             "--seconds" => o.seconds = Some(number(&flag, &value("a number")?)?),
             "--code" => o.public_relays = true,
+            "--code-relay" => o.code_relay = Some(value("a relay WebSocket URL")?),
             "--public-relay" => o.public_discovery = Some(value("a relay WebSocket URL")?),
             "--max-players" => o.max_players = Some(number(&flag, &value("a number")?)?),
             "--dedicated" => o.dedicated = true,
@@ -92,6 +95,14 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--find-seconds" => o.find_seconds = Some(number(&flag, &value("a number")?)?),
             "--report-json" => o.report_json = true,
             other => return Err(format!("unknown option {other}")),
+        }
+    }
+    if let Some(relay) = &o.code_relay {
+        if !o.public_relays || o.addr.is_some() {
+            return Err("--code-relay requires --code without a direct address".into());
+        }
+        if !(relay.starts_with("ws://") || relay.starts_with("wss://")) {
+            return Err("--code-relay needs a ws:// or wss:// URL".into());
         }
     }
     if o.public_discovery.is_some()
@@ -159,6 +170,9 @@ fn setup(o: &Options) -> Result<(NetConfig, Identity), String> {
         config.relays = vec![relay.clone()];
         config.relay_fallback = false;
         config.lan_beacon = false;
+    } else if let Some(relay) = &o.code_relay {
+        config.relays = vec![relay.clone()];
+        config.relay_fallback = false;
     } else if !o.public_relays {
         config = config.lan_only();
     }
@@ -197,7 +211,7 @@ fn run_host(o: &Options) -> Result<(), String> {
     };
     if o.public_relays {
         println!(
-            "Room-code lookups go through public Nostr relays, which can see them and your IP address."
+            "Room-code lookups go through Nostr relays, which can see them and your IP address."
         );
     }
     let scope = o
@@ -219,6 +233,7 @@ fn run_host(o: &Options) -> Result<(), String> {
     let started = Instant::now();
     let mut next_state = started;
     let mut next_report = started + Duration::from_secs(1);
+    let mut last_relay_status = None;
     let mut ever_joined = false;
     // The CLI has no display to pace it. Poll as soon as an event arrives
     // or a local deadline comes due.
@@ -273,6 +288,13 @@ fn run_host(o: &Options) -> Result<(), String> {
         }
         if now >= next_report {
             next_report = now + Duration::from_secs(1);
+            if o.public_relays {
+                let (connected, configured) = session.handle().relays_connected();
+                if configured > 0 && last_relay_status != Some((connected, configured)) {
+                    println!("Room-code relay connections: {connected}/{configured}");
+                    last_relay_status = Some((connected, configured));
+                }
+            }
             if let Some(view) = session.players().first() {
                 println!("player {} is at ({}, {})", view.player, view.x, view.y);
             }

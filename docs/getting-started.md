@@ -373,6 +373,13 @@ A key proves that the peer holds it on this connection. It does not say who the 
 
 Without `lan_only()`, a host answers a six-letter room code on Nostr relays. `NetConfig::new` fills in `DEFAULT_RELAYS`, which are public relays, and `relay_fallback` tries them when every configured relay fails; an empty list means no relays. The starter's `--code` flag turns this on: the host prints a code, and `join --code --room-code ABCDEF` uses it.
 
+To use a relay you select, pass `--code --code-relay "$RELAY_URL"` to both
+`host` and `join`, and pass `--room-code` to the joiner. Use a `wss://` URL for a
+remote relay. This option contacts only the selected relay for lookup. The relay
+must allow Fray's encrypted offer and answer events (kinds `20910` and `20911`).
+The host prints its connected relay count while the room runs. The count
+measures WebSocket connections. A successful join confirms the event exchange.
+
 **Third-party relays see the lookup.** Per [the security notes](../crates/decented-net/SECURITY.md), a relay operator can see the room tag, the signer keys, timestamps, message sizes and the IP address of every client connected to it. The offer and answer are encrypted, but the offer is encrypted under a key derived from the code, and a determined observer can recover a day's codes within that day (see [room codes](../crates/decented-net/SECURITY.md#room-codes-protocol-v5)). That reveals the joiner's candidate addresses. Game messages never pass through a relay: after the lookup, peers talk to the host directly over QUIC. The host may also ask STUN servers for its public address and try a router port mapping (UPnP), which `lan_only()` avoids. A set `vpn_active` skips the port mapping but not STUN.
 
 Fray tries several candidate addresses and hole punching. It does not promise a connection on every network. `FailReason::PunchFailed` is what a failure looks like.
@@ -437,7 +444,7 @@ A failed join reports `ClientEvent::Failed { stage, reason }`. The `stage` says 
 |---|---|
 | `BadCode` | Not six characters from the room-code alphabet. Case, spaces and hyphens do not matter. |
 | `RelayUnreachable` | No relay could be reached. Check the internet connection, or the `relays` list. |
-| `NoAnswer` | Relays were reached, but no host answered. Check the code, that the host has started and is open, and that both sides use the same `app_tag`. |
+| `NoAnswer` | A relay was reached and no host answered. Check the code, that the room is open, and that both sides share a relay and the same `app_tag`. |
 | `PunchFailed` | The host answered but no address connected. A network between the two may block it. |
 | `RoomFull` | Every seat is taken. |
 | `RoomClosed` | The host has closed the room to new players (`set_open(false)`). |
@@ -445,7 +452,7 @@ A failed join reports `ClientEvent::Failed { stage, reason }`. The `stage` says 
 | `HostUnverified` | The host's signed welcome did not verify, or an invite's pinned key did not match. The join fails closed. |
 | `HostConflict` | Two different keys answered one code. Someone else knows the code. Ask the host for a new one. |
 | `NotAdmitted` | The host refused the code or LAN token, which may be stale after the room rotated it, or this key was kicked earlier. |
-| `Network(text)` | A local socket, runtime or protocol problem. |
+| `Network(text)` | A socket, runtime or protocol problem. At `FindingHost`, this can report that a relay rejected a join offer and Fray received neither an acceptance nor a host answer. |
 | `NoLinkAnswer` | A virtual (Bluetooth) link opened but the host did not answer. Only applies to virtual links. |
 
 Once connected, the client's `DisconnectReason` says why the host went:

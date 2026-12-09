@@ -286,7 +286,9 @@ the limit, the result is inconclusive and the checker exits nonzero.
 [iperf3]: https://software.es.net/iperf/invoking.html
 
 The [home internet field results](wan-field-results.md) record the measured
-IPv4 CGNAT runs and the available IPv6 route.
+IPv4 CGNAT runs and the available IPv6 route. The
+[room-code field results](room-code-field-results.md) record the stock
+starter's join attempts on the same IPv4 paths and a direct UDP control.
 
 ## CI measurements
 
