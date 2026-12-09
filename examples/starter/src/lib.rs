@@ -128,11 +128,12 @@
 pub mod wire;
 
 use std::collections::{BTreeMap, HashMap};
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::time::{Duration, Instant};
 
 use fray_net::{
-    ClientEvent, ClientHandle, DisconnectReason, FailReason, HostEvent, HostHandle, JoinStage,
-    LeaveReason, LinkStats, PeerId,
+    BulkSender, Bytes, ClientEvent, ClientHandle, DisconnectReason, FailReason, HostEvent,
+    HostHandle, JoinStage, LeaveReason, LinkStats, PeerId, MAX_RELIABLE_LEN,
 };
 
 use wire::{is_newer, Message, PlayerState};
@@ -180,7 +181,13 @@ struct Player {
     x: i16,
     y: i16,
     last_seq: Option<u16>,
+    bulk_received: u8,
 }
+
+const BULK_CHUNK: u8 = 3;
+const BULK_RECEIPT: u8 = 4;
+/// Number of 1 KiB chunks in the optional Starter demonstration.
+pub const BULK_DEMO_CHUNKS: u8 = 32;
 
 /// The host side of the starter game.
 pub struct HostSession {
@@ -192,6 +199,7 @@ pub struct HostSession {
     host_position: Option<(i16, i16)>,
     tick: u16,
     hello_timeout: Duration,
+    bulk: Option<BulkSender>,
 }
 
 impl HostSession {
@@ -204,6 +212,7 @@ impl HostSession {
             host_position: None,
             tick: 0,
             hello_timeout: HELLO_TIMEOUT,
+            bulk: None,
         }
     }
 
@@ -217,6 +226,24 @@ impl HostSession {
     /// listening address, the LAN token).
     pub fn handle(&self) -> &HostHandle {
         &self.host
+    }
+
+    /// Demonstrate a paced transfer alongside gameplay after each welcome.
+    pub fn with_bulk_demo(mut self) -> Self {
+        self.bulk = Some(BulkSender::new(
+            &self.host,
+            NonZeroU64::new(64 * 1024).unwrap(),
+            NonZeroUsize::new(usize::from(BULK_DEMO_CHUNKS) * MAX_RELIABLE_LEN * 8).unwrap(),
+            NonZeroUsize::new(8 * MAX_RELIABLE_LEN).unwrap(),
+        ));
+        self
+    }
+
+    /// Call after ordinary sends when the optional demonstration is enabled.
+    pub fn poll_bulk(&mut self, now: Instant) {
+        if let Some(bulk) = &mut self.bulk {
+            bulk.poll(now);
+        }
     }
 
     /// Set the host's own position. A host with a local player (the Fray
@@ -251,6 +278,9 @@ impl HostSession {
                 }
                 HostEvent::PeerLeft { peer, reason } => {
                     self.waiting.remove(&peer);
+                    if let Some(bulk) = &mut self.bulk {
+                        bulk.peer_left(peer);
+                    }
                     if let Some(p) = self.players.remove(&peer) {
                         notes.push(HostNote::PlayerLeft {
                             player: p.number,
@@ -277,8 +307,13 @@ impl HostSession {
     }
 
     fn on_reliable(&mut self, peer: PeerId, bytes: &[u8], notes: &mut Vec<HostNote>) {
-        if self.players.contains_key(&peer) {
-            // The game defines no reliable message after the hello.
+        if let Some(player) = self.players.get_mut(&peer) {
+            if let (Some(bulk), [BULK_RECEIPT, seq]) = (&mut self.bulk, bytes) {
+                if *seq == player.bulk_received && bulk.acknowledge(peer, MAX_RELIABLE_LEN) {
+                    player.bulk_received += 1;
+                }
+                return;
+            }
             self.refuse(peer, "Unexpected message.", notes);
         } else if self.waiting.contains_key(&peer) {
             match Message::decode(bytes) {
@@ -323,8 +358,21 @@ impl HostSession {
                 x: 0,
                 y: 0,
                 last_seq: None,
+                bulk_received: 0,
             },
         );
+        if let Some(bulk) = &mut self.bulk {
+            let mut frame = [0; MAX_RELIABLE_LEN];
+            frame[0] = BULK_CHUNK;
+            for seq in 0..BULK_DEMO_CHUNKS {
+                frame[1] = seq;
+                if bulk.queue(peer, Bytes::copy_from_slice(&frame)).is_err() {
+                    // The demo has space for all seats. A leaving peer can
+                    // race with enqueue and will be removed on PeerLeft.
+                    break;
+                }
+            }
+        }
         notes.push(HostNote::PlayerJoined {
             player: number,
             name,
@@ -415,6 +463,7 @@ pub struct ClientSession {
     seq: u16,
     last_tick: Option<u16>,
     finished: bool,
+    bulk_received: u8,
 }
 
 impl ClientSession {
@@ -427,12 +476,18 @@ impl ClientSession {
             seq: 0,
             last_tick: None,
             finished: false,
+            bulk_received: 0,
         }
     }
 
     /// Our player number, once the host has sent its welcome.
     pub fn player(&self) -> Option<u8> {
         self.player
+    }
+
+    /// Whether all chunks of the optional host demonstration arrived in order.
+    pub fn bulk_demo_complete(&self) -> bool {
+        self.bulk_received == BULK_DEMO_CHUNKS
     }
 
     /// What Fray knows of the link to the host (`None` while not connected).
@@ -472,6 +527,20 @@ impl ClientSession {
                 ClientEvent::Failed { stage, reason } => {
                     self.finished = true;
                     ClientNote::JoinFailed(failure_text(stage, &reason))
+                }
+                ClientEvent::Reliable(bytes) if bytes.first() == Some(&BULK_CHUNK) => {
+                    if self.player.is_some()
+                        && !self.bulk_demo_complete()
+                        && bytes.len() == MAX_RELIABLE_LEN
+                        && bytes[1] == self.bulk_received
+                        && bytes[2..].iter().all(|byte| *byte == 0)
+                    {
+                        self.client
+                            .send_reliable(Bytes::copy_from_slice(&[BULK_RECEIPT, bytes[1]]));
+                        self.bulk_received += 1;
+                        continue;
+                    }
+                    ClientNote::BadMessage("unexpected bulk demo chunk".into())
                 }
                 ClientEvent::Reliable(bytes) => match Message::decode(&bytes) {
                     Ok(Message::Welcome { player }) if self.player.is_none() => {

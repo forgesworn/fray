@@ -168,6 +168,9 @@ cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 32
 cargo run -p fray-netlab --release -- mixed --down-kbit 1000 --pace-kib 48 --family ipv6 --seed 2
 cargo run -p fray-netlab --release -- mixed --host-up-kbit 10000 --transfer-clients 4 --pace-kib 48
 cargo run -p fray-netlab --release -- mixed --host-up-kbit 20000 --transfer-clients 4 --pace-kib 48
+target/release/fray-netlab mixed --host-up-kbit 10000 --transfer-clients 4 --bulk-kib 96 > bulk-10.json
+target/release/fray-netlab mixed --host-up-kbit 20000 --family ipv6 --transfer-clients 4 --bulk-kib 96 > bulk-20.json
+target/release/fray-netlab mixed --host-up-kbit 20000 --step-down-kbit 10000 --transfer-clients 4 --bulk-kib 96 > bulk-step.json
 ```
 
 `mixed` runs one room of 16 players at 60 Hz on the Wi-Fi profile for 12 seconds
@@ -185,6 +188,25 @@ pass, spacing submissions at least `ceil(1000000 / N)` microseconds apart.
 A late pass can delay the transfer further. Recipients join in order to pair
 their shaper flows across scenarios. Use the same seed for paired comparisons
 and repeat across seeds.
+
+`--bulk-kib N` adds the library's opt-in `BulkSender` at `N` KiB/s total
+for the room. Netlab lets each recipient hold up to 8 KiB of unacknowledged
+chunks and sends a reliable receipt after validating each chunk. With
+`--step-down-kbit N`, both the control and treatment start at the specified
+host uplink rate and fall to `N` kbit/s at the planned transfer start.
+One second later the downstream path drops traffic for 150 ms while upstream
+continues. The first recipient's game loop also defers bulk receipts by 250 ms.
+
+Run the release probe on an otherwise idle machine. The following check
+requires 16 connected players with freshness data, at least 98% of the
+planned gameplay sends in each direction in both runs, and all 512 ordered
+chunks delivered to the correct four peers. The worst player's time-weighted
+p99 snapshot age with pacing must be no more than 16,667 µs above the
+gameplay-only control with the same 3,072-byte datagram queue.
+
+```sh
+jq -e --argjson max_delta_us 16667 -f .github/scripts/check-fray-bulk.jq bulk-10.json
+```
 
 `--host-up-kbit N` caps the combined traffic leaving the host. Every player's
 packets enter one FIFO before crossing their individual paths. You can apply
@@ -213,11 +235,34 @@ transfers completed. Client index 0 is `target` and indices 1 onward are in
 `other_clients` in order. `reliable_completion_us` runs from the first
 submission to the last valid chunk reaching the last receiving game loop.
 It is `null` when any intended transfer is incomplete or invalid, or when
-there is no transfer. Linux CI retains the per-client comparison and both
-shared uplink comparisons. It checks that every player sees fresh updates,
-each transfer reaches its recipient in order, and paced submissions meet
-their configured spacing. CI records freshness and completion times without
-shared-runner thresholds.
+there is no transfer. Linux CI retains the per-client comparison, both
+shared uplink comparisons and the room-budget runs on IPv4, IPv6 and the
+interrupted IPv4 path. It checks that every player sees fresh updates, each
+transfer reaches its recipient in order, and paced submissions meet their
+configured spacing. CI records freshness and completion times without
+applying the one-tick threshold to shared runners.
+
+### Measured room budget
+
+The release probe on an Apple M1 Mac mini (macOS 14.6.1, Rust 1.94.1) used
+16 players at 60 Hz, with 1,000-byte snapshots, 100-byte inputs and the
+3,072-byte datagram queues. The budget was 96 KiB/s for the whole room with
+four 128 KiB transfers. Gameplay and traffic shaping ran on the same machine.
+
+| Shaped host uplink | Seed | Worst player p99 with gameplay only | Worst player p99 with bulk | Last transfer complete |
+| --- | ---: | ---: | ---: | ---: |
+| IPv4, 10 Mbit/s | 2 | 50.5 ms | 52.5 ms | 5.90 s |
+| IPv6, 20 Mbit/s | 1 | 55.4 ms | 43.7 ms | 5.82 s |
+| IPv4, 20 → 10 Mbit/s with downstream blackout and a slow recipient | 1 | 313.5 ms | 289.8 ms | 6.07 s |
+
+All 512 ordered chunks arrived in each run above. The interrupted run
+includes the blackout in its freshness window. During periods of high machine
+load, a second interrupted run completed 473 chunks and a second IPv6 run
+completed 284. Both fell below the gameplay send floor. A first IPv4
+10 Mbit/s comparison had a scheduling stall in its control and delivered 94.8%
+of the control snapshots. The figures above describe the measured shaped
+workload. Real links and multiple rooms sharing one uplink need their own
+qualification.
 
 ## Capacity
 

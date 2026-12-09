@@ -1,7 +1,10 @@
+use std::collections::HashMap;
+use std::num::{NonZeroU64, NonZeroUsize};
 use std::ops::Range;
+use std::time::Instant;
 
 use bytes::Bytes;
-use fray_net::{HostHandle, PeerId, MAX_RELIABLE_LEN};
+use fray_net::{BulkSender, HostHandle, PeerId, MAX_RELIABLE_LEN};
 use serde::Serialize;
 
 /// Per-player downstream freshness within the comparison window.
@@ -60,14 +63,14 @@ pub(crate) struct MixedWindow {
     pub(crate) start_us: u64,
     pub(crate) chunks: usize,
     pub(crate) pace_interval_us: Option<u64>,
+    pub(crate) bulk_rate: Option<NonZeroU64>,
+    pub(crate) slow_receipts: bool,
 }
 
 impl MixedWindow {
     pub(crate) fn submit(host: &HostHandle, targets: &[PeerId], sequences: Range<usize>) {
-        let mut chunk = [0; MAX_RELIABLE_LEN];
         for sequence in sequences {
-            chunk[..4].copy_from_slice(&(sequence as u32).to_le_bytes());
-            let bytes = Bytes::copy_from_slice(&chunk);
+            let bytes = chunk(sequence);
             for &peer in targets {
                 host.send_reliable(peer, bytes.clone());
             }
@@ -102,7 +105,11 @@ impl MixedWindow {
             window_start_us: self.start_us,
             window_end_us: end_us,
             reliable_chunks_planned: self.chunks * self.target_count,
-            reliable_chunks_submitted: send.submitted * self.target_count,
+            reliable_chunks_submitted: if self.bulk_rate.is_some() {
+                send.submitted
+            } else {
+                send.submitted * self.target_count
+            },
             reliable_pace_interval_us: self.pace_interval_us,
             burst_sent_at_us: send.first_us,
             reliable_submission_span_us: send
@@ -117,6 +124,70 @@ impl MixedWindow {
             transfers,
             target: freshness.next().unwrap_or_default(),
             other_clients: freshness.collect(),
+        }
+    }
+}
+
+fn chunk(sequence: usize) -> Bytes {
+    let mut payload = [0; MAX_RELIABLE_LEN];
+    payload[..4].copy_from_slice(&(sequence as u32).to_le_bytes());
+    Bytes::copy_from_slice(&payload)
+}
+
+pub(crate) struct BulkTransfer {
+    sender: BulkSender,
+    next_receipt: HashMap<PeerId, u32>,
+}
+
+impl BulkTransfer {
+    pub(crate) fn new(host: &HostHandle, window: MixedWindow, rate: NonZeroU64) -> Self {
+        Self {
+            sender: BulkSender::new(
+                host,
+                rate,
+                NonZeroUsize::new((window.chunks * window.target_count * MAX_RELIABLE_LEN).max(1))
+                    .unwrap(),
+                NonZeroUsize::new(8 * MAX_RELIABLE_LEN).unwrap(),
+            ),
+            next_receipt: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn start(&mut self, targets: &[PeerId], count: usize) {
+        for &peer in targets {
+            self.next_receipt.insert(peer, 0);
+        }
+        for sequence in 0..count {
+            let bytes = chunk(sequence);
+            for &peer in targets {
+                // The fixture reserves space for the entire workload. A
+                // departed recipient is reported as incomplete by the probe.
+                let _ = self.sender.queue(peer, bytes.clone());
+            }
+        }
+    }
+
+    pub(crate) fn receipt(&mut self, peer: PeerId, bytes: &[u8]) {
+        let (Some(expected), Ok(receipt)) = (self.next_receipt.get_mut(&peer), bytes.try_into())
+        else {
+            return;
+        };
+        if u32::from_le_bytes(receipt) == *expected
+            && self.sender.acknowledge(peer, MAX_RELIABLE_LEN)
+        {
+            *expected += 1;
+        }
+    }
+
+    pub(crate) fn peer_left(&mut self, peer: PeerId) {
+        self.sender.peer_left(peer);
+        self.next_receipt.remove(&peer);
+    }
+
+    pub(crate) fn poll(&mut self, now: Instant, elapsed_us: u64, report: &mut TransferSend) {
+        if self.sender.poll(now).is_some() {
+            report.submitted += 1;
+            report.record(elapsed_us);
         }
     }
 }
@@ -149,12 +220,17 @@ impl TransferSend {
         } else {
             window.chunks
         };
+        self.record(now_us);
+        Some(start..self.submitted)
+    }
+
+    fn record(&mut self, now_us: u64) {
         self.first_us.get_or_insert(now_us);
+        let gap_us = self.last_us.map(|last| now_us - last);
         self.last_us = Some(now_us);
         if let Some(gap) = gap_us {
             self.min_gap_us = Some(self.min_gap_us.map_or(gap, |previous| previous.min(gap)));
         }
-        Some(start..self.submitted)
     }
 }
 
@@ -172,7 +248,7 @@ impl ClientTrace {
         self.arrivals.push((arrived_us, sent_us));
     }
 
-    pub(crate) fn reliable(&mut self, frame: &[u8], expected: usize, arrived_us: u64) {
+    pub(crate) fn reliable(&mut self, frame: &[u8], expected: usize, arrived_us: u64) -> bool {
         let valid = self.chunks_received < expected
             && frame.len() == MAX_RELIABLE_LEN
             && frame[..4] == (self.chunks_received as u32).to_le_bytes();
@@ -184,6 +260,7 @@ impl ClientTrace {
         if self.chunks_received == expected && self.invalid_chunks == 0 {
             self.completed_at_us = Some(arrived_us);
         }
+        valid
     }
 
     fn freshness(&self, start_us: u64, end_us: u64) -> Freshness {
@@ -262,6 +339,8 @@ mod tests {
             start_us: 100,
             chunks: 3,
             pace_interval_us: Some(20),
+            bulk_rate: None,
+            slow_receipts: false,
         };
         let mut send = TransferSend::default();
         assert_eq!(send.due(window, 99), None);

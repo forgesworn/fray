@@ -149,7 +149,12 @@ A dedicated host, a headless client or a game's own network thread has no displa
 Drain `poll`, send updates when due, then wait only until the earliest local deadline. Advance the next send from its previous deadline to preserve the update cadence through small scheduling delays. If a full interval has already passed, send one current update and resume from there. The starter host also has a status report and an optional stop time. [Starter CLI](../examples/starter/src/main.rs)
 
 ```rust
-        let wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        let mut wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        if o.bulk_demo {
+            let now = Instant::now();
+            session.poll_bulk(now);
+            wake_at = wake_at.min(now + Duration::from_millis(4));
+        }
         waiter.wait(wake_at.saturating_duration_since(Instant::now()));
 ```
 
@@ -172,6 +177,9 @@ match event {
     }
     HostEvent::PeerLeft { peer, reason } => {
         self.waiting.remove(&peer);
+        if let Some(bulk) = &mut self.bulk {
+            bulk.peer_left(peer);
+        }
         if let Some(p) = self.players.remove(&peer) {
             notes.push(HostNote::PlayerLeft {
                 player: p.number,
@@ -209,6 +217,20 @@ let note = match event {
     ClientEvent::Failed { stage, reason } => {
         self.finished = true;
         ClientNote::JoinFailed(failure_text(stage, &reason))
+    }
+    ClientEvent::Reliable(bytes) if bytes.first() == Some(&BULK_CHUNK) => {
+        if self.player.is_some()
+            && !self.bulk_demo_complete()
+            && bytes.len() == MAX_RELIABLE_LEN
+            && bytes[1] == self.bulk_received
+            && bytes[2..].iter().all(|byte| *byte == 0)
+        {
+            self.client
+                .send_reliable(Bytes::copy_from_slice(&[BULK_RECEIPT, bytes[1]]));
+            self.bulk_received += 1;
+            continue;
+        }
+        ClientNote::BadMessage("unexpected bulk demo chunk".into())
     }
     ClientEvent::Reliable(bytes) => match Message::decode(&bytes) {
         Ok(Message::Welcome { player }) if self.player.is_none() => {
@@ -290,6 +312,36 @@ Datagrams wait in a send queue until the network can carry them, oldest first. W
 For state that only matters when fresh, such as snapshots, set `NetConfig::lossy_send_queue_bytes` (2,048 bytes to 1 MiB, default 256 KiB). When the queue is full the oldest datagrams are dropped to make room for the newest. Each waiting datagram counts as its length plus 32 bytes (on a 64-bit target), so room for about two of your largest datagrams is two times (that size plus 32): 3,072 bytes holds two 1,000-byte snapshots, and at the 2,048 floor there is room for one full-size datagram. Each end sets its own; nothing on the wire changes. On a [`Listener`](../crates/decented-net/src/listener.rs) the bound is `ListenerConfig::lossy_send_queue_bytes`, one value for every room on it.
 
 To see what a link is doing, call `HostHandle::link_stats(peer)` or `ClientHandle::link_stats()`. It returns a `LinkStats`: round trip in microseconds, congestion window, packets sent and lost, packet size, how full the send queue is, and counts of the lossy sends that overflowed the queue, were refused, or were dropped on arrival over the inbound cap. Packet loss is counted for what this end sent. Loss on the way in is yours to work out from your own sequence numbers. The starter's `join` prints one line of it when it leaves.
+
+### Pace reliable bulk transfers
+
+Optional transfers such as assets or full resyncs can compete with game
+updates on a shared uplink. Use one [`BulkSender`](../crates/decented-net/src/bulk.rs)
+per hosted room. Choose an aggregate payload rate, a bound on unsent room
+bytes and a per-peer window of sent bytes awaiting a receipt. Allow room
+for gameplay, QUIC overhead and other traffic when setting the rate. Rooms
+on the same physical uplink need budgets that fit the connection together.
+
+Split the transfer into numbered reliable chunks no larger than 1 KiB.
+`queue` accepts a chunk or reports backpressure. Keep ownership of work you
+plan to retry. Send gameplay and time-sensitive messages as usual, then
+call `BulkSender::poll` with the current `Instant`. A call hands over at
+most one eligible chunk, rotating between peers. Poll at least as often as
+the desired chunk interval allows, or accept a lower effective rate.
+
+When the remote game has accepted a chunk, send a receipt with its transfer
+ID and sequence number. Have the sender validate that receipt and call
+`acknowledge` once with the newly accepted payload length, including the
+game's framing bytes. A stalled peer stops receiving bulk when its window
+fills. Call `peer_left` on disconnect to release that peer's pending work.
+Chunks already submitted share the ordinary ordered stream. A loss on the
+stream can delay later reliable messages behind the outstanding chunks.
+
+Try the [Starter](../examples/starter) with `fray-starter host --bulk-demo`
+and a current Starter joiner. The client confirms all 32 chunks while
+continuing to exchange positions and snapshots. See
+[Netlab's gameplay and transfer measurements](../crates/fray-netlab/README.md#gameplay-during-a-reliable-transfer)
+for workload comparisons and how to choose a budget.
 
 ### Namespacing with `app_tag`
 

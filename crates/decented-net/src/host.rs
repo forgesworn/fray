@@ -1581,7 +1581,7 @@ impl HostHandle {
     }
 
     fn link(&self, peer: PeerId) -> Option<Arc<Link>> {
-        self.shared.peers.lock().ok()?.get(&peer).map(Arc::clone)
+        self.shared.link(peer)
     }
 
     pub(crate) fn shared_arc(&self) -> Arc<Shared> {
@@ -1590,6 +1590,12 @@ impl HostHandle {
 
     pub(crate) fn cmd_sender(&self) -> tokio::sync::mpsc::UnboundedSender<Cmd> {
         self.cmd_tx.clone()
+    }
+}
+
+impl Shared {
+    pub(crate) fn link(&self, peer: PeerId) -> Option<Arc<Link>> {
+        self.peers.lock().ok()?.get(&peer).map(Arc::clone)
     }
 }
 

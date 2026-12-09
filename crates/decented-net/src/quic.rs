@@ -1281,6 +1281,24 @@ impl Link {
         let _ = self.tx.send(bytes);
     }
 
+    /// Defer a bulk chunk while ordinary reliable messages are waiting for
+    /// the stream writer. An enqueue that races with disconnect can fail.
+    pub(crate) fn try_send_bulk(&self, bytes: Bytes) -> bool {
+        let len = bytes.len();
+        if self
+            .queued
+            .compare_exchange(0, len, Ordering::Relaxed, Ordering::Relaxed)
+            .is_err()
+        {
+            return false;
+        }
+        if self.tx.send(bytes).is_err() {
+            self.queued.fetch_sub(len, Ordering::Relaxed);
+            return false;
+        }
+        true
+    }
+
     pub fn send_lossy(&self, bytes: Bytes) {
         if bytes.len() > MAX_LOSSY_LEN {
             log::warn!(

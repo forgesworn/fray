@@ -12,7 +12,7 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use fray_net::{discovery, ClientHandle, Identity, LanRoom, NetConfig, RoomInfo, UdpAddressFamily};
-use fray_starter::{ClientNote, ClientSession, HostNote, HostSession, APP_TAG};
+use fray_starter::{ClientNote, ClientSession, HostNote, HostSession, APP_TAG, BULK_DEMO_CHUNKS};
 use report::{HostStateTrace, MatchReport, Outcome};
 
 const USAGE: &str = "\
@@ -38,6 +38,7 @@ HOST OPTIONS
   --max-players N    Seats (2 to 8, default 4); the host's own seat counts unless --dedicated
   --dedicated        The host has no player of its own (all seats are for remote players)
   --until-empty      Stop once a player has joined and then everyone has left
+  --bulk-demo        Send each player an optional paced 32 KiB transfer during play
   --state-trace FILE Write snapshot ticks and sender progress to a new JSON file on exit
 
 JOIN OPTIONS
@@ -60,6 +61,7 @@ struct Options {
     max_players: Option<u8>,
     dedicated: bool,
     until_empty: bool,
+    bulk_demo: bool,
     state_trace: Option<PathBuf>,
     addr: Option<String>,
     token: Option<String>,
@@ -82,6 +84,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--max-players" => o.max_players = Some(number(&flag, &value("a number")?)?),
             "--dedicated" => o.dedicated = true,
             "--until-empty" => o.until_empty = true,
+            "--bulk-demo" => o.bulk_demo = true,
             "--state-trace" => o.state_trace = Some(value("a trace file path")?.into()),
             "--addr" => o.addr = Some(value("HOST:PORT")?),
             "--token" => o.token = Some(value("the token")?),
@@ -122,6 +125,10 @@ fn main() -> ExitCode {
     }
     if options.state_trace.is_some() && command.as_deref() != Some("host") {
         eprintln!("--state-trace requires host");
+        return ExitCode::from(2);
+    }
+    if options.bulk_demo && command.as_deref() != Some("host") {
+        eprintln!("--bulk-demo requires host");
         return ExitCode::from(2);
     }
     let result = match command.as_deref() {
@@ -205,6 +212,9 @@ fn run_host(o: &Options) -> Result<(), String> {
         .transpose()
         .map_err(|e| format!("Could not open host state trace: {e}"))?;
     let mut session = HostSession::new(fray_net::host(&config, &identity, room));
+    if o.bulk_demo {
+        session = session.with_bulk_demo();
+    }
     let end = o.seconds.map(|s| Instant::now() + Duration::from_secs(s));
     let started = Instant::now();
     let mut next_state = started;
@@ -275,7 +285,12 @@ fn run_host(o: &Options) -> Result<(), String> {
             println!("Everyone has left; closing the room.");
             break Ok(());
         }
-        let wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        let mut wake_at = next_state.min(next_report).min(end.unwrap_or(next_state));
+        if o.bulk_demo {
+            let now = Instant::now();
+            session.poll_bulk(now);
+            wake_at = wake_at.min(now + Duration::from_millis(4));
+        }
         waiter.wait(wake_at.saturating_duration_since(Instant::now()));
     };
     session.shutdown();
@@ -418,6 +433,7 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
     report.match_started = Some(started);
     let duration = o.seconds.map(Duration::from_secs);
     let mut next_position = started;
+    let mut bulk_reported = false;
     let result = 'frames: loop {
         let now = Instant::now();
         report.sample_link(session.link_stats(), now, o.report_json);
@@ -453,6 +469,13 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
         }
         if session.is_finished() {
             break Ok(Outcome::Disconnected);
+        }
+        if !bulk_reported && session.bulk_demo_complete() {
+            bulk_reported = true;
+            join_log(
+                o,
+                format_args!("received all {BULK_DEMO_CHUNKS} bulk demo chunks in order"),
+            );
         }
         if now >= next_position {
             let n = i16::try_from(report.positions_submitted % 100).unwrap_or(0) * 10;

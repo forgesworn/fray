@@ -339,7 +339,7 @@ Check the answer signer against the listing's room key and its `host_pubkey`
 against the listing signer before acting on an acceptance or refusal. An
 accepted answer must use the local Fray wire version.
 
-Use the admission token in the normal connection-bound QUIC hello proof.
+Use the admission token in the [connection-bound QUIC hello proof](public-join-quic-v7.md).
 The host verifies it against the current room's token and reports an
 `Admission::Invite` with the public opening's `admission_id`. A shared listener uses
 the proof to route to the correct room and the host rechecks admission when
@@ -388,6 +388,12 @@ as the verification clock. Verify `listing` under `game`, `game_version` and
 absence of an admission token in the refusal. These values are for tests.
 Run `cargo test --locked -p fray-net discovery::tests` to verify the vectors
 and the Rust discovery lifecycle.
+
+The [Go conformance client](../examples/discovery-go) tests the full direct
+join independently. Given a Rust Starter room and a Node relay, it verifies
+the listing and answer, authenticates the host, obtains a seat, and verifies
+that a position it sent appears in a state datagram. It needs a direct UDP
+candidate it can reach.
 
 ## Game integration checklist
 
