@@ -167,21 +167,62 @@ carrier, address classes and which seats used the path. The QUIC report
 verifies the UDP address family on both ends. Remove any temporary firewall
 or forwarding rules after the tests.
 
+#### Native IPv6 preflight
+
+On each machine, set `PEER_V6` to the other machine's global IPv6 address.
+Run the route check for that machine's OS. Verify the route uses the
+internet-facing network interface and the machine has a global address
+from its own provider.
+
+```sh
+# macOS
+route -n get -inet6 "$PEER_V6"
+# Linux
+ip -6 route get "$PEER_V6"
+```
+
+Set `HOME_V6` on the off-site client to the home host's global address.
+With the test UDP port allowed, use a two-seat run to check reachability
+before starting the upload or running all 16 seats.
+
+```sh
+# On the home host
+"$NETLAB" wan-host --port 47800 --clients 2 --seconds 5 > preflight-host.json
+# On the off-site client, with TOKEN from the host for this run
+for seat in 1 2; do
+  "$NETLAB" wan-probe --addr "[$HOME_V6]:47800" --token "$TOKEN" \
+    --seconds 5 > "preflight-client-$seat.json" &
+done
+wait
+# On each machine, check its own report
+jq -e '.joined_seats == 2 and all(.seats[];
+       .link.udp_address_family == "ipv6" and .inputs_received > 0)' preflight-host.json
+jq -se 'length == 2 and all(.[];
+        .link.udp_address_family == "ipv6" and .snapshots_received_in_window > 0)' \
+  preflight-client-1.json preflight-client-2.json
+```
+
+#### Competing upload
+
 Measure the idle uplink from the home network to a controlled off-site
 receiver. Start a competing TCP upload on the same home uplink before each
 arm and keep it running through the measurement. Set a constant rate close
 to the measured capacity that leaves room for the roughly 8 Mbit/s snapshot
 stream, bulk traffic and transport overhead. Record transferred bytes and
-interval rates. Use the same rate and path in both arms. For example, with
-[iperf3], replace `80M` with the rate chosen for your uplink.
+interval rates. Record when the load and the Fray arm start and finish on
+the home machine so you can verify the load covered the measurement.
+Use the same rate and path in both arms. For example, with [iperf3], allow
+TCP 5201 from the home machine at the receiver. Replace `80M` with the rate
+chosen for your uplink and set `FAMILY` to `-6` for native IPv6 or `-4` for
+IPv4 on both machines.
 
 ```sh
 # Start a one-shot receiver off-site for each measurement.
-iperf3 -s -1 -p 5201
+iperf3 "$FAMILY" -s -1 -p 5201
 # Measure available home upload first.
-iperf3 -c "$RECEIVER" -p 5201 -t 10 -J > upload-capacity.json
+iperf3 "$FAMILY" -c "$RECEIVER" -p 5201 -t 10 -J > upload-capacity.json
 # Restart the one-shot receiver for each arm, then start the load from home.
-iperf3 -c "$RECEIVER" -p 5201 -b 80M -t 45 -J > "$arm-upload.json"
+iperf3 "$FAMILY" -c "$RECEIVER" -p 5201 -b 80M -t 45 -J > "$arm-upload.json"
 ```
 
 Keep the machines, routes, workload and competing upload the same. Run at

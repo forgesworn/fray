@@ -25,9 +25,12 @@ covered the entire Fray measurement. The target leaves headroom for the
 7.68 Mbit/s snapshot payload, about 0.79 Mbit/s bulk and the wire overhead.
 
 **Native IPv6.** The available home LAN had no global IPv6 address or native
-default route on its macOS or Linux hosts. The native IPv6 WAN run still
-needs a residential uplink with a routed prefix and an off-site IPv6 client.
-The local IPv6 loopback control exercised the measurement tool.
+default route on its macOS or Linux hosts. A controlled off-site Linux
+machine completed a public HTTPS request over its IPv6 route. The WAN run
+still needs a residential uplink with a routed prefix and inbound UDP.
+The [two-seat preflight](README.md#native-ipv6-preflight) checks the path
+before starting the measured arms. The local IPv6 loopback control exercised
+the measurement tool.
 
 ## Commands
 
@@ -90,7 +93,9 @@ The competing upload used an SSH account on the controlled off-site receiver
 and counted the bytes received there. Run this from the home host in another
 terminal. Start the Fray host a few seconds after the upload starts and
 launch the clients immediately. Increase the upload duration if the join and
-measurement would exceed it.
+measurement would exceed it. For native IPv6, use an IPv6 address or a host
+with an AAAA record for the SSH receiver, change `-4` to `-6` and choose the
+rate from that uplink's own capacity measurement.
 
 ```sh
 python3 - "$SSH_RECEIVER" 3.5 28 <<'PY'
