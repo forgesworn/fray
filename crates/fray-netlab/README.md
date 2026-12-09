@@ -105,22 +105,107 @@ time.
 
 ## Mixed traffic across machines
 
+Build the same Fray revision on the host and all clients. Run one arm at a
+time on the host.
+
 ```sh
-fray-netlab wan-host --port 47800 --clients 16 --seconds 10 --transfer-clients 4 --pace-kib 48
-# Launch 16 instances on the client machines, using the same --seconds on each.
-fray-netlab wan-probe --addr <host-address>:47800 --token <token> --seconds 10
+cargo build --release --locked -p fray-netlab
+NETLAB=./target/release/fray-netlab
+
+"$NETLAB" wan-host --port 47800 --clients 16 --seconds 10 > control-host.json
+"$NETLAB" wan-host --port 47800 --clients 16 --seconds 10 \
+  --transfer-clients 4 --bulk-kib 96 > bulk-host.json
 ```
 
-Run on infrastructure you control. Share the temporary join token with the
-test clients. Each process joins one seat over encrypted QUIC. The host waits
-up to 25 seconds for all seats, then starts sending. Each seat exchanges
-60 updates per second (1,000 bytes downstream, 100 bytes upstream). Both
-ends use a 3,072-byte replaceable datagram queue. Two seconds into the host
-run, the first four clients to join in this example each get a 128 KiB
-transfer in ordered 1 KiB chunks. Stagger the arrivals to choose which
-machines receive those transfers. Omit `--pace-kib` for a burst or use
-`--transfer-clients 0` for the control. Keep the routes, client counts and
-any external uplink cap fixed across comparisons.
+The host prints its temporary join token to stderr and waits up to 25 seconds
+for all 16 seats. Share the token privately. Set `ADDR` on the client machines
+to the home host's reachable `IP:47800`, with brackets around an IPv6 address.
+Set `TOKEN` for the current arm. Run this in `sh` on each client machine and
+assign disjoint slot ranges totalling 16. For the bulk arm set `arm=bulk` and
+replace `set --` with `set -- --bulk-kib 96` to enable application receipts.
+
+```sh
+NETLAB=./target/release/fray-netlab
+arm=control
+set --
+slot=1
+last_slot=16
+mkdir -p "$arm"
+pids=
+while [ "$slot" -le "$last_slot" ]; do
+  "$NETLAB" wan-probe --addr "$ADDR" --token "$TOKEN" --seconds 10 "$@" \
+    > "$arm/client-$slot.json" 2> "$arm/client-$slot.err" &
+  pids="$pids $!"
+  slot=$((slot + 1))
+done
+failed=0
+for pid in $pids; do wait "$pid" || failed=1; done
+test "$failed" -eq 0
+```
+
+Each seat exchanges 60 updates per second (1,000 bytes downstream, 100 bytes
+upstream) over direct QUIC. Both ends use a 3,072-byte datagram queue. Two
+seconds into the run, the shipped `BulkSender` starts sending 128 KiB in
+ordered 1 KiB chunks to each of the first four clients to join, at 96 KiB/s
+total for the room and with an 8 KiB per-recipient receipt window. If the seats
+span networks, stagger arrivals to keep the recipient networks the same in
+both repetitions and verify the assignments using the client keys in the
+reports. The burst and per-recipient `--pace-kib` modes are also available.
+
+### Field routes and competing upload
+
+Run on equipment and networks you control. For the native IPv6 run, use a
+globally routed IPv6 address on the home host and join from a separate native
+IPv6 network. Allow the test UDP port through the host and router firewalls.
+For IPv4, make the home host reachable on the test UDP port and put at least
+one client on confirmed carrier-grade NAT. Obtain carrier confirmation or
+check the carrier-facing address for [RFC 6598 shared space]. For a handset
+with a carrier-assigned private IPv4 address, record the active mobile
+interface and the different public IPv4 source seen by the host on an
+explicitly cellular probe. Verify that traffic bypasses VPNs. Record the
+carrier, address classes and which seats used the path. The QUIC report
+verifies the UDP address family on both ends. Remove any temporary firewall
+or forwarding rules after the tests.
+
+Measure the idle uplink from the home network to a controlled off-site
+receiver. Start a competing TCP upload on the same home uplink before each
+arm and keep it running through the measurement. Set a constant rate close
+to the measured capacity that leaves room for the roughly 8 Mbit/s snapshot
+stream, bulk traffic and transport overhead. Record transferred bytes and
+interval rates. Use the same rate and path in both arms. For example, with
+[iperf3], replace `80M` with the rate chosen for your uplink.
+
+```sh
+# Start a one-shot receiver off-site for each measurement.
+iperf3 -s -1 -p 5201
+# Measure available home upload first.
+iperf3 -c "$RECEIVER" -p 5201 -t 10 -J > upload-capacity.json
+# Restart the one-shot receiver for each arm, then start the load from home.
+iperf3 -c "$RECEIVER" -p 5201 -b 80M -t 45 -J > "$arm-upload.json"
+```
+
+Keep the machines, routes, workload and competing upload the same. Run at
+least two pairs per route with opposite arm orders and retain failed attempts.
+Collect each arm's 16 client reports in one JSON Lines file. Keep the mapping
+from slot filenames to field route notes.
+
+```sh
+cat control/client-*.json > control-clients.jsonl
+cat bulk/client-*.json > bulk-clients.jsonl
+jq -ne --arg family ipv6 \
+  --slurpfile control_host control-host.json --slurpfile control_clients control-clients.jsonl \
+  --slurpfile bulk_host bulk-host.json --slurpfile bulk_clients bulk-clients.jsonl \
+  -f .github/scripts/check-fray-wan.jq
+```
+
+Use `--arg family ipv4` for the IPv4 route. The checker pairs host seats and
+client reports by ephemeral client key. For each seat in each direction it
+requires delivery of at least 98% of the scheduled updates and 98% of the
+updates handed to Fray. It counts usable updates by sender timestamp after
+one second of warm-up, with a short receive drain. The checker requires each
+transfer to finish in order during play and zero chunks at non-recipients.
+Publish the commands, same-build revision, actual paths, upload measurements,
+and verdicts. Omit join tokens and subscriber addresses.
 
 Each client measures a fixed-length window after one second of warm-up.
 The report provides lower and upper bounds for time-weighted p99 snapshot
@@ -140,7 +225,24 @@ Check for 128 valid chunks per recipient, zero on non-recipients, and all
 clients connected through the window. Take the largest lower bound and the
 largest upper bound across clients to report the interval for the worst
 player. Record client machines and routes as well as seat count when
-comparing runs.
+comparing runs. The checker subtracts the control's worst-player lower bound
+from the bulk arm's worst-player upper bound to find the greatest possible
+increase from independently timed arms.
+
+On Android, Linux and macOS, pass `--clock-group LABEL` to both arms on each
+machine to compare them on the same monotonic clock. Assign one distinct label
+per machine, such as `home` and `remote`, and reuse it across that pair only.
+Keep all machines awake, on the same boot and on the same networks, with the
+same number of seats per machine. Start the second arm within two minutes
+of the first. The unknown clock offset cancels within each group. The checker
+allows 200 ppm combined drift over the full pair and applies the resulting
+bound across groups, even when different machines have the worst player in
+each arm. It intersects this bound with the one from independent echoes.
+Only an increase bounded above by 16,667 µs passes. If the interval straddles
+the limit, the result is inconclusive and the checker exits nonzero.
+
+[RFC 6598 shared space]: https://www.rfc-editor.org/rfc/rfc6598.html
+[iperf3]: https://software.es.net/iperf/invoking.html
 
 ## CI measurements
 

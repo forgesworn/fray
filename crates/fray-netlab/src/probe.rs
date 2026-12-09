@@ -388,6 +388,7 @@ struct Sender {
     interval_us: u64,
     next_at_us: u64,
     count: u64,
+    in_window: u64,
 }
 
 impl Sender {
@@ -397,12 +398,13 @@ impl Sender {
             interval_us: 1_000_000 / u64::from(hz.max(1)),
             next_at_us: 0,
             count: 0,
+            in_window: 0,
         }
     }
 
     /// The sequence number to send now, if one is due. One send for each pass;
     /// a pass that is late by whole intervals does not send a burst.
-    fn due(&mut self, now_us: u64) -> Option<u64> {
+    fn due(&mut self, now_us: u64, window: Option<DeliveryWindow>) -> Option<u64> {
         if now_us < self.next_at_us {
             return None;
         }
@@ -412,6 +414,7 @@ impl Sender {
         }
         let seq = self.count;
         self.count += 1;
+        self.in_window += u64::from(window.is_some_and(|w| w.contains(now_us)));
         Some(seq)
     }
 }
@@ -420,6 +423,7 @@ impl Sender {
 #[derive(Default)]
 pub(crate) struct Recv {
     pub(crate) delivered: u64,
+    in_window: u64,
     stale: u64,
     newest: Option<(u64, u64, u64)>, // seq, sent_us, recv_us
     prev: Option<(u64, u64)>,        // recv_us, sent_us of the last in-order arrival
@@ -552,6 +556,18 @@ pub(crate) fn client_skew(seed: u64, index: usize) -> f64 {
 }
 
 #[derive(Clone, Copy)]
+pub(crate) struct DeliveryWindow {
+    start_us: u64,
+    end_us: u64,
+}
+
+impl DeliveryWindow {
+    fn contains(self, sent_us: u64) -> bool {
+        (self.start_us..self.end_us).contains(&sent_us)
+    }
+}
+
+#[derive(Clone, Copy)]
 pub(crate) struct Timing {
     pub(crate) clock: Clock,
     /// Sends stop and age sampling stops here.
@@ -567,11 +583,15 @@ pub(crate) struct Timing {
     /// every send.
     pub(crate) stats_every_us: u64,
     pub(crate) mixed: Option<MixedWindow>,
+    /// For WAN delivery counts, select the same interval at both ends using
+    /// the timestamp from the sender. The receiver can count a late arrival.
+    pub(crate) delivery_window: Option<DeliveryWindow>,
 }
 
 pub(crate) struct ClientOut {
     pub(crate) recv: Recv,
     pub(crate) sent: u64,
+    sent_in_window: u64,
     pub(crate) disconnected: bool,
     link: Option<LinkReport>,
     trace: Option<ClientTrace>,
@@ -602,6 +622,9 @@ pub(crate) fn client_loop(
                     if let Some(h) = Header::decode(&b) {
                         let arrived = t.clock.now_us();
                         let fresh = recv.on_datagram(arrived, &h, t.shared_clock);
+                        if fresh && t.delivery_window.is_some_and(|w| w.contains(h.sent_us)) {
+                            recv.in_window += 1;
+                        }
                         if let (true, Some(trace)) = (fresh, trace.as_mut()) {
                             trace.fresh(arrived, h.sent_us);
                         }
@@ -634,7 +657,7 @@ pub(crate) fn client_loop(
             if t.sample_age {
                 recv.sample_age(now);
             }
-            if let Some(seq) = sender.due(now) {
+            if let Some(seq) = sender.due(now, t.delivery_window) {
                 handle.send_lossy(recv.header(seq, now).encode(sender.size));
                 if watch.due(now, t.stats_every_us) {
                     watch.sample(handle.link_stats());
@@ -648,6 +671,7 @@ pub(crate) fn client_loop(
     ClientOut {
         recv,
         sent: sender.count,
+        sent_in_window: sender.in_window,
         disconnected,
         link,
         trace,
@@ -657,7 +681,9 @@ pub(crate) fn client_loop(
 pub(crate) struct PeerOut {
     pub(crate) recv: Recv,
     pub(crate) sent: u64,
+    sent_in_window: u64,
     gone: bool,
+    left_during_window: bool,
     watch: LinkWatch,
     link: Option<LinkReport>,
 }
@@ -718,6 +744,7 @@ pub(crate) fn host_passes(
                 HostEvent::PeerLeft { peer, .. } => {
                     if let Some((p, _)) = peers.get_mut(&peer) {
                         p.gone = true;
+                        p.left_during_window |= t.delivery_window.is_some_and(|w| now < w.end_us);
                     }
                     if let Some(bulk) = &mut bulk {
                         bulk.peer_left(peer);
@@ -731,7 +758,10 @@ pub(crate) fn host_passes(
                 HostEvent::Lossy { peer, bytes } => {
                     if let (Some((p, _)), Some(h)) = (peers.get_mut(&peer), Header::decode(&bytes))
                     {
-                        p.recv.on_datagram(t.clock.now_us(), &h, t.shared_clock);
+                        let fresh = p.recv.on_datagram(t.clock.now_us(), &h, t.shared_clock);
+                        if fresh && t.delivery_window.is_some_and(|w| w.contains(h.sent_us)) {
+                            p.recv.in_window += 1;
+                        }
                     }
                 }
                 _ => {}
@@ -751,7 +781,7 @@ pub(crate) fn host_passes(
                 if t.sample_age {
                     p.recv.sample_age(now);
                 }
-                if let Some(seq) = sender.due(now) {
+                if let Some(seq) = sender.due(now, t.delivery_window) {
                     host.send_lossy(*id, p.recv.header(seq, now).encode(sender.size));
                     if p.watch.due(now, t.stats_every_us) {
                         p.watch.sample(host.link_stats(*id));
@@ -777,6 +807,7 @@ pub(crate) fn host_passes(
         .into_iter()
         .map(|(id, (mut p, s))| {
             p.sent = s.count;
+            p.sent_in_window = s.in_window;
             p.link = std::mem::take(&mut p.watch).finish(host.link_stats(id));
             (id, p)
         })
@@ -789,7 +820,9 @@ fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
         PeerOut {
             recv: Recv::default(),
             sent: 0,
+            sent_in_window: 0,
             gone: false,
+            left_during_window: false,
             watch: LinkWatch::default(),
             link: None,
         },
@@ -1101,6 +1134,7 @@ fn run_probe(cfg: &ProbeConfig, mixed_transfer: Option<MixedWindow>) -> Result<R
         shared_clock: true,
         sample_age: true,
         stats_every_us: cfg.link_stats_every_ms * 1000,
+        delivery_window: None,
         mixed: mixed_transfer.map(|window| MixedWindow {
             start_us: send_end_us / 4,
             ..window
@@ -1351,6 +1385,7 @@ pub fn remote_host(
         sample_age: true,
         stats_every_us: 0,
         mixed: None,
+        delivery_window: None,
     };
     let out = host_loop(host, peers, timing, cfg.down_bytes, cfg.down_hz, 1.0);
     Ok(RemoteHostReport {
@@ -1413,6 +1448,7 @@ pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport
         sample_age: true,
         stats_every_us: 0,
         mixed: None,
+        delivery_window: None,
     };
     let mut out = client_loop(client, timing, cfg.up_bytes, cfg.up_hz, 1.0);
     let newest = out.recv.newest.map(|(s, _, _)| s + 1).unwrap_or(0);
@@ -1470,6 +1506,9 @@ const WAN_WARMUP_US: u64 = 1_000_000;
 const WAN_TRANSFER_AT_US: u64 = 2_000_000;
 const WAN_CHUNKS: usize = 128;
 const WAN_QUEUE_BYTES: usize = 3072;
+const WAN_HZ: u32 = 60;
+const WAN_DOWN_BYTES: usize = 1000;
+const WAN_UP_BYTES: usize = 100;
 
 #[derive(Clone, Debug)]
 pub struct WanHostConfig {
@@ -1477,7 +1516,9 @@ pub struct WanHostConfig {
     pub clients: usize,
     pub transfer_clients: usize,
     pub pace_kib: Option<NonZeroU64>,
+    pub bulk_rate: Option<NonZeroU64>,
     pub seconds: f64,
+    pub clock_group: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1486,67 +1527,142 @@ pub struct WanHostReport {
     pub seconds: f64,
     pub snapshots_sent: Vec<u64>,
     pub transfer_clients: usize,
-    pub chunks_submitted_per_recipient: usize,
+    pub chunks_submitted_per_recipient: Option<usize>,
     pub transfer_start_host_us: Option<u64>,
     pub pace_interval_us: Option<u64>,
+    pub bulk_bytes_per_second: Option<NonZeroU64>,
+    pub reliable_chunks_submitted: usize,
+    pub reliable_min_submission_gap_us: Option<u64>,
+    pub offered_updates_per_seat: u64,
+    pub joined_seats: usize,
+    pub seats: Vec<WanHostSeat>,
+    pub clock_anchor: Option<WanClockAnchor>,
 }
 
-fn wan_span_us(seconds: f64) -> Result<u64, String> {
+#[derive(Debug, Serialize)]
+pub struct WanHostSeat {
+    pub client_id: String,
+    pub transfer_recipient: bool,
+    pub left_during_window: bool,
+    pub snapshots_sent: u64,
+    pub inputs_received: u64,
+    pub link: Option<LinkReport>,
+}
+
+/// The range on the machine's monotonic clock that corresponds to this
+/// process's elapsed time zero. Processes on a given boot share this clock.
+#[derive(Debug, Serialize)]
+pub struct WanClockAnchor {
+    pub group: String,
+    pub lower_us: i64,
+    pub upper_us: i64,
+}
+
+fn wan_clock(group: Option<&str>) -> Result<(Clock, Option<WanClockAnchor>), String> {
+    let clock = Clock(Instant::now());
+    let Some(group) = group else {
+        return Ok((clock, None));
+    };
+    if group.trim().is_empty() {
+        return Err("--clock-group needs a nonempty device label".into());
+    }
+    let before = clock.now_us() as i64;
+    let monotonic = system_monotonic_us()?;
+    let after = clock.now_us() as i64;
+    Ok((
+        clock,
+        Some(WanClockAnchor {
+            group: group.into(),
+            lower_us: monotonic - after - 1,
+            upper_us: monotonic - before + 1,
+        }),
+    ))
+}
+
+#[cfg(any(target_os = "android", target_os = "linux", target_os = "macos"))]
+fn system_monotonic_us() -> Result<i64, String> {
+    #[cfg(target_os = "macos")]
+    let id = libc::CLOCK_UPTIME_RAW;
+    #[cfg(any(target_os = "android", target_os = "linux"))]
+    let id = libc::CLOCK_MONOTONIC;
+    let mut time = std::mem::MaybeUninit::<libc::timespec>::uninit();
+    // clock_gettime writes a timespec on success. Use the same clock as Instant.
+    if unsafe { libc::clock_gettime(id, time.as_mut_ptr()) } != 0 {
+        return Err(std::io::Error::last_os_error().to_string());
+    }
+    let time = unsafe { time.assume_init() };
+    let micros = i128::from(time.tv_sec) * 1_000_000 + i128::from(time.tv_nsec) / 1_000;
+    i64::try_from(micros).map_err(|e| e.to_string())
+}
+
+#[cfg(not(any(target_os = "android", target_os = "linux", target_os = "macos")))]
+fn system_monotonic_us() -> Result<i64, String> {
+    Err("--clock-group is available on Android, Linux and macOS".into())
+}
+
+fn wan_delivery_window(seconds: f64) -> Result<DeliveryWindow, String> {
     if !(5.0..=45.0).contains(&seconds) {
         return Err("WAN measurement window must be 5 to 45 seconds".into());
     }
-    Ok((seconds * 1e6) as u64)
+    Ok(DeliveryWindow {
+        start_us: WAN_WARMUP_US,
+        end_us: WAN_WARMUP_US + (seconds * 1e6) as u64,
+    })
 }
 
-fn wait_for_wan_room(
-    host: &HostHandle,
-    peers: &mut Vec<PeerId>,
-    count: usize,
-) -> Result<(), String> {
+fn wait_for_wan_room(host: &HostHandle, count: usize) -> Result<Vec<(PeerId, String)>, String> {
     let deadline = Instant::now() + SETUP_TIMEOUT;
     let waiter = host.waiter();
+    let mut seats = Vec::with_capacity(count);
     while Instant::now() < deadline {
         while let Some(event) = host.poll() {
             match event {
-                HostEvent::PeerJoined { peer, .. } if !peers.contains(&peer) => peers.push(peer),
-                HostEvent::PeerLeft { peer, .. } => peers.retain(|id| *id != peer),
+                HostEvent::PeerJoined { peer, pubkey, .. } => {
+                    seats.push((peer, pubkey.to_hex()));
+                }
+                HostEvent::PeerLeft { peer, .. } => seats.retain(|(id, _)| *id != peer),
                 HostEvent::Failed { reason } => return Err(format!("host failed: {reason}")),
                 _ => {}
             }
         }
-        if peers.len() == count {
-            return Ok(());
+        if seats.len() == count {
+            return Ok(seats);
         }
         waiter.wait(Duration::from_millis(10));
     }
     Err(format!(
         "room setup timed out with {} of {count} clients",
-        peers.len()
+        seats.len()
     ))
 }
 
 /// Start once every configured seat is occupied. The first arrivals get the
 /// transfers. Zero transfer recipients gives the matching control.
 pub fn wan_host(cfg: &WanHostConfig, say: impl FnOnce(u16, &str)) -> Result<WanHostReport, String> {
-    let span_us = wan_span_us(cfg.seconds)?;
+    let window = wan_delivery_window(cfg.seconds)?;
     if !(2..=usize::from(MAX_ROOM)).contains(&cfg.clients) || cfg.transfer_clients > cfg.clients {
         return Err("WAN run needs 2 to 255 clients and at most one transfer per client".into());
+    }
+    if cfg.bulk_rate.is_some() && (cfg.pace_kib.is_some() || cfg.transfer_clients == 0) {
+        return Err(
+            "--bulk-kib needs transfer recipients and cannot be used with --pace-kib".into(),
+        );
     }
     let dir = TempDir::new().map_err(|e| e.to_string())?;
     let mut net = net_config(&dir, true, Some(WAN_QUEUE_BYTES));
     net.quic_port = cfg.port;
     let host = fray_net::host(&net, &Identity::ephemeral(), room_info(cfg.clients));
-    let mut peers = Vec::new();
-    wait_ready(&host, &mut peers)?;
+    wait_ready(&host, &mut Vec::new())?;
     say(
         host.local_addr().ok_or("host has no address")?.port(),
         &host.lan_token(),
     );
-    wait_for_wan_room(&host, &mut peers, cfg.clients)?;
-    let stop_us = WAN_WARMUP_US + span_us + 2_000_000;
+    let seats = wait_for_wan_room(&host, cfg.clients)?;
+    let stop_us = window.end_us + 2_000_000;
     let pace_interval_us = cfg.pace_kib.map(|rate| 1_000_000_u64.div_ceil(rate.get()));
+    let (clock, clock_anchor) = wan_clock(cfg.clock_group.as_deref())?;
     let timing = Timing {
-        clock: Clock(Instant::now()),
+        clock,
         send_end_us: stop_us,
         stop_us,
         mode: LoopMode::Wait(2),
@@ -1558,20 +1674,49 @@ pub fn wan_host(cfg: &WanHostConfig, say: impl FnOnce(u16, &str)) -> Result<WanH
             start_us: WAN_TRANSFER_AT_US,
             chunks: WAN_CHUNKS,
             pace_interval_us,
-            bulk_rate: None,
+            bulk_rate: cfg.bulk_rate,
             slow_receipts: false,
         }),
+        delivery_window: Some(window),
     };
-    let out = host_passes(&host, peers.clone(), timing, 1000, 60, 1.0);
+    let peers = seats.iter().map(|(peer, _)| *peer).collect();
+    let out = host_passes(&host, peers, timing, WAN_DOWN_BYTES, WAN_HZ, 1.0);
     host.shutdown();
+    let reliable_chunks_submitted = if cfg.bulk_rate.is_some() {
+        out.transfer.submitted
+    } else {
+        out.transfer.submitted * cfg.transfer_clients
+    };
     Ok(WanHostReport {
         clients: cfg.clients,
         seconds: cfg.seconds,
-        snapshots_sent: peers.iter().map(|id| out.peers[id].sent).collect(),
+        snapshots_sent: seats.iter().map(|(id, _)| out.peers[id].sent).collect(),
         transfer_clients: cfg.transfer_clients,
-        chunks_submitted_per_recipient: out.transfer.submitted,
+        chunks_submitted_per_recipient: cfg.bulk_rate.is_none().then_some(out.transfer.submitted),
         transfer_start_host_us: out.transfer.first_us,
         pace_interval_us,
+        bulk_bytes_per_second: cfg.bulk_rate,
+        reliable_chunks_submitted,
+        reliable_min_submission_gap_us: out.transfer.min_gap_us,
+        offered_updates_per_seat: ((window.end_us - window.start_us) * u64::from(WAN_HZ))
+            .div_ceil(1_000_000),
+        joined_seats: out.peers.len(),
+        clock_anchor,
+        seats: seats
+            .into_iter()
+            .enumerate()
+            .map(|(index, (peer, client_id))| {
+                let out = &out.peers[&peer];
+                WanHostSeat {
+                    client_id,
+                    transfer_recipient: index < cfg.transfer_clients,
+                    left_during_window: out.left_during_window,
+                    snapshots_sent: out.sent_in_window,
+                    inputs_received: out.recv.in_window,
+                    link: out.link.clone(),
+                }
+            })
+            .collect(),
     })
 }
 
@@ -1584,29 +1729,40 @@ pub struct WanFreshness {
 
 #[derive(Debug, Serialize)]
 pub struct WanClientReport {
+    pub client_id: String,
     pub seconds: f64,
     pub disconnected: bool,
     pub delivered_snapshots: u64,
+    pub snapshots_received_in_window: u64,
+    pub inputs_sent_in_window: u64,
+    pub bulk_bytes_per_second: Option<NonZeroU64>,
     pub freshness: Option<WanFreshness>,
     pub reliable_chunks_received: usize,
     pub invalid_reliable_chunks: usize,
     pub transfer_complete_client_us: Option<u64>,
     pub link: Option<LinkReport>,
+    pub clock_anchor: Option<WanClockAnchor>,
 }
 
 /// Measure freshness for `seconds` after a one-second gameplay warm-up.
 /// Bounds assume both monotonic clocks have at most 200 ppm combined drift.
-pub fn wan_probe(dial: &Dial, seconds: f64) -> Result<WanClientReport, String> {
-    let span_us = wan_span_us(seconds)?;
+pub fn wan_probe(
+    dial: &Dial,
+    seconds: f64,
+    bulk_rate: Option<NonZeroU64>,
+    clock_group: Option<&str>,
+) -> Result<WanClientReport, String> {
+    let window = wan_delivery_window(seconds)?;
     let dir = TempDir::new().map_err(|e| e.to_string())?;
     let net = net_config(&dir, false, Some(WAN_QUEUE_BYTES));
-    let client = fray_net::join_addr(&net, &Identity::ephemeral(), dial.addr, &dial.token);
+    let identity = Identity::ephemeral();
+    let client = fray_net::join_addr(&net, &identity, dial.addr, &dial.token);
     wait_client(&client, true)?;
-    let end_us = WAN_WARMUP_US + span_us;
+    let (clock, clock_anchor) = wan_clock(clock_group)?;
     let timing = Timing {
-        clock: Clock(Instant::now()),
-        send_end_us: end_us,
-        stop_us: end_us + 500_000,
+        clock,
+        send_end_us: window.end_us,
+        stop_us: window.end_us + 500_000,
         mode: LoopMode::Wait(2),
         shared_clock: false,
         sample_age: false,
@@ -1616,28 +1772,42 @@ pub fn wan_probe(dial: &Dial, seconds: f64) -> Result<WanClientReport, String> {
             start_us: 0,
             chunks: WAN_CHUNKS,
             pace_interval_us: None,
-            bulk_rate: None,
+            bulk_rate,
             slow_receipts: false,
         }),
+        delivery_window: Some(window),
     };
-    let out = client_loop(client, timing, 100, 60, 1.0);
+    let out = client_loop(client, timing, WAN_UP_BYTES, WAN_HZ, 1.0);
     let trace = out.trace.ok_or("WAN trace missing")?;
     let freshness = out.recv.clock_offset.map(|offset| {
         let clock_offset = offset.allow_drift(timing.stop_us);
         WanFreshness {
             clock_offset,
-            age_lower: trace.freshness_with_offset(WAN_WARMUP_US, end_us, clock_offset.upper_us),
-            age_upper: trace.freshness_with_offset(WAN_WARMUP_US, end_us, clock_offset.lower_us),
+            age_lower: trace.freshness_with_offset(
+                window.start_us,
+                window.end_us,
+                clock_offset.upper_us,
+            ),
+            age_upper: trace.freshness_with_offset(
+                window.start_us,
+                window.end_us,
+                clock_offset.lower_us,
+            ),
         }
     });
     Ok(WanClientReport {
+        client_id: identity.pubkey().to_hex(),
         seconds,
         disconnected: out.disconnected,
         delivered_snapshots: out.recv.delivered,
+        snapshots_received_in_window: out.recv.in_window,
+        inputs_sent_in_window: out.sent_in_window,
+        bulk_bytes_per_second: bulk_rate,
         freshness,
         reliable_chunks_received: trace.chunks_received,
         invalid_reliable_chunks: trace.invalid_chunks,
         transfer_complete_client_us: trace.completed_at_us,
         link: out.link,
+        clock_anchor,
     })
 }
