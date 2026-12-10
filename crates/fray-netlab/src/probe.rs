@@ -1639,6 +1639,37 @@ fn wait_for_wan_room(host: &HostHandle, count: usize) -> Result<Vec<(PeerId, Str
 /// Start once every configured seat is occupied. The first arrivals get the
 /// transfers. Zero transfer recipients gives the matching control.
 pub fn wan_host(cfg: &WanHostConfig, say: impl FnOnce(u16, &str)) -> Result<WanHostReport, String> {
+    wan_host_inner(cfg, None, say)
+}
+
+/// Host a room-code WAN run with one explicitly selected address observer.
+pub fn wan_host_by_code(
+    cfg: &WanHostConfig,
+    stun: &str,
+    say: impl FnOnce(u16, &str),
+) -> Result<WanHostReport, String> {
+    wan_host_inner(cfg, Some(stun), say)
+}
+
+fn wan_net_config(dir: &TempDir, host: bool, stun: Option<&str>) -> NetConfig {
+    let mut net = net_config(dir, host, Some(WAN_QUEUE_BYTES));
+    if let Some(endpoint) = stun {
+        net.relays = fray_net::DEFAULT_RELAYS
+            .iter()
+            .map(|url| url.to_string())
+            .collect();
+        net.stun = vec![endpoint.to_owned()];
+        // Exercise hole punching without creating an automatic router forward.
+        net.vpn_active = true;
+    }
+    net
+}
+
+fn wan_host_inner(
+    cfg: &WanHostConfig,
+    stun: Option<&str>,
+    say: impl FnOnce(u16, &str),
+) -> Result<WanHostReport, String> {
     let window = wan_delivery_window(cfg.seconds)?;
     if !(2..=usize::from(MAX_ROOM)).contains(&cfg.clients) || cfg.transfer_clients > cfg.clients {
         return Err("WAN run needs 2 to 255 clients and at most one transfer per client".into());
@@ -1649,14 +1680,23 @@ pub fn wan_host(cfg: &WanHostConfig, say: impl FnOnce(u16, &str)) -> Result<WanH
         );
     }
     let dir = TempDir::new().map_err(|e| e.to_string())?;
-    let mut net = net_config(&dir, true, Some(WAN_QUEUE_BYTES));
+    let mut net = wan_net_config(&dir, true, stun);
     net.quic_port = cfg.port;
     let host = fray_net::host(&net, &Identity::ephemeral(), room_info(cfg.clients));
     wait_ready(&host, &mut Vec::new())?;
-    say(
-        host.local_addr().ok_or("host has no address")?.port(),
-        &host.lan_token(),
-    );
+    let port = host.local_addr().ok_or("host has no address")?.port();
+    if stun.is_some() {
+        let deadline = Instant::now() + SETUP_TIMEOUT;
+        while host.relays_connected().0 == 0 {
+            if host.is_closed() || Instant::now() >= deadline {
+                return Err("room-code host could not connect to a signalling relay".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        say(port, host.code());
+    } else {
+        say(port, &host.lan_token());
+    }
     let seats = wait_for_wan_room(&host, cfg.clients)?;
     let stop_us = window.end_us + 2_000_000;
     let pace_interval_us = cfg.pace_kib.map(|rate| 1_000_000_u64.div_ceil(rate.get()));
@@ -1752,11 +1792,49 @@ pub fn wan_probe(
     bulk_rate: Option<NonZeroU64>,
     clock_group: Option<&str>,
 ) -> Result<WanClientReport, String> {
+    wan_probe_inner(WanJoin::Address(dial), seconds, bulk_rate, clock_group)
+}
+
+/// Join a room-code WAN run using the same observer as the host.
+pub fn wan_probe_by_code(
+    code: &str,
+    stun: &str,
+    seconds: f64,
+    bulk_rate: Option<NonZeroU64>,
+    clock_group: Option<&str>,
+) -> Result<WanClientReport, String> {
+    wan_probe_inner(
+        WanJoin::Code { code, stun },
+        seconds,
+        bulk_rate,
+        clock_group,
+    )
+}
+
+enum WanJoin<'a> {
+    Address(&'a Dial),
+    Code { code: &'a str, stun: &'a str },
+}
+
+fn wan_probe_inner(
+    join: WanJoin<'_>,
+    seconds: f64,
+    bulk_rate: Option<NonZeroU64>,
+    clock_group: Option<&str>,
+) -> Result<WanClientReport, String> {
     let window = wan_delivery_window(seconds)?;
     let dir = TempDir::new().map_err(|e| e.to_string())?;
-    let net = net_config(&dir, false, Some(WAN_QUEUE_BYTES));
     let identity = Identity::ephemeral();
-    let client = fray_net::join_addr(&net, &identity, dial.addr, &dial.token);
+    let client = match join {
+        WanJoin::Address(dial) => {
+            let net = wan_net_config(&dir, false, None);
+            fray_net::join_addr(&net, &identity, dial.addr, &dial.token)
+        }
+        WanJoin::Code { code, stun } => {
+            let net = wan_net_config(&dir, false, Some(stun));
+            fray_net::join(&net, &identity, code)
+        }
+    };
     wait_client(&client, true)?;
     let (clock, clock_anchor) = wan_clock(clock_group)?;
     let timing = Timing {
