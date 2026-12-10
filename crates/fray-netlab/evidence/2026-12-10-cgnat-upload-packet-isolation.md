@@ -97,3 +97,47 @@ column, subtract each flow's median tap-to-tap time in the idle phase
 before computing the per-tick median and selecting its maximum.
 The loaded-phase upload mean uses the complete one-second receipt
 buckets inside the analysis phase.
+
+## Comparing two competing upload rates with Fray bulk
+
+The same wired home host, off-site Linux client and giffgaff LTE Pixel
+ran four 30-second pairs at revision
+`3494bf12e5761d07c04d8036de267f10cc773d46`. Each arm had 16 seats at
+60 Hz, with one seat on the Pixel and 15 on the wired Linux client. Both
+arms received a paced, receiver-counted TCP upload for the full gameplay
+window. Each bulk arm sent four ordered 128 KiB transfers at 96 KiB/s
+total, with one recipient on LTE. The two pairs at each upload rate used
+opposite arm orders. The phone used cellular binding with Wi-Fi enabled.
+The temporary UDP forward and source-scoped firewall rules were removed
+between batches and after the final pair.
+
+| Pair and order | Target upload, Mbit/s | Measured upload control / bulk, Mbit/s | Home Ethernet TX control / bulk, Mbit/s | Minimum control snapshots / inputs | Minimum bulk snapshots / inputs | Worst-player p99 increase | Verifier |
+| --- | ---: | ---: | ---: | ---: | ---: | --- | --- |
+| 1, control first | 1.75 | 1.744 / 1.740 | 10.231 / 10.403 | 1796 / 1800 | 1795 / 1800 | −17.852 to +16.193 ms | Pass |
+| 2, bulk first | 3.50 | 3.467 / 3.441 | 12.090 / 12.221 | 1799 / 1800 | 1799 / 1799 | −16.340 to +16.925 ms | Inconclusive |
+| 3, control first | 3.50 | 3.421 / 3.409 | 12.011 / 12.178 | 1795 / 1800 | 1798 / 1800 | −17.496 to +15.623 ms | Pass |
+| 4, bulk first | 1.75 | 1.741 / 1.746 | 10.244 / 10.399 | 1796 / 1800 | 1799 / 1800 | −17.262 to +16.295 ms | Pass |
+
+All 16 transfers completed in order, each within 5.882 seconds of the
+first bulk submission. Both pairs at 1.75 Mbit/s passed the 16.667 ms
+p99 budget. At 3.50 Mbit/s, one pair passed and the other's upper bound
+exceeded the budget by 0.258 ms. The p99 intervals overlap across both
+rates. This series leaves the effect of reducing the competing upload on
+worst-player p99 age unresolved.
+
+Before the measured series, a 1.75 Mbit/s control completed and the
+matching bulk arm disconnected the LTE seat before it received its first
+snapshot. A second attempt exceeded the controller's host-report
+deadline. The controller then allowed time for seating, gameplay and
+report collection, and the full series restarted.
+
+To reproduce the pairs, use the [direct IPv4 setup](../wan-field-results.md#direct-ipv4-with-time-series-samples),
+with 30 measured seconds, the specified upload rates and the listed arm
+order. Launch the LTE seat first, then launch the wired probes at 250 ms
+intervals about four seconds later. Confirm the host assigned four
+recipients for each bulk arm, including the LTE seat. The
+[per-seat archive](2026-12-10-cgnat-upload-headroom.jsonl.gz) retains
+anonymous seat labels, clock anchors, delivery and transfer counters,
+the receiver-counted upload and home Ethernet TX series. Unpack it and
+run the [paired checker](../wan-field-results.md#paired-clock-ipv4-results)
+with `FAMILY=ipv4` and `PAIR=1` through `4`. Expect exits 0, 1, 0 and 0.
