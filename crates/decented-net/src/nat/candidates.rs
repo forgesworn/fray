@@ -48,6 +48,25 @@ impl CandidateKind {
     }
 }
 
+/// Log only allowlisted candidate types. Candidate strings and addresses are
+/// supplied by the other peer and never belong in this trace.
+pub(crate) fn trace_candidates(stage: &str, candidates: &[Candidate]) {
+    if !log::log_enabled!(target: "fray_join", log::Level::Debug) {
+        return;
+    }
+    let (mut lan, mut v6, mut upnp, mut stun, mut other) = (0, 0, 0, 0, 0);
+    for candidate in candidates {
+        match CandidateKind::parse(&candidate.kind) {
+            Some(CandidateKind::Lan) => lan += 1,
+            Some(CandidateKind::V6) => v6 += 1,
+            Some(CandidateKind::Upnp) => upnp += 1,
+            Some(CandidateKind::Stun) => stun += 1,
+            None => other += 1,
+        }
+    }
+    log::debug!(target: "fray_join", "stage={stage} lan={lan} v6={v6} upnp={upnp} stun={stun} other={other}");
+}
+
 /// At most this many candidates of any one kind are offered. With four kinds
 /// that is exactly [`MAX_CANDIDATE_ADDRS`]: a machine with a pile of global
 /// IPv6 addresses cannot push its own UPnP and STUN (IPv4) entries off the end

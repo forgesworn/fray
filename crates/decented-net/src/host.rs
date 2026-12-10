@@ -1741,6 +1741,7 @@ impl HostTask {
             online,
             mapping,
         } = net;
+        crate::nat::candidates::trace_candidates("host_candidates", &announced);
         if let Ok(mut a) = self.shared.local_addr.lock() {
             *a = local;
         }
@@ -2295,6 +2296,7 @@ impl HostTask {
         // Rate-limit new sessions: each one costs an answer and punches.
         offers.recent.retain(|t| t.elapsed() < NEW_SESSION_WINDOW);
         if offers.recent.len() >= MAX_NEW_SESSIONS {
+            log::debug!(target: "fray_join", "stage=offer_rate_limited");
             log::debug!("[host] too many new join sessions; ignoring an offer");
             return;
         }
@@ -2343,7 +2345,9 @@ impl HostTask {
             // Before it goes out: the joiner dials only after it has the answer.
             self.shared.record_answer_key(&offer.session, event.pubkey);
         }
-        let _ = relay.publish(&event);
+        let queued = relay.publish(&event).is_ok();
+        log::debug!(target: "fray_join", "stage=offer_answer accepted={} queued={queued}", refusal.is_none());
+        crate::nat::candidates::trace_candidates("offer_candidates", &offer.candidates);
         let targets = punch_targets(&offer.candidates);
         if public_key.is_some() {
             log::info!(
@@ -2768,6 +2772,7 @@ fn seat_refusal(shared: &Shared, peer_count: usize) -> Option<u32> {
 /// says who it is only after verifying that welcome, and is checked against
 /// the kick deny-list and seated only then.
 pub(crate) async fn accept_peer(incoming: quinn::Incoming, shared: Arc<Shared>) {
+    log::debug!(target: "fray_join", "stage=quic_incoming ipv6={}", crate::nat::addr::canonical(incoming.remote_address()).is_ipv6());
     accept_arriving(Arriving::Incoming(incoming), shared).await
 }
 

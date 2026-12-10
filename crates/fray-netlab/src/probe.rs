@@ -1478,20 +1478,27 @@ fn wait_client(client: &ClientHandle, first_state: bool) -> Result<(), String> {
         while let Some(ev) = client.poll() {
             match ev {
                 ClientEvent::Connected { .. } if !first_state => return Ok(()),
+                ClientEvent::Connected { path, .. } => {
+                    log::debug!(target: "fray_join", "stage=admitted path={path:?}");
+                }
                 ClientEvent::Lossy(bytes) if first_state && Header::decode(&bytes).is_some() => {
-                    return Ok(())
+                    log::debug!(target: "fray_join", "stage=first_snapshot");
+                    return Ok(());
                 }
                 ClientEvent::Failed { stage, reason } => {
+                    log::debug!(target: "fray_join", "stage=join_failed at={stage:?}");
                     return Err(format!("join failed at {stage:?}: {reason}"));
                 }
                 ClientEvent::Disconnected { reason } => {
-                    return Err(format!("disconnected: {reason:?}"))
+                    log::debug!(target: "fray_join", "stage=disconnected");
+                    return Err(format!("disconnected: {reason:?}"));
                 }
                 _ => {}
             }
         }
         waiter.wait(Duration::from_millis(10));
     }
+    log::debug!(target: "fray_join", "stage=setup_timeout waiting_for_snapshot={first_state}");
     Err(if first_state {
         "first state timed out"
     } else {
@@ -1619,6 +1626,7 @@ fn wait_for_wan_room(host: &HostHandle, count: usize) -> Result<Vec<(PeerId, Str
             match event {
                 HostEvent::PeerJoined { peer, pubkey, .. } => {
                     seats.push((peer, pubkey.to_hex()));
+                    log::debug!(target: "fray_join", "stage=seat_joined seated={} expected={count}", seats.len());
                 }
                 HostEvent::PeerLeft { peer, .. } => seats.retain(|(id, _)| *id != peer),
                 HostEvent::Failed { reason } => return Err(format!("host failed: {reason}")),
@@ -1630,6 +1638,7 @@ fn wait_for_wan_room(host: &HostHandle, count: usize) -> Result<Vec<(PeerId, Str
         }
         waiter.wait(Duration::from_millis(10));
     }
+    log::debug!(target: "fray_join", "stage=room_timeout seated={} expected={count}", seats.len());
     Err(format!(
         "room setup timed out with {} of {count} clients",
         seats.len()
@@ -1671,8 +1680,8 @@ fn wan_host_inner(
     say: impl FnOnce(u16, &str),
 ) -> Result<WanHostReport, String> {
     let window = wan_delivery_window(cfg.seconds)?;
-    if !(2..=usize::from(MAX_ROOM)).contains(&cfg.clients) || cfg.transfer_clients > cfg.clients {
-        return Err("WAN run needs 2 to 255 clients and at most one transfer per client".into());
+    if !(1..=usize::from(MAX_ROOM)).contains(&cfg.clients) || cfg.transfer_clients > cfg.clients {
+        return Err("WAN run needs 1 to 255 clients and at most one transfer per client".into());
     }
     if cfg.bulk_rate.is_some() && (cfg.pace_kib.is_some() || cfg.transfer_clients == 0) {
         return Err(
@@ -1693,6 +1702,7 @@ fn wan_host_inner(
             }
             thread::sleep(Duration::from_millis(50));
         }
+        log::debug!(target: "fray_join", "stage=relay_connected");
         say(port, host.code());
     } else {
         say(port, &host.lan_token());
