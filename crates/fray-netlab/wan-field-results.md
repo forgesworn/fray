@@ -628,3 +628,145 @@ out on Ethernet and zero advertisements come back. Neither home Mac had
 an IPv6 default route. To run the native IPv6 test, use a residential
 connection with a global prefix and verify inbound UDP with the
 [two-seat preflight](README.md#native-ipv6-preflight).
+
+## Direct IPv4 with time-series samples
+
+On 10 December 2026, both ends ran Netlab's WAN sampling build at
+`b948d97e77ccdba1cdc8ad81fb6ce0b87b07b500`. The wired ARM64 Linux host used
+Virgin Media broadband and a temporary UDP 47800 forward. All 16 Android
+probes ran on one handset, bound to giffgaff LTE with Wi-Fi enabled. A UDP
+preflight confirmed a private `10/8` modem address and a distinct public IPv4
+source at the host. Two direct Fray seats each received all 300 preflight
+snapshots. The measured arms used a direct address and temporary token, with
+IPv4 confirmed in every host and client report.
+
+| Pair and order | Measured upload, control / bulk | Control minimum snapshots / inputs | Bulk minimum snapshots / inputs | Ordered transfers | Worst-player p99 increase | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1, control first | 3.464 / 3.495 Mbit/s | 601 / 599 | 600 / 600 | 4/4 | −46.925 to −24.916 ms | Pass |
+| 2, bulk first | 3.497 / 3.496 Mbit/s | 588 / 592 | 600 / 599 | 4/4 | −93.498 to −72.318 ms | Pass |
+| 3, control first | 3.456 / 3.450 Mbit/s | 600 / 600 | 600 / 600 | 4/4 | −47.244 to −21.666 ms | Pass |
+| 4, bulk first | 3.484 / 3.449 Mbit/s | 600 / 599 | 600 / 599 | 4/4 | +28.766 to +53.820 ms | Above one tick |
+
+All 16 transfers completed in order, each within 5.90 seconds. The three
+passing pairs included both run orders. The fourth pair reproduced an
+increase greater than one tick even though it passed delivery and finished
+every transfer. At the 99th percentile across sampled host QUIC links in
+that pair, smoothed RTT was 85.4 ms in the control and 99.1 ms in the bulk arm.
+The seat with the highest snapshot-age upper bound was outside the four
+transfer recipients. The separately sampled upload TCP RTT ranged from
+53.6–66.0 ms in the control and 56.6–65.5 ms in the bulk arm. There were zero
+host datagram send overflows and zero additional bytes retransmitted on the
+upload socket during either measurement window. TCP to the off-site receiver
+and QUIC to a cellular handset take different paths beyond the shared home
+uplink. These measurements leave the source of the QUIC spike open.
+
+In pair 2's gameplay-only arm, the worst player received exactly 98% of
+offered snapshots, and the worst p99 age was between 150.0 and 199.7 ms.
+The two seats with 588 snapshots each recorded four host datagram send
+overflows over the connection. All seats had 600 snapshots submitted during
+that arm. These counters include warm-up and can establish drop activity on
+the connection. The time-series queue gauge can miss peaks between samples.
+
+See the [sanitised per-seat and reference reports](evidence/2026-12-10-cgnat-rtt.jsonl).
+Replay pairs 1 through 4 with the [paired checker](#paired-clock-ipv4-results),
+`FAMILY=ipv4` and
+`EVIDENCE=crates/fray-netlab/evidence/2026-12-10-cgnat-rtt.jsonl`.
+
+Use the [address-and-token WAN commands](README.md#mixed-traffic-across-machines)
+and [forwarded setup](#repeat-the-forwarded-test), with `--clock-group wired-home`
+on the host and `--clock-group lte-pixel` on the clients. Use 10-second arms
+and a 0.25-second interval between client launches. Keep the host and client
+bulk arguments at `--bulk-kib 96`, with `--transfer-clients 4` on the host in
+the bulk arm. The separate TCP upload targeted 3.5 Mbit/s for 34 seconds per
+arm. The off-site receiver confirmed the transferred bytes and the home
+public source, and monotonic-clock bounds confirmed upload coverage throughout
+each measurement window. The same receiver also ran the SSH echo below. The
+test removed the router lease and scoped Linux firewall rule after each batch.
+An SSH echo readiness timeout delayed the start of pair 4. Both measured
+arms of that pair ran after a new preflight.
+
+### Measuring the wired reference
+
+Run a small echo over a separate SSH connection to the same off-site
+receiver while Netlab and the paced upload are running. Start it a few
+seconds before the competing upload. Use the wired home host so the echo
+timestamps share the monotonic clock used by the host's `--clock-group`.
+The echo measures round-trip time including SSH and both systems' scheduling.
+Its traffic does not traverse the cellular network. The reference can show
+whether latency rises on the wired path at the same time, but its TCP
+packets may queue differently from Fray's UDP packets.
+
+For the measured runs, both the echo and upload used separate SSH connections
+from the controller through the wired Linux host as an SSH proxy. The echo
+samples also include delay on the controller leg. A separate SSH channel
+bounded the controller clock against Linux before and after each arm. Each
+`reference.samples` row contains estimated transmit time on the host's
+elapsed clock and echo RTT, both in microseconds. `reference.clock_error_us`
+gives the alignment uncertainty. Read TCP statistics on Linux as shown below
+to examine the home-to-receiver connection directly.
+
+```sh
+python3 - "$SSH_RECEIVER" <<'PY' > wired-reference.jsonl
+import json
+import select
+import shlex
+import subprocess
+import sys
+import time
+
+echo = 'import sys\nfor _ in sys.stdin: print("echo", flush=True)'
+command = ["ssh", "-4", "-S", "none", "-o", "BatchMode=yes", sys.argv[1],
+           shlex.join(["python3", "-c", echo])]
+with subprocess.Popen(command, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as peer:
+    def sample(timeout):
+        began = time.monotonic_ns() // 1000
+        peer.stdin.write(b"tick\n")
+        peer.stdin.flush()
+        if not select.select([peer.stdout], [], [], timeout)[0]:
+            raise TimeoutError("wired reference did not reply")
+        if peer.stdout.readline() != b"echo\n":
+            raise RuntimeError("wired reference closed")
+        return began, time.monotonic_ns() // 1000 - began
+
+    sample(10)  # Wait for SSH setup before recording.
+    deadline = time.monotonic() + 45
+    while time.monotonic() < deadline:
+        sent, rtt = sample(3)
+        print(json.dumps({"sent_monotonic_us": sent, "rtt_us": rtt}), flush=True)
+        time.sleep(max(0, (sent + 100_000 - time.monotonic_ns() // 1000) / 1e6))
+    peer.stdin.close()
+    assert peer.wait(timeout=5) == 0
+PY
+```
+
+For each sample, subtract the host report's `clock_anchor.upper_us` and
+`clock_anchor.lower_us` from `sent_monotonic_us` to bound the sample's time
+relative to the start of the Fray run. Use 1–11 seconds of the host's run
+clock for the gameplay window. Compare with the 250 ms link samples on the
+host, and use the client clock anchors and echo offset bounds for the
+handset. Check the gameplay-only arm even if every bulk transfer succeeds.
+
+For a measurement taken directly on Linux, sample the competing upload
+socket's TCP statistics. Use the actual receiver IPv4 address and port.
+
+```sh
+ss -4 -nti "dst $SSH_RECEIVER_IPV4 and dport = :22"
+```
+
+Repeat every 100 ms while the upload is active. Record the process's Linux
+monotonic time immediately before and after each read. When the upload and
+echo share the receiver, follow the connection whose `bytes_sent` counter
+advances at the upload rate. Save its `rtt` in microseconds and cumulative
+`bytes_sent` and `bytes_retrans` counters. The field evidence records each
+`upload.tcp_samples` row as midpoint on the host's elapsed clock, timing
+uncertainty in microseconds, smoothed RTT in microseconds, sent bytes, and
+retransmitted bytes. These samples describe the loaded TCP connection.
+
+### Native IPv6 recheck
+
+The wired home host still had only link-local IPv6 and no IPv6 default
+route. After three Router Solicitations on Ethernet, a capture saw zero
+Router Advertisements. The home Mac's Wi-Fi also had no global IPv6 address.
+The off-site receiver had a global IPv6 address and IPv6 default route.
+The residential run needs a home uplink with a routed IPv6 prefix and the
+two-seat inbound UDP preflight above.

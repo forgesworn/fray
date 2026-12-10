@@ -175,6 +175,20 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
         assert_eq!(result.transfer_complete_client_us.is_some(), index == 0);
         assert!((1..=seat.snapshots_sent).contains(&result.snapshots_received_in_window));
         assert!((1..=result.inputs_sent_in_window).contains(&seat.inputs_received));
+        for link in [seat.link.as_ref().unwrap(), result.link.as_ref().unwrap()] {
+            assert!(link.samples.len() > 1);
+            assert!(link
+                .samples
+                .iter()
+                .any(|sample| sample.gameplay_received > 0));
+            assert!(link.samples.windows(2).all(|pair| {
+                pair[1].elapsed_us - pair[0].elapsed_us >= 250_000
+                    && pair[1].gameplay_submitted > pair[0].gameplay_submitted
+                    && pair[1].gameplay_received >= pair[0].gameplay_received
+                    && pair[1].lost_packets >= pair[0].lost_packets
+                    && pair[1].sent_packets >= pair[0].sent_packets
+            }));
+        }
         let bounds = result.freshness.as_ref().unwrap();
         assert!(bounds.age_lower.p99_age_us.unwrap() <= bounds.age_upper.p99_age_us.unwrap());
         if let (Some(host), Some(client)) = (&host.clock_anchor, &result.clock_anchor) {
