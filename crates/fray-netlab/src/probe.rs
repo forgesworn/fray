@@ -218,10 +218,13 @@ pub struct LinkReport {
     pub lossy_send_overflows: u64,
     pub lossy_send_refused: u64,
     pub lossy_inbound_dropped: u64,
+    /// WAN measurements retain intermediate samples on the local run clock.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub samples: Vec<WanLinkSample>,
 }
 
 impl LinkReport {
-    fn new(s: &LinkStats, peak: u32) -> LinkReport {
+    fn new(s: &LinkStats, peak: u32, samples: Vec<WanLinkSample>) -> LinkReport {
         LinkReport {
             udp_address_family: s.udp_address_family.map(|family| match family {
                 UdpAddressFamily::Ipv4 => "ipv4",
@@ -243,8 +246,21 @@ impl LinkReport {
             lossy_send_overflows: s.lossy_send_overflows,
             lossy_send_refused: s.lossy_send_refused,
             lossy_inbound_dropped: s.lossy_inbound_dropped,
+            samples,
         }
     }
+}
+
+/// Cumulative counters and the current QUIC RTT at one point in a WAN run.
+#[derive(Clone, Debug, Serialize)]
+pub struct WanLinkSample {
+    pub elapsed_us: u64,
+    pub gameplay_submitted: u64,
+    pub gameplay_received: u64,
+    pub rtt_us: u32,
+    pub sent_packets: u64,
+    pub lost_packets: u64,
+    pub lossy_send_queue_bytes: u32,
 }
 
 /// Keeps an end's last link statistics and the largest queue reading.
@@ -254,6 +270,7 @@ pub(crate) struct LinkWatch {
     peak_queue: u32,
     /// When the last reading was taken (the run's clock), if any.
     read_at_us: Option<u64>,
+    samples: Vec<WanLinkSample>,
 }
 
 impl LinkWatch {
@@ -274,11 +291,27 @@ impl LinkWatch {
         }
     }
 
+    fn sample_gameplay(&mut self, stats: Option<LinkStats>, wan: bool, sent: u64, recv: u64) {
+        if let (Some(s), Some(elapsed_us), true) = (stats, self.read_at_us, wan) {
+            self.samples.push(WanLinkSample {
+                elapsed_us,
+                gameplay_submitted: sent,
+                gameplay_received: recv,
+                rtt_us: s.rtt_us,
+                sent_packets: s.sent_packets,
+                lost_packets: s.lost_packets,
+                lossy_send_queue_bytes: s.lossy_send_queue_bytes,
+            });
+        }
+        self.sample(stats);
+    }
+
     /// One last reading (if the link is still up), then the report from the
     /// newest reading there is.
     fn finish(mut self, last: Option<LinkStats>) -> Option<LinkReport> {
         self.sample(last);
-        self.last.map(|s| LinkReport::new(&s, self.peak_queue))
+        self.last
+            .map(|s| LinkReport::new(&s, self.peak_queue, self.samples))
     }
 }
 
@@ -660,7 +693,12 @@ pub(crate) fn client_loop(
             if let Some(seq) = sender.due(now, t.delivery_window) {
                 handle.send_lossy(recv.header(seq, now).encode(sender.size));
                 if watch.due(now, t.stats_every_us) {
-                    watch.sample(handle.link_stats());
+                    watch.sample_gameplay(
+                        handle.link_stats(),
+                        t.delivery_window.is_some(),
+                        sender.count,
+                        recv.delivered,
+                    );
                 }
             }
         }
@@ -784,7 +822,12 @@ pub(crate) fn host_passes(
                 if let Some(seq) = sender.due(now, t.delivery_window) {
                     host.send_lossy(*id, p.recv.header(seq, now).encode(sender.size));
                     if p.watch.due(now, t.stats_every_us) {
-                        p.watch.sample(host.link_stats(*id));
+                        p.watch.sample_gameplay(
+                            host.link_stats(*id),
+                            t.delivery_window.is_some(),
+                            sender.count,
+                            p.recv.delivered,
+                        );
                     }
                 }
             }

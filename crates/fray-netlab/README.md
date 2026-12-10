@@ -152,6 +152,14 @@ span networks, stagger arrivals to keep the recipient networks the same in
 both repetitions and verify the assignments using the client keys in the
 reports. The burst and per-recipient `--pace-kib` modes are also available.
 
+The WAN reports include per-seat `link.samples` taken at least 250 ms apart
+while gameplay is being submitted. Each sample records elapsed time on the
+local run clock, cumulative gameplay submissions and fresh arrivals, QUIC's
+smoothed RTT and packet counters, and the current datagram queue size. Use
+`--clock-group` to relate each report to that device's monotonic clock. The
+samples include warm-up and do not replace the measurement-window counts
+used for qualification. A pause in the game loop can also delay a sample.
+
 ### Field routes and competing upload
 
 Run on equipment and networks you control. For the native IPv6 run, use a
