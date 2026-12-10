@@ -773,6 +773,9 @@ two-seat inbound UDP preflight above.
 
 ## Snapshot timing against a second QUIC route
 
+See the [IPv4 packet timing follow-up](evidence/2026-12-10-cgnat-packet-timing.md)
+for timing at the home and off-site Linux network interfaces.
+
 On 10 December 2026, the wired Linux host, giffgaff LTE Pixel and off-site
 x86-64 Linux machine ran Netlab at `3494bf12e5761d07c04d8036de267f10cc773d46`.
 The Pixel used a per-process cellular bind with Wi-Fi enabled. UDP preflights
