@@ -26,7 +26,9 @@ use fray_net::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::mixed::{BulkTransfer, ClientTrace, Freshness, MixedReport, MixedWindow, TransferSend};
+use crate::mixed::{
+    BulkTransfer, ClientTrace, Freshness, MixedReport, MixedWindow, SnapshotArrival, TransferSend,
+};
 use crate::shaper::{HostUplink, Profile, Rng, Shaper, ShaperStats};
 
 /// The app tag of every room the probe opens.
@@ -659,7 +661,7 @@ pub(crate) fn client_loop(
                             recv.in_window += 1;
                         }
                         if let (true, Some(trace)) = (fresh, trace.as_mut()) {
-                            trace.fresh(arrived, h.sent_us);
+                            trace.fresh(h.seq, h.sent_us, arrived);
                         }
                     }
                 }
@@ -724,6 +726,7 @@ pub(crate) struct PeerOut {
     left_during_window: bool,
     watch: LinkWatch,
     link: Option<LinkReport>,
+    snapshot_submissions: Vec<WanSnapshotSubmission>,
 }
 
 pub(crate) struct HostOut {
@@ -820,7 +823,16 @@ pub(crate) fn host_passes(
                     p.recv.sample_age(now);
                 }
                 if let Some(seq) = sender.due(now, t.delivery_window) {
-                    host.send_lossy(*id, p.recv.header(seq, now).encode(sender.size));
+                    let bytes = p.recv.header(seq, now).encode(sender.size);
+                    let host_submit_us = t.delivery_window.map(|_| t.clock.now_us());
+                    host.send_lossy(*id, bytes);
+                    if let Some(host_submit_us) = host_submit_us {
+                        p.snapshot_submissions.push(WanSnapshotSubmission {
+                            sequence: seq,
+                            host_tick_us: now,
+                            host_submit_us,
+                        });
+                    }
                     if p.watch.due(now, t.stats_every_us) {
                         p.watch.sample_gameplay(
                             host.link_stats(*id),
@@ -868,6 +880,7 @@ fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
             left_during_window: false,
             watch: LinkWatch::default(),
             link: None,
+            snapshot_submissions: Vec::new(),
         },
         Sender::new(size, hz),
     )
@@ -1597,6 +1610,16 @@ pub struct WanHostSeat {
     pub snapshots_sent: u64,
     pub inputs_received: u64,
     pub link: Option<LinkReport>,
+    pub snapshot_submissions: Vec<WanSnapshotSubmission>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct WanSnapshotSubmission {
+    pub sequence: u64,
+    /// Host loop time carried in the snapshot.
+    pub host_tick_us: u64,
+    /// Host time just before submitting the snapshot to Fray.
+    pub host_submit_us: u64,
 }
 
 /// The range on the machine's monotonic clock that corresponds to this
@@ -1773,7 +1796,7 @@ fn wan_host_inner(
         delivery_window: Some(window),
     };
     let peers = seats.iter().map(|(peer, _)| *peer).collect();
-    let out = host_passes(&host, peers, timing, WAN_DOWN_BYTES, WAN_HZ, 1.0);
+    let mut out = host_passes(&host, peers, timing, WAN_DOWN_BYTES, WAN_HZ, 1.0);
     host.shutdown();
     let reliable_chunks_submitted = if cfg.bulk_rate.is_some() {
         out.transfer.submitted
@@ -1799,14 +1822,15 @@ fn wan_host_inner(
             .into_iter()
             .enumerate()
             .map(|(index, (peer, client_id))| {
-                let out = &out.peers[&peer];
+                let out = out.peers.remove(&peer).expect("seated peer was retained");
                 WanHostSeat {
                     client_id,
                     transfer_recipient: index < cfg.transfer_clients,
                     left_during_window: out.left_during_window,
                     snapshots_sent: out.sent_in_window,
                     inputs_received: out.recv.in_window,
-                    link: out.link.clone(),
+                    link: out.link,
+                    snapshot_submissions: out.snapshot_submissions,
                 }
             })
             .collect(),
@@ -1835,6 +1859,7 @@ pub struct WanClientReport {
     pub transfer_complete_client_us: Option<u64>,
     pub link: Option<LinkReport>,
     pub clock_anchor: Option<WanClockAnchor>,
+    pub snapshot_arrivals: Vec<SnapshotArrival>,
 }
 
 /// Measure freshness for `seconds` after a one-second gameplay warm-up.
@@ -1940,5 +1965,6 @@ fn wan_probe_inner(
         transfer_complete_client_us: trace.completed_at_us,
         link: out.link,
         clock_anchor,
+        snapshot_arrivals: trace.arrivals,
     })
 }

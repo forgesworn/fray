@@ -175,6 +175,30 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
         assert_eq!(result.transfer_complete_client_us.is_some(), index == 0);
         assert!((1..=seat.snapshots_sent).contains(&result.snapshots_received_in_window));
         assert!((1..=result.inputs_sent_in_window).contains(&seat.inputs_received));
+        assert_eq!(
+            seat.snapshot_submissions
+                .iter()
+                .filter(|sample| (1_000_000..6_000_000).contains(&sample.host_tick_us))
+                .count() as u64,
+            seat.snapshots_sent
+        );
+        assert_eq!(
+            result
+                .snapshot_arrivals
+                .iter()
+                .filter(|sample| (1_000_000..6_000_000).contains(&sample.host_tick_us))
+                .count() as u64,
+            result.snapshots_received_in_window
+        );
+        assert!(result.snapshot_arrivals.windows(2).all(|pair| {
+            pair[0].sequence < pair[1].sequence && pair[0].client_poll_us <= pair[1].client_poll_us
+        }));
+        for arrival in &result.snapshot_arrivals {
+            let submission = &seat.snapshot_submissions[arrival.sequence as usize];
+            assert_eq!(submission.sequence, arrival.sequence);
+            assert_eq!(submission.host_tick_us, arrival.host_tick_us);
+            assert!(submission.host_submit_us >= submission.host_tick_us);
+        }
         for link in [seat.link.as_ref().unwrap(), result.link.as_ref().unwrap()] {
             assert!(link.samples.len() > 1);
             assert!(link
