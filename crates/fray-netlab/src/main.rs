@@ -24,9 +24,11 @@
 //!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
 //! fray-netlab wan-host [--port N] [--clients N] [--seconds N]
 //!                      [--transfer-clients N] [--pace-kib N | --bulk-kib N]
-//!                      [--clock-group LABEL]
+//!                      [--stun HOST:PORT] [--clock-group LABEL]
 //! fray-netlab wan-probe --addr HOST:PORT --token HEX [--seconds N] [--bulk-kib N]
 //!                      [--clock-group LABEL]
+//! fray-netlab wan-probe --room-code CODE --stun HOST:PORT [--seconds N]
+//!                      [--bulk-kib N] [--clock-group LABEL]
 //! fray-netlab shape --addr LOOPBACK:PORT [--profile NAME] [--seed N]
 //!                   [--delay-ms N] [--down-kbit N]
 //!                   [--host-up-kbit N] [--host-up-queue-bytes N]
@@ -144,6 +146,13 @@ fn real_main() -> Result<(), String> {
     {
         return Err("--bulk-kib is available on mixed, wan-host and wan-probe".into());
     }
+    if args.flags.contains_key("stun") && !matches!(args.command.as_str(), "wan-host" | "wan-probe")
+    {
+        return Err("--stun is available on wan-host and wan-probe".into());
+    }
+    if args.flags.contains_key("room-code") && args.command != "wan-probe" {
+        return Err("--room-code is available on wan-probe".into());
+    }
     match args.command.as_str() {
         "baseline" => baseline(&args),
         "run" => run(&args),
@@ -154,12 +163,7 @@ fn real_main() -> Result<(), String> {
         "host" => host(&args),
         "probe" => remote_probe(&args),
         "wan-host" => wan_host(&args),
-        "wan-probe" => print_json(&probe::wan_probe(
-            &dial(&args)?,
-            args.or("seconds", 10.0)?,
-            args.bulk_rate()?,
-            args.flags.get("clock-group").map(String::as_str),
-        )?),
+        "wan-probe" => wan_probe(&args),
         "shape" => shape(&args),
         other => Err(format!("unknown command {other}")),
     }
@@ -445,9 +449,44 @@ fn wan_host(args: &Args) -> Result<(), String> {
         seconds: args.or("seconds", 10.0)?,
         clock_group: args.get("clock-group")?,
     };
-    print_json(&probe::wan_host(&cfg, |port, token| {
-        eprintln!("{}", json!({"port": port, "token": token}));
-    })?)
+    let report = match wan_stun(args)? {
+        Some(stun) => probe::wan_host_by_code(&cfg, stun, |port, code| {
+            eprintln!("{}", json!({"port": port, "room_code": code}));
+        }),
+        None => probe::wan_host(&cfg, |port, token| {
+            eprintln!("{}", json!({"port": port, "token": token}));
+        }),
+    }?;
+    print_json(&report)
+}
+
+fn wan_probe(args: &Args) -> Result<(), String> {
+    let seconds = args.or("seconds", 10.0)?;
+    let bulk_rate = args.bulk_rate()?;
+    let clock_group = args.flags.get("clock-group").map(String::as_str);
+    let report = match (args.flags.get("room-code"), wan_stun(args)?) {
+        (Some(code), Some(stun)) => {
+            if args.flags.contains_key("addr") || args.flags.contains_key("token") {
+                return Err("--room-code cannot be combined with --addr or --token".into());
+            }
+            probe::wan_probe_by_code(code, stun, seconds, bulk_rate, clock_group)
+        }
+        (None, None) => probe::wan_probe(&dial(args)?, seconds, bulk_rate, clock_group),
+        _ => return Err("supply --room-code and --stun together for a room-code join".into()),
+    }?;
+    print_json(&report)
+}
+
+fn wan_stun(args: &Args) -> Result<Option<&str>, String> {
+    let Some(endpoint) = args.flags.get("stun") else {
+        return Ok(None);
+    };
+    if !endpoint.rsplit_once(':').is_some_and(|(host, port)| {
+        !host.is_empty() && port.parse::<std::num::NonZeroU16>().is_ok()
+    }) {
+        return Err("--stun requires HOST:PORT with a nonzero UDP port".into());
+    }
+    Ok(Some(endpoint))
 }
 
 fn shape(args: &Args) -> Result<(), String> {

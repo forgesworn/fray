@@ -187,7 +187,7 @@ FAMILY=ipv4
 EVIDENCE=crates/fray-netlab/evidence/2026-12-09-ipv4.jsonl
 arm_report() {
   jq -c --argjson pair "$PAIR" --arg arm "$1" \
-    "select(.pair == \$pair and .arm == \$arm) | $2" "$EVIDENCE"
+    "select(.pair == \$pair and .arm == \$arm and has(\"host\")) | $2" "$EVIDENCE"
 }
 jq -ne --arg family "$FAMILY" \
   --slurpfile control_host <(arm_report control '.host') \
@@ -287,3 +287,86 @@ interfaces and peer key files afterwards. The field run verified their removal.
 To check the [retained tunnel measurements](evidence/2026-12-09-ipv6-tunnel.jsonl),
 use the checker command above with `PAIR=1` or `PAIR=2`, `FAMILY=ipv6`, and
 `EVIDENCE=crates/fray-netlab/evidence/2026-12-09-ipv6-tunnel.jsonl`.
+
+## Direct room-code joins with Spry
+
+On 10 December 2026, a home Mac on Virgin Media broadband hosted
+Netlab for clients on a USB-controlled Pixel bound to giffgaff LTE.
+The client interface had a carrier-assigned private IPv4 address.
+Both ends used one owner-operated Spry UDP endpoint for STUN and
+the stock Nostr signalling list. Netlab disabled automatic UPnP and
+LAN beacons, and the router reported zero UDP mappings.
+
+The first two-seat preflight admitted one seat. The other found the
+room but timed out connecting over UDP. A fresh two-seat room, with
+client starts staggered by 1.35 seconds, delivered all 300 offered
+snapshots and inputs for both seats. Both ends reported IPv4 UDP.
+
+### Workload and reproduction
+
+The full WAN arms used 16 seats on the same Pixel, 60 Hz, 1,000-byte
+snapshots, 100-byte inputs, ten seconds of measurement and the existing
+one-second warm-up. Each bulk arm requested four 128 KiB ordered
+transfers at a 96 KiB/s room budget. The competing TCP stream crossed
+the home uplink to a controlled off-site SSH receiver, which counted the
+bytes. A short unpaced sample over that path delivered 8.24 Mbit/s.
+The paced trials targeted 3.5 or 5.9 Mbit/s in both arms of each pair.
+
+The field binaries used Fray revision `5305ff4` with the Netlab room-code
+options published with this report. Build the home binary from the
+checkout containing this report.
+
+```sh
+cargo build --release --locked -p fray-netlab
+```
+
+Use the [room-code commands](README.md#room-code-joins-with-a-chosen-stun-server),
+[Android build and LTE process binding](#commands), and the
+[competing upload procedure](README.md#competing-upload). If more than
+one device is attached, use `adb -s "$PHONE_SERIAL"` in place of `adb -d`.
+Use `--clock-group home-mac` on the host and
+`--clock-group lte-pixel` on each client. In the bulk arm, add
+`--bulk-kib 96 --transfer-clients 4` to the host command and
+`--bulk-kib 96` to each client command. Start the upload before opening
+the room. Stagger client starts by 1.15 seconds for pairs 1–3. For the
+retry arms, use a 0.7-second stagger and retry once when a probe exits
+with a connection failure at `Connecting`.
+
+The off-site Linux preflight used one LTE seat and one off-site seat,
+with the same STUN and relay configuration and no competing upload.
+Neither seat joined in the ephemeral-port run. With
+`wan-host --port 47800` and no router forward, the LTE seat joined both
+times and the Linux seat failed to connect.
+
+### Results
+
+Two of the ten LTE-only arms with an ephemeral host port reached all
+16 seats, both controls. In the other arms the client received a
+rendezvous answer but failed to establish UDP connectivity, sometimes
+after a retry. These failures happened during setup, before the
+scheduled bulk transfer.
+
+The fixed, unforwarded port admitted all 16 seats in one bulk arm.
+All four transfers completed in order and the last finished between
+5.976 and 6.035 seconds after transfer scheduling began. The first
+fixed-port control stopped at 14 seats. A later control reached all
+16 seats, but the worst seat received only 568 of 600 offered
+snapshots. The checker rejected the pair at the 98% delivery gate,
+so the one-tick bulk latency gate remains unverified for this route.
+The final control used a fresh SSH connection and checked that the
+receiver saw the home router's public address. Both fixed-port arms
+targeted 3.5 Mbit/s, with the measured rates shown below.
+
+| Pair and arm | Host port | Worst snapshot / input delivery | Worst p99 snapshot age | Ordered chunks | Measured upload |
+| --- | --- | ---: | ---: | ---: | ---: |
+| 1 control | Ephemeral | 97.17% / 99.17% | 143.3–198.7 ms | 0 | 3.48 Mbit/s |
+| 5 control | Ephemeral | 100.00% / 99.83% | 34.8–90.1 ms | 0 | 5.88 Mbit/s |
+| 6 bulk | Fixed, unforwarded | 99.83% / 100.00% | 51.7–108.5 ms | 512 | 3.49 Mbit/s |
+| 6 control, later retry | Fixed, unforwarded | 94.67% / 98.84% | 108.4–165.4 ms | 0 | 3.22 Mbit/s |
+
+The [anonymised per-seat evidence](evidence/2026-12-10-spry-room-code.jsonl)
+also retains the unsuccessful WAN attempts. To reproduce the check for
+pair 6, use the `jq` checker command in
+[Paired-clock IPv4 results](#paired-clock-ipv4-results) with the evidence
+file above, `PAIR=6` and `FAMILY=ipv4`. The replay selects the measured
+arms and skips setup failures. Native residential IPv6 remains pending.

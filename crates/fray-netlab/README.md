@@ -202,6 +202,24 @@ jq -se 'length == 2 and all(.[];
   preflight-client-1.json preflight-client-2.json
 ```
 
+#### Room-code joins with a chosen STUN server
+
+For an IPv4 hole-punching run, set `STUN` to the same reachable
+`HOST:PORT` on both machines. Netlab uses that single server for UDP
+address discovery and the stock Nostr relays for signalling. The room
+code is printed as JSON on stderr after the host reaches a relay.
+Automatic router mappings and LAN beacons are disabled in this mode.
+
+```sh
+"$NETLAB" wan-host --stun "$STUN" --clients 16 --seconds 10 > host.json
+# Use ROOM_CODE from the host's stderr to launch each client.
+"$NETLAB" wan-probe --room-code "$ROOM_CODE" --stun "$STUN" --seconds 10 > client.json
+```
+
+Use the same load, bulk, clock-group and checker options as for an
+address-and-token run. Check the router for existing forwards before the
+run, and record the actual gameplay path from the host and client reports.
+
 #### Competing upload
 
 Measure the idle uplink from the home network to a controlled off-site

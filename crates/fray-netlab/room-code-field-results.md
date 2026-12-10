@@ -218,3 +218,35 @@ IPv4 UDP gameplay. Each automatic UDP mapping was observed during the
 trial and verified removed afterwards. A separate WebSocket upgrade probe
 from the home Mac received HTTP 101 from `relay.damus.io` and
 `relay.primal.net`. The TCP connection to `nos.lol` timed out in that probe.
+
+## Owner-run Spry as the sole STUN endpoint
+
+On 10 December 2026, three fresh Starter rooms used the same home Mac
+and LTE-bound Pixel. Both peers kept the stock Nostr signalling list,
+with one owner-run Spry UDP endpoint as their sole address observer.
+A STUN Binding preflight received a reply from Spry. Automatic UPnP
+and LAN beacons were disabled, and the router reported zero UDP mappings
+before and after the trials.
+
+| Trial | Host relays at start | Join | First snapshot | Snapshots | Gameplay path |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 1/3 | 1,934 ms | 2,043 ms | 240 | Direct IPv4 QUIC |
+| 2 | 1/3 | 1,611 ms | 1,683 ms | 247 | Direct IPv4 QUIC |
+| 3 | 2/3 | 1,905 ms | 2,023 ms | 240 | Direct IPv4 QUIC |
+
+For the Starter reproduction, build revision `5305ff4` with this
+temporary configuration in `setup` on both peers, after choosing the
+discovery mode.
+
+```rust
+config.stun = vec![std::env::var("FRAY_FIELD_STUN").expect("set the STUN endpoint")];
+config.vpn_active = true;
+config.lan_beacon = false;
+```
+
+Set `FRAY_FIELD_STUN` to the same owner-run UDP `HOST:PORT` on both peers.
+Use the stock room-code commands with `--seconds 38 --dedicated
+--max-players 2 --until-empty` on the host and `--seconds 14 --report-json`
+on the LTE-bound client. Wait for at least one relay connection before
+starting each client. Start fresh processes and ephemeral identities for
+all three runs.
