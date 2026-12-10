@@ -26,7 +26,8 @@ an interval that includes both NICs, the home router and the WAN.
 
 With clock drift included, the cross-arm change in wired transit p99 was **+8.097 to
 +46.263 ms** in pair 1 and **−11.200 to +25.310 ms** in pair 2. The first
-pair established an increase. The second interval includes zero.
+pair showed an increase during the captured intervals. The second
+interval includes zero.
 
 ## Replay the paired comparison
 
@@ -44,9 +45,11 @@ For the clock-drift comparison, add `offsite_origin_since_first_arm_us`
 to each ingress time and `host_origin_since_first_arm_us` to each egress
 time. Take the median of ingress minus egress per eligible tick, then
 the nearest-rank p99 of those medians for each arm. Subtract the
-without-upload p99 from the with-upload p99. Bound the difference by
-200 ppm over the separation between host origins plus 30 seconds and
-2 ms, rounded up to a microsecond with 2 µs added.
+without-upload p99 from the with-upload p99. Use an assumed
+combined clock drift of 200 ppm over the longest of the observed
+egress span, the observed ingress span, and the separation between
+host origins plus 30 seconds and 2 ms. Round the allowance up to a
+microsecond, then add 2 µs.
 Both archives retain relative times and anonymous flow labels.
 
 ## Switching the upload during play
@@ -69,14 +72,14 @@ minimum snapshots / inputs of 2697 / 2700 and 2699 / 2700, respectively.
 
 | Room | Added upload during analysis phase, Mbit/s | Eligible ticks without / with upload | Wired p99 change with upload, observed and bounded | Peak above idle reference without / with upload |
 | --- | --- | --- | --- | --- |
-| Upload first | 3.447 | 944 / 938 | +3.699 ms, bounded by −3.500 to +10.898 ms | 9.822 / 22.722 ms |
+| Upload first | 3.447 | 944 / 938 | +3.699 ms, bounded by −3.502 to +10.900 ms | 9.822 / 22.722 ms |
 | Upload last | 3.482 | 956 / 956 | +4.104 ms, bounded by −3.099 to +11.307 ms | 31.383 / 31.385 ms |
 
 Each within-room p99 interval includes zero. The upload-last room
 recorded a 31 ms transit excursion even before the added upload
 started. Across both test designs, the wired path can show excursions
-during gameplay alone, and the added upload increased the wired
-transit p99 in one isolated pair. The endpoint captures still
+during gameplay alone, and one isolated pair showed a higher wired
+transit p99 with the upload. The endpoint captures still
 bracket the WAN path and the two NICs.
 
 Replay the switches using the
@@ -85,9 +88,11 @@ For each eligible tick, take the median ingress minus egress for its
 15 matched packets. Include a tick in a phase if all 15 ingress
 timestamps lie within that phase. Take the nearest-rank p99 of the
 eligible tick medians per phase, subtract the idle value from the
-upload value, and apply 200 ppm across the span from the first
-through the last eligible tick across both phases plus 2 ms.
-Round the allowance up to a microsecond, then add 2 µs. For the peak
+upload value. Use the same 200 ppm combined clock drift assumption
+over the longest of the observed egress span, the observed ingress
+span, and the span between the first and last eligible ticks across
+both phases plus 2 ms. Round the allowance up to a microsecond,
+then add 2 µs. For the peak
 column, subtract each flow's median tap-to-tap time in the idle phase
 before computing the per-tick median and selecting its maximum.
 The loaded-phase upload mean uses the complete one-second receipt
