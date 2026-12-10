@@ -113,8 +113,8 @@ LTE process and the home Mac's automatically mapped UDP socket.
 In each run the fixture logged one accepted and delivered kind `20910` offer
 and one accepted and delivered kind `20911` answer. The host independently
 reported admitting the test player. These runs used private rendezvous and
-the real LTE gameplay path. Public-relay room-code joins on this connection
-remain unverified.
+the real LTE gameplay path. The [public WSS trials](#room-code-joins-over-public-wss)
+below exercised discovery over the internet.
 
 To repeat with a relay that accepts both event kinds, set `HOST_RELAY` and
 `PHONE_RELAY` to URLs for the same relay. For a relay both devices can reach
@@ -129,3 +129,92 @@ host and use its printed code for each trial.
 ./fray-starter join --code --code-relay "$PHONE_RELAY" --room-code "$CODE" \
   --seconds 7 --report-json
 ```
+
+## First Internet relay preflight
+
+A separate attempt on 9 December 2026 used release builds of
+`f96d0bf5116574de20d2a8bd23c5e2d72ad8ebf1`. The intended paths were a shared
+public `wss://` relay for room discovery and direct IPv4 UDP between the
+Virgin Media host and the giffgaff handset for gameplay. Set both relay
+variables in the commands above to the same URL. Before starting the three
+fresh rooms, verify that the relay answers a WebSocket subscription from the
+test network and that the home host can reach its router for automatic UDP
+mapping.
+
+One [Cloudflare Quick Tunnel](https://developers.cloudflare.com/tunnel/get-started/quick-tunnels/)
+connected the test driver over public WSS to a loopback relay fixture. The
+fixture answered a subscription. The test driver's Mac routed through a
+tunnel and its UPnP router discovery failed. The second home Mac could query
+the router and confirmed its public IPv4 address. Subsequent public WSS
+preflights failed before a room was started. A Cloudflare preflight timed out,
+and a later allocation returned HTTP 429. A temporary localhost.run endpoint
+also failed the WSS preflight.
+
+Zero Fray room-code trials started in this Internet relay attempt. Wi-Fi
+stayed enabled on the handset, and Android reported a private IPv4 address on
+its validated giffgaff interface. The router listed zero Fray port mappings
+after the attempt.
+
+## Room-code joins over public WSS
+
+On 9 December 2026, three fresh rooms joined on the same release revision,
+`f96d0bf5116574de20d2a8bd23c5e2d72ad8ebf1`. The M4 Mac hosted the rooms on
+Virgin Media broadband. The Pixel's Fray process bound to the giffgaff LTE
+interface `rmnet16` before opening sockets. Wi-Fi stayed enabled. USB staged
+the binaries, launched the handset test and collected the reports.
+
+Both peers used the same public `wss://` URL on a temporary
+[LocalTunnel](https://github.com/localtunnel/localtunnel) endpoint. LocalTunnel
+terminated TLS at its public edge and forwarded WebSocket traffic to a
+loopback fixture on the test driver. The fixture served a random path and
+handled Nostr subscriptions, end-of-stored-events replies, and accepted
+offer and answer events. It forwarded events to subscribers matching the
+kind and room or recipient tag.
+
+In each run the fixture accepted and forwarded one kind `20910` offer and
+one kind `20911` answer. The answer's proxy-reported public IPv4 matched the
+home router's WAN address. The cellular offer arrived from a distinct
+public address. The host admitted the test player and Fray reported direct
+IPv4 UDP gameplay. The router had one automatic UDP mapping per run, with
+each mapping removed at teardown.
+
+| Trial | Join | First gameplay snapshot | Snapshots with `--seconds 7` |
+| ---: | ---: | ---: | ---: |
+| 1 | 2,808 ms | 2,917 ms | 82 |
+| 2 | 3,170 ms | 3,242 ms | 75 |
+| 3 | 3,789 ms | 3,861 ms | 63 |
+
+To repeat, point `HOST_RELAY` and `PHONE_RELAY` in the explicit-relay commands
+above at the same Internet-accessible `wss://` URL. For the fixture setup,
+LocalTunnel `2.0.2` ran with `--local-host 127.0.0.1 --port "$RELAY_PORT"`.
+Start a fresh host with `--seconds 35` for each trial and wait for the host's
+`Room-code relay connections: 1/1` before launching the cellular client.
+
+This run covers an explicitly selected Internet relay. The stock relay
+attempts are recorded above, and the [scheduler field results](wan-field-results.md)
+cover the separate bulk-transfer workload.
+
+## Stock relay retest
+
+On 10 December 2026, all three fresh rooms joined with the stock Starter
+relay list. The macOS and Android release builds used
+`7b8abeed439a88c6332610de7e9ac307269429a3`. The home Mac hosted on Virgin
+Media broadband with public IPv4. The Pixel joined over giffgaff LTE,
+using the same [process binding](wan-field-results.md#commands) to keep
+traffic on the carrier network while Wi-Fi stayed enabled.
+
+Use the [stock commands above](#setup) with `--seconds 41` on the host
+and `--seconds 19` on the client. Both peers used the built-in relay list.
+Each trial started fresh processes and ephemeral identities.
+
+| Trial | Host relay counts observed | Join | First gameplay snapshot | Snapshots with `--seconds 19` |
+| ---: | :--- | ---: | ---: | ---: |
+| 1 | 1/3, then 2/3 | 1,942 ms | 1,994 ms | 340 |
+| 2 | 2/3 | 1,529 ms | 1,592 ms | 349 |
+| 3 | 1/3, then 2/3 | 2,110 ms | 2,169 ms | 337 |
+
+The host admitted one player in each trial and the handset reported direct
+IPv4 UDP gameplay. Each automatic UDP mapping was observed during the
+trial and verified removed afterwards. A separate WebSocket upgrade probe
+from the home Mac received HTTP 101 from `relay.damus.io` and
+`relay.primal.net`. The TCP connection to `nos.lol` timed out in that probe.
