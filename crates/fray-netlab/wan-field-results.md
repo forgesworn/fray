@@ -370,3 +370,92 @@ pair 6, use the `jq` checker command in
 [Paired-clock IPv4 results](#paired-clock-ipv4-results) with the evidence
 file above, `PAIR=6` and `FAMILY=ipv4`. The replay selects the measured
 arms and skips setup failures. Native residential IPv6 remains pending.
+
+## Join timing and public IPv4 candidates
+
+On 10 December 2026, Netlab ran through the same home broadband router
+with one owner-operated Spry observer and stock Nostr signalling. The router
+reported zero UDP mappings before and after. Clients ran either on the
+giffgaff LTE handset, bound per process with Wi-Fi enabled, or on an
+off-site Linux host with public IPv4 and IPv6. The home host had no native
+IPv6 route. No bulk transfers or competing upload were scheduled.
+
+### A public client lost its IPv4 punch target
+
+The tracing-only revision `467cccf` admitted no seats in ten attempts
+from the Linux host. Rendezvous completed. The Linux offer contained an
+IPv4 candidate labelled LAN and a global IPv6 candidate. The home host
+skipped the LAN-labelled public IPv4 address and could not send to the IPv6
+target. Its trace showed zero submitted punches, and its QUIC endpoint
+reported no incoming connection.
+
+A separate IPv4 STUN Binding request from Linux showed the local socket
+and the address Spry reported had identical public addresses and ports.
+Fray's address deduplication kept the LAN-labelled copy of such a socket
+and discarded the STUN-labelled copy. Revision `a96fd8c` keeps the
+STUN-labelled candidate in this case, so the remote host can punch to it.
+The same Linux client reached gameplay in all ten repeats over direct IPv4
+QUIC, across both port choices.
+
+### Repeated room joins
+
+| Client | Seats | Host port | Gameplay rooms before fix | Gameplay rooms after fix |
+| --- | ---: | --- | ---: | ---: |
+| Public Linux | 1 | Ephemeral | 0/3 | 3/3 |
+| Public Linux | 1 | Fixed, unforwarded | 0/3 | 3/3 |
+| Public Linux | 16 | Ephemeral | 0/2 | 2/2 |
+| Public Linux | 16 | Fixed, unforwarded | 0/2 | 2/2 |
+| giffgaff LTE | 1 | Ephemeral | 2/3 | — |
+| giffgaff LTE | 1 | Fixed, unforwarded | 2/2 | 1/1 |
+| giffgaff LTE | 16 | Ephemeral | — | 0/2 |
+| giffgaff LTE | 16 | Fixed, unforwarded | — | 0/2 |
+
+Every seat in the four completed 16-seat Linux rooms received all 300
+snapshots in the five-second measurement window at 60 Hz. The patched
+single-seat Linux probes reached the first snapshot in 1.33–1.52 seconds.
+The client-side p95 across the 32 seats tested per
+port choice was approximately 11.8 seconds in both 16-seat conditions.
+Netlab waits for every seat before it sends the first snapshot. At the
+0.7-second stagger, the first probe starts about 10.5 seconds before
+the last, so this duration includes the wait for the other players.
+
+The four LTE 16-seat runs admitted 15 and 14 seats on ephemeral ports
+and 14 and 13 seats on the fixed port. All 64 client processes received
+answers and the host reported no offer rate limiting. Eight clients timed
+out at `Connecting` after submitting punches and starting QUIC dials.
+None of the four rooms started gameplay. Locating where the datagrams
+stopped requires packet captures from both endpoints. The handset briefly
+disconnected from USB during setup for a single-seat fixed-port arm, which
+was repeated after reconnection.
+
+### Reproduction
+
+Build both revisions with `cargo build --release --locked -p fray-netlab`
+on the host and Linux client, and use the [Android NDK and cellular binding
+commands](#commands) for the handset. Configure `STUN` with the same
+operator-selected UDP `HOST:PORT` on both machines. Start a new host
+for each run and alternate port choices. Use `PORT=0` or an unforwarded
+fixed port such as `47800`, and `SEATS=1` or `16`.
+
+```sh
+"$NETLAB" wan-host --stun "$STUN" --port "$PORT" --clients "$SEATS" \
+  --seconds 5 --join-trace true > host.json 2> host.err
+```
+
+Read `ROOM_CODE` privately from the host's stderr. Run one process per seat
+on the client, starting them 0.7 seconds apart with no retries.
+
+```sh
+for seat in $(seq "$SEATS"); do
+  "$NETLAB" wan-probe --room-code "$ROOM_CODE" --stun "$STUN" \
+    --seconds 5 --join-trace true > "client-$seat.json" 2> "client-$seat.err" &
+  sleep 0.7
+done
+wait
+```
+
+Count `stage=admitted` and `stage=first_snapshot` separately. The
+[retained trace records](evidence/2026-12-10-join-trace.jsonl) include
+both failures and successful joins. They contain process-relative timings
+and seat numbers. Keep the normal stderr and report JSON private as they
+can contain temporary credentials or ephemeral keys.
