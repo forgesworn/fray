@@ -833,3 +833,74 @@ reports that the four recipients are on LTE. The
 use seat labels in place of client keys. In Bash, unpack them and run the
 [paired checker](#paired-clock-ipv4-results) with the resulting `EVIDENCE`
 path, `FAMILY=ipv4` and `PAIR=1` through `4`. Expect exits 5, 0, 0 and 0.
+
+## Competing upload with fixed gameplay traffic
+
+On 10 December 2026, the same three Netlab binaries, wired home host and
+direct IPv4 routes ran 15 LTE seats and one off-site wired seat. Every arm
+used 16 seats at 60 Hz for ten seconds, with a one-second warm-up and no
+Fray bulk transfers. The only scheduled workload difference was an added
+TCP upload. Arms without the added upload still carried gameplay and any
+ambient traffic. The off-site receiver confirmed the uploaded bytes and
+the upload covered each loaded gameplay window.
+
+The added TCP upload measured 3.497–3.500 Mbit/s. Samples of the wired
+host's Ethernet transmit counters measured 8.088–8.387 Mbit/s without
+it and 12.153–12.189 Mbit/s with it. The sampled counter differences
+showed zero Linux interface transmit drops and errors in every arm.
+
+| Pair and order | No added upload, minimum snapshots / inputs | Added upload, minimum snapshots / inputs | LTE worst-seat p99 age change | Wired p99 age change |
+| --- | --- | --- | --- | --- |
+| 1, no upload first | 586 / 600 | 601 / 600 | −91.145 to −69.546 ms | −8.827 to +12.769 ms |
+| 2, upload first | 600 / 600 | 545 / 600 | +107.481 to +127.136 ms | −0.456 to +19.192 ms |
+| 3, no upload first | 324 / 599 | 600 / 600 | −156.898 to −135.366 ms | −8.156 to +13.376 ms |
+| 4, upload first | Disconnected before measurement | 600 / 600 | — | — |
+
+The delivery floor was missed without the added upload in pairs 1 and 3
+and with it in pair 2. The wired seat received every submitted snapshot
+in those three arms. In pair 3 without the added upload, the worst
+LTE seat received 324 of 600 snapshots and its host link counted 211
+datagram send overflows over the connection. The pattern shows that the
+added upload was unnecessary for the LTE stalls observed here. The LTE
+age change also went in opposite directions between pairs. Each wired
+interval spans zero.
+
+Use the [fixed-gameplay traces](evidence/2026-12-10-cgnat-upload-isolation.jsonl.gz)
+to replay the comparison. The records use `idle` for no added upload and
+`upload` for the extra stream. Within each client clock group, subtract
+the maximum idle p99 age from the maximum upload p99 age using the paired
+host and client monotonic anchors and the 200 ppm drift allowance from the
+[WAN checker](../../.github/scripts/check-fray-wan.jq). Intersect that
+interval with the difference bounded by the two arms' echo clock
+estimates. Pair 4 has one measured arm, so it is excluded from the
+paired age comparison.
+
+## One LTE seat with 15 wired seats
+
+The 15-seat LTE setup sent about 7.2 Mbit/s of snapshot payload to one
+handset. To reduce the concentration of clients on that path, two
+more IPv4 pairs placed one seat on LTE and 15 on the off-site wired
+machine. The host still sent 16 seats gameplay at 60 Hz under a
+receiver-counted 3.498–3.500 Mbit/s upload. Each bulk arm included the LTE
+seat and three wired recipients, at the same 96 KiB/s room budget.
+The LTE seat joined first, with wired clients starting four seconds
+later at quarter-second intervals. The temporary router forward and
+host firewall rules were removed.
+
+| Pair and order | Control minimum snapshots / inputs | Bulk minimum snapshots / inputs | Worst-player p99 age increase | Verifier |
+| --- | --- | --- | --- | --- |
+| 1, control first | 600 / 600 | 600 / 600 | +19.669 to +41.682 ms | Above one tick |
+| 2, bulk first | 600 / 599 | 601 / 600 | −11.238 to +11.610 ms | Pass |
+
+All eight transfers arrived in order within 5.861 seconds. The LTE seat
+received all scheduled snapshots and its full transfer in each bulk arm.
+Pair 1's highest p99 age bound in the bulk arm was on a wired seat
+outside the transfer recipients. The one-tick miss therefore reproduced
+with one client on the handset and successful delivery throughout the
+room. These runs leave the source of that latency rise open.
+
+Use the [split-room traces](evidence/2026-12-10-cgnat-one-lte-seat.jsonl.gz)
+with the same [paired verifier](#paired-clock-ipv4-results) and
+`FAMILY=ipv4` after decompressing to the `EVIDENCE` path. Pairs 1 and 2
+return exits 1 and 0 respectively. Native residential IPv6 qualification
+still requires a routed home IPv6 prefix and the inbound UDP preflight.
