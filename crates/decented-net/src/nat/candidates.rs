@@ -496,6 +496,22 @@ pub fn append_advertised(gathered: Vec<Candidate>, advertised: &[Candidate]) -> 
     out
 }
 
+fn add_stun_v4(candidates: &mut Vec<Candidate>, addr: SocketAddr) {
+    let candidate = Candidate {
+        kind: CandidateKind::Stun.as_str().to_string(),
+        addr: addr.to_string(),
+    };
+    // A directly addressed machine can see its own IPv4 socket reflected
+    // unchanged. Keep the verified public candidate when both describe it:
+    // a remote host skips LAN-labelled addresses outside its own subnet.
+    if matches!(addr.ip(), IpAddr::V4(ip) if is_global_v4(ip)) {
+        candidates.retain(|local| {
+            local.kind != CandidateKind::Lan.as_str() || local.addr != candidate.addr
+        });
+    }
+    candidates.push(candidate);
+}
+
 /// Gather every candidate for `sock`.
 ///
 /// `upnp` is a mapping already obtained by [`crate::nat::upnp::map_port`] (the
@@ -552,10 +568,7 @@ pub fn gather(
             log::debug!("[nat] {e}");
         }
         if let Some(addr) = r.v4 {
-            out.push(Candidate {
-                kind: CandidateKind::Stun.as_str().to_string(),
-                addr: addr.to_string(),
-            });
+            add_stun_v4(&mut out, addr);
         }
         out.extend(v6_candidates(outbound_v6, r.v6, port));
     } else {
@@ -575,6 +588,22 @@ mod tests {
             kind: kind.to_string(),
             addr: addr.to_string(),
         }
+    }
+
+    #[test]
+    fn a_public_socket_reflected_unchanged_can_be_punched() {
+        let public = "81.2.69.160:40000";
+        let mut candidates = vec![c("lan", public), c("lan", "192.168.1.50:40000")];
+        add_stun_v4(&mut candidates, public.parse().unwrap());
+        let sorted = sort_candidates(candidates);
+        assert_eq!(
+            sorted,
+            vec![c("lan", "192.168.1.50:40000"), c("stun", public)]
+        );
+        assert_eq!(
+            punch_targets_within(&sorted, &[]),
+            vec![public.parse().unwrap()]
+        );
     }
 
     /// REGRESSION (whole-branch review, IMPORTANT 2). The candidate list comes
