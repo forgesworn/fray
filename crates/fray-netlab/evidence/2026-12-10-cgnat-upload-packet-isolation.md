@@ -133,9 +133,13 @@ report collection, and the full series restarted.
 
 To reproduce the pairs, use the [direct IPv4 setup](../wan-field-results.md#direct-ipv4-with-time-series-samples),
 with 30 measured seconds, the specified upload rates and the listed arm
-order. Launch the LTE seat first, then launch the wired probes at 250 ms
-intervals about four seconds later. Confirm the host assigned four
-recipients for each bulk arm, including the LTE seat. The
+order. Pace the receiver-counted upload for 44 seconds, starting about
+one second before launching the host. Confirm the upload started before
+the gameplay window and ended after it. Set the Pixel's clock group to
+`lte-pixel` and the Linux probes' clock group to `wired-offsite`. Launch
+the LTE seat first, then launch the wired probes at 250 ms intervals about
+four seconds later. Confirm the host assigned four recipients for each
+bulk arm, including the LTE seat. The
 [per-seat archive](2026-12-10-cgnat-upload-headroom.jsonl.gz) retains
 anonymous seat labels, clock anchors, delivery and transfer counters,
 the receiver-counted upload and home Ethernet TX series. Unpack it and
