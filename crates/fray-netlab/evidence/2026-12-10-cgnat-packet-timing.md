@@ -73,3 +73,40 @@ ingress minus egress. Read the median of the resulting values for the
 15 matching flows with egress in `[host_tick_us, host_tick_us + 2000)`.
 The archive includes capture counts and LTE egress times and sizes.
 The packet identities, addresses, ports and fingerprints were discarded.
+
+## Thirty-second runs
+
+Two more pairs used 30-second measurement windows with the same seat
+distribution, competing upload, and four transfers in each bulk arm.
+Delivery exceeded the 98% floor in all arms and all eight transfers
+completed in order. Both p99 intervals crossed the 16.667 ms limit,
+so the verifier classified both pairs as inconclusive.
+
+| Pair and order | Upload control / bulk, Mbit/s | Control minimum snapshots / inputs | Bulk minimum snapshots / inputs | Worst-player p99 age increase |
+| --- | --- | --- | --- | --- |
+| 1, control first | 3.484 / 3.488 | 1799 / 1799 | 1801 / 1800 | −35.529 to +20.889 ms |
+| 2, bulk first | 3.488 / 3.495 | 1798 / 1800 | 1791 / 1794 | +3.392 to +53.922 ms |
+
+Packet captures recorded larger shared spikes in these runs. Using the
+same first-second reference and 15-flow selection as above gives the
+following examples. The latest transfer completion was bounded above
+by host time 7.85 s in both bulk arms. The competing upload still
+overlapped the four events. Host interface counters showed zero
+transmit drops and errors during the measured windows.
+
+| Pair and arm | Host tick | Home Ethernet capture after tick | Median wired tap-to-tap increase | LTE / median gameplay-only wired application increase |
+| --- | --- | --- | --- | --- |
+| 1 control | 24.167739 s | 27–152 µs | 19.659 ms | 25.402 / 19.456 ms |
+| 1 bulk | 30.766379 s | 26–144 µs | 90.758 ms | 88.792 / 90.762 ms |
+| 2 bulk | 28.066610 s | 43–183 µs | 145.530 ms | 144.214 / 145.727 ms |
+| 2 control | 30.799833 s | 45–214 µs | 40.827 ms | 38.141 / 41.140 ms |
+
+The bulk-arm spikes arose more than 20 seconds after the transfers
+finished. The packet taps place the extra wired delay between host
+egress and off-site ingress. The next test can compare the same
+packet timings with and without the competing upload while keeping the
+split-room workload fixed.
+
+The [30-second traces](2026-12-10-cgnat-packet-timing-long.jsonl.gz)
+use the same archive format. The paired verifier returns exit 1 with
+`freshness: inconclusive` for both pairs.
