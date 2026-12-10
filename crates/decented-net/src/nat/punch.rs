@@ -71,16 +71,20 @@ pub fn send_punches(sock: &UdpSocket, targets: &[SocketAddr], session: &str) {
         .iter()
         .filter_map(|t| crate::nat::addr::for_socket(v6, *t))
         .collect();
+    log::debug!(target: "fray_join", "stage=punch_start targets={}", targets.len());
+    let mut sent = 0;
     for round in 0..PUNCH_COUNT {
         for t in &targets {
-            if let Err(e) = sock.send_to(&d, t) {
-                log::debug!("[nat] punch {round} to {t}: {e}");
+            match sock.send_to(&d, t) {
+                Ok(_) => sent += 1,
+                Err(e) => log::debug!("[nat] punch {round} to {t}: {e}"),
             }
         }
         if round + 1 < PUNCH_COUNT {
             std::thread::sleep(PUNCH_GAP);
         }
     }
+    log::debug!(target: "fray_join", "stage=punch_done attempted={} sent={sent}", PUNCH_COUNT * targets.len());
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

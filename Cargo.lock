@@ -394,6 +394,7 @@ dependencies = [
  "bytes",
  "fray-net",
  "libc",
+ "log",
  "serde",
  "serde_json",
 ]

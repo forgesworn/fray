@@ -220,6 +220,29 @@ Use the same load, bulk, clock-group and checker options as for an
 address-and-token run. Check the router for existing forwards before the
 run, and record the actual gameplay path from the host and client reports.
 
+For join diagnostics, add `--join-trace true` on both ends and capture
+stderr. Select only lines beginning `fray_join ` for sharing. The host's
+regular stderr also contains the temporary room code or token. Each trace
+uses elapsed microseconds from its own process, so compare stage durations
+within each process. The trace records candidate counts by type, punch
+submissions, QUIC progress, seat admission and the first snapshot. A punch
+submission counts a local socket send. QUIC contact confirms whether
+eligible traffic also reached the other endpoint.
+
+Start with `wan-host --clients 1 --seconds 5 --stun "$STUN" --join-trace true`
+and one probe. Use a fresh room for each repeat. Compare `--port 0` with
+a fixed unforwarded port under the same signalling, address observer and
+network routes. Then repeat with `--clients 16` and the same launch
+stagger for both port choices. Start with no bulk or competing upload.
+Keep failed joins in the results. In a multi-seat run, the first snapshot
+also includes the wait for the remaining seats to join.
+
+If clients time out during a QUIC dial, compare the fixed-port runs with
+and without a temporary UDP forward on a home router you control. Confirm
+the host sees a public IPv4 source for each cellular probe. The
+[giffgaff field test](wan-field-results.md#giffgaff-cgnat-with-a-forwarded-home-port)
+records both conditions and the commands for the forwarded route.
+
 #### Competing upload
 
 Measure the idle uplink from the home network to a controlled off-site

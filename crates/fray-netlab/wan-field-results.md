@@ -370,3 +370,261 @@ pair 6, use the `jq` checker command in
 [Paired-clock IPv4 results](#paired-clock-ipv4-results) with the evidence
 file above, `PAIR=6` and `FAMILY=ipv4`. The replay selects the measured
 arms and skips setup failures. Native residential IPv6 remains pending.
+
+## Join timing and public IPv4 candidates
+
+On 10 December 2026, Netlab ran through the same home broadband router
+with one owner-operated Spry observer and stock Nostr signalling. The router
+reported zero UDP mappings before and after. Clients ran either on the
+giffgaff LTE handset, bound per process with Wi-Fi enabled, or on an
+off-site Linux host with public IPv4 and IPv6. The home host had no native
+IPv6 route. No bulk transfers or competing upload were scheduled.
+
+### A public client lost its IPv4 punch target
+
+The tracing-only revision `467cccf` admitted no seats in ten attempts
+from the Linux host. Rendezvous completed. The Linux offer contained an
+IPv4 candidate labelled LAN and a global IPv6 candidate. The home host
+skipped the LAN-labelled public IPv4 address and could not send to the IPv6
+target. Its trace showed zero submitted punches, and its QUIC endpoint
+reported no incoming connection.
+
+A separate IPv4 STUN Binding request from Linux showed the local socket
+and the address Spry reported had identical public addresses and ports.
+Fray's address deduplication kept the LAN-labelled copy of such a socket
+and discarded the STUN-labelled copy. Revision `a96fd8c` keeps the
+STUN-labelled candidate in this case, so the remote host can punch to it.
+The same Linux client reached gameplay in all ten repeats over direct IPv4
+QUIC, across both port choices.
+
+### Repeated room joins
+
+| Client | Seats | Host port | Gameplay rooms before fix | Gameplay rooms after fix |
+| --- | ---: | --- | ---: | ---: |
+| Public Linux | 1 | Ephemeral | 0/3 | 3/3 |
+| Public Linux | 1 | Fixed, unforwarded | 0/3 | 3/3 |
+| Public Linux | 16 | Ephemeral | 0/2 | 2/2 |
+| Public Linux | 16 | Fixed, unforwarded | 0/2 | 2/2 |
+| giffgaff LTE | 1 | Ephemeral | 2/3 | — |
+| giffgaff LTE | 1 | Fixed, unforwarded | 2/2 | 1/1 |
+| giffgaff LTE | 16 | Ephemeral | — | 0/2 |
+| giffgaff LTE | 16 | Fixed, unforwarded | — | 0/2 |
+
+Every seat in the four completed 16-seat Linux rooms received all 300
+snapshots in the five-second measurement window at 60 Hz. The patched
+single-seat Linux probes reached the first snapshot in 1.33–1.52 seconds.
+The client-side p95 across the 32 seats tested per
+port choice was approximately 11.8 seconds in both 16-seat conditions.
+Netlab waits for every seat before it sends the first snapshot. At the
+0.7-second stagger, the first probe starts about 10.5 seconds before
+the last, so this duration includes the wait for the other players.
+
+The four LTE 16-seat runs admitted 15 and 14 seats on ephemeral ports
+and 14 and 13 seats on the fixed port. All 64 client processes received
+answers and the host reported no offer rate limiting. Eight clients timed
+out at `Connecting` after submitting punches and starting QUIC dials.
+None of the four rooms started gameplay. Locating where the datagrams
+stopped requires packet captures from both endpoints. The handset briefly
+disconnected from USB during setup for a single-seat fixed-port arm, which
+was repeated after reconnection.
+
+### Reproduction
+
+Build both revisions with `cargo build --release --locked -p fray-netlab`
+on the host and Linux client, and use the [Android NDK and cellular binding
+commands](#commands) for the handset. Configure `STUN` with the same
+operator-selected UDP `HOST:PORT` on both machines. Start a new host
+for each run and alternate port choices. Use `PORT=0` or an unforwarded
+fixed port such as `47800`, and `SEATS=1` or `16`.
+
+```sh
+"$NETLAB" wan-host --stun "$STUN" --port "$PORT" --clients "$SEATS" \
+  --seconds 5 --join-trace true > host.json 2> host.err
+```
+
+Read `ROOM_CODE` privately from the host's stderr. Run one process per seat
+on the client, starting them 0.7 seconds apart with no retries.
+
+```sh
+for seat in $(seq "$SEATS"); do
+  "$NETLAB" wan-probe --room-code "$ROOM_CODE" --stun "$STUN" \
+    --seconds 5 --join-trace true > "client-$seat.json" 2> "client-$seat.err" &
+  sleep 0.7
+done
+wait
+```
+
+Count `stage=admitted` and `stage=first_snapshot` separately. The
+[retained trace records](evidence/2026-12-10-join-trace.jsonl) include
+both failures and successful joins. They contain process-relative timings
+and seat numbers. Keep the normal stderr and report JSON private as they
+can contain temporary credentials or ephemeral keys.
+
+## giffgaff CGNAT with a forwarded home port
+
+Netlab repeated the room-code workload on Virgin Media home broadband and
+the giffgaff LTE handset with the same Spry observer and Nostr relays. The
+probe processes were bound to cellular with Wi-Fi enabled. The modem held
+a private IPv4 address and the home host received QUIC Initial packets
+from a translated public IPv4 address. The capture build traced sends
+and receives on both Fray sockets before QUIC processed the packets.
+The retained results contain per-seat counters and address comparisons.
+The performance runs used the unmodified `0a84400` tree.
+
+| Home port | Router forward | 16-player rooms started | Seats admitted per run |
+| --- | --- | ---: | --- |
+| Ephemeral | Off | 0/2 | 15, 5 |
+| Fixed UDP 47800 | Off | 0/2 | 15, 12 |
+| Fixed UDP 47800 | On | 2/2 | 16, 16 |
+
+Without a forward, the home socket received at least one QUIC Initial
+from 52 of the 64 seats. Of these, 48 had the same public source IP as
+Spry observed and a different source port. Of the 17 failed joins,
+12 sent Initials that never reached the host. The other five reached
+the host. For four of those, the host submitted Initial replies and the
+handset received none. The fifth had no Initial reply in the host trace.
+The translated port could depend on the destination, and some packets
+never reached the receiving Fray socket.
+[Per-seat socket observations](evidence/2026-12-10-cgnat-sockets.jsonl).
+
+The router forwarded UDP 47800 to the Fray host for the two successful
+preflights. All seats connected by direct IPv4 QUIC and received the first
+snapshot. One handset probe had no IPv4 STUN candidate and still joined.
+This setup gives the handset a stable public destination while retaining
+Nostr for room discovery. It needs a home router with a reachable public
+IPv4 address and permission to forward UDP on the host's behalf.
+
+### Gameplay with competing upload
+
+Each arm offered 600 snapshots and inputs per seat at 60 Hz. The off-site
+SSH receiver counted 3.496–3.500 Mbit/s from the home uplink during the
+arms. Monotonic timestamps confirm coverage of every completed gameplay
+window. The delivery floor applies to each seat against the larger of
+the scheduled updates and the submitted updates.
+
+| Pair and order | Control minimum snapshots / inputs | Bulk minimum snapshots / inputs | Ordered transfers | Worst-player p99 increase | Result |
+| --- | ---: | ---: | ---: | ---: | --- |
+| 1, control first | 598 / 597 | — | — | — | Bulk setup failed |
+| 2, bulk first | 600 / 598 | 600 / 598 | 4/4 | −9.636 to +8.848 ms | Pass |
+| 3, control first | 600 / 598 | 583 / 590 | 4/4 | — | Below delivery floor |
+| 4, bulk first | 600 / 594 | 600 / 598 | 4/4 | −15.756 to +2.635 ms | Pass |
+| 5, control first | 558 / 575 | 572 / 592 | 4/4 | — | Below delivery floor |
+| 6, control first | 391 / 590 | 600 / 599 | 4/4 | — | Below delivery floor |
+
+In pair 1, three processes failed to bind to the cellular network and
+13 reached `FindingHost` without a room answer. The host received zero
+offers in that arm. The checker rejected pair 3 for snapshot delivery.
+In pair 5 the host handed Fray as few as 563 snapshots per seat in the
+control and 581 in the bulk arm, below the 600 scheduled in each arm.
+For pair 6, `caffeinate -i` held a host idle-sleep assertion while both
+arms ran. The control still submitted only 426 snapshots per seat.
+Two of six pairs passed all gates, both with the bulk arm first.
+The [per-seat gameplay reports](evidence/2026-12-10-cgnat-forwarded.jsonl)
+retain all attempts and use seat numbers in place of ephemeral keys.
+The home Macs and the wired home Linux host still had no native IPv6
+route during the follow-up check.
+
+### Repeat the forwarded test
+
+Use the same room-code commands as above, with `PORT=47800`, `SEATS=16`
+and `--seconds 10` on both ends. On a router you control, forward external
+UDP 47800 to the home host's IPv4 address and the same port. Verify the
+short lease, the mapping and a direct IPv4 preflight from the cellular
+client. On a router that supports UPnP, the matching commands are below.
+Use `HOST_LAN_IP` for the private IPv4 address of the Fray host. Check for
+an existing mapping before adding or later removing your test mapping.
+
+```sh
+upnpc -l
+upnpc -a "$HOST_LAN_IP" 47800 47800 UDP 300
+upnpc -l
+# After testing, remove the lease you created and verify removal.
+upnpc -d 47800 UDP
+upnpc -l
+```
+
+Start the [receiver-counted TCP upload](#commands) from the home machine
+at 3.5 Mbit/s for 33 seconds. Start the room immediately, then launch the
+cellular clients 0.7 seconds apart. Use the same upload in both arms.
+For the bulk arm add `--transfer-clients 4 --bulk-kib 96` on the host
+and `--bulk-kib 96` on every client. Pass `--clock-group cgnat-home` on
+the host and `--clock-group cgnat-pixel` on all clients, reusing those
+labels across both arms of a pair. Check that the upload covers the entire
+gameplay window from the host monotonic clock and that both ends report
+IPv4 for every seat. Repeat in reverse order. Remove the temporary UDP
+forward when finished.
+
+To replay a measured pair, use the checker command in
+[Paired-clock IPv4 results](#paired-clock-ipv4-results) with `PAIR=2` or
+`PAIR=4`, `FAMILY=ipv4` and
+`EVIDENCE=crates/fray-netlab/evidence/2026-12-10-cgnat-forwarded.jsonl`.
+
+## Wired Linux follow-up
+
+The macOS control in pair 6 submitted 426 of the 600 scheduled snapshots
+per player. On 10 December, the test moved to an ARM64 Linux machine
+connected by Ethernet to the same Virgin Media router. It used the same
+scheduler, workload, giffgaff LTE handset, Spry observer and Nostr relays.
+All 16 players ran on that handset. Fray reported direct IPv4 at both ends.
+The competing TCP stream reached the same off-site receiver through an SSH
+proxy on the wired host.
+
+### Results
+
+All 16 seats joined in each of the ten measured arms. The host handed
+Fray 600 or 601 snapshots per seat in every arm. Each bulk arm delivered
+512 ordered chunks across all four transfers. The off-site receiver
+measured 3.495–3.500 Mbit/s in pairs 1–3 and 1.999–2.000 Mbit/s in pairs
+4–5. The upload was active throughout every measured window.
+
+| Pair and order | Upload target | Control minimum snapshots / inputs | Bulk minimum snapshots / inputs | Ordered transfers | Worst-player p99 increase | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1, control first | 3.5 Mbit/s | 600 / 599 | 596 / 599 | 4/4 | +75.912 to +96.087 ms | Above one tick |
+| 2, bulk first | 3.5 Mbit/s | 600 / 600 | 600 / 600 | 4/4 | −14.862 to +4.955 ms | Pass |
+| 3, control first | 3.5 Mbit/s | 585 / 590 | 601 / 600 | 4/4 | — | Below delivery floor |
+| 4, bulk first | 2.0 Mbit/s | 601 / 600 | 601 / 600 | 4/4 | −62.045 to −43.360 ms | Pass |
+| 5, control first | 2.0 Mbit/s | 589 / 592 | 600 / 599 | 4/4 | −83.770 to −65.296 ms | Pass |
+
+At 3.5 Mbit/s, pair 1 exceeded the p99 limit even at the lower bound
+and pair 3 fell below 98% snapshot delivery in the gameplay-only arm.
+At 2.0 Mbit/s, both run orders passed. The lowest per-seat delivery
+was 98.17% for snapshots and 98.67% for inputs. The last transfer in
+both 2.0 Mbit/s bulk arms finished within 5.87 seconds of the start of
+bulk sending. The size and direction of the p99 difference varied across
+the pairs at 3.5 Mbit/s. The cause of the latency swings remains open.
+[Sanitised per-seat reports](evidence/2026-12-10-cgnat-wired.jsonl).
+
+### Reproduce the wired test
+
+Build the host from `794197e` with the command below. Follow the
+[forwarded workload](#repeat-the-forwarded-test) using `--clock-group wired-home`
+and `--clock-group lte-pixel`. The test used a five-minute UDP 47800 router
+lease and a temporary Linux inbound rule scoped to the source IPv4 address
+seen in a handset preflight datagram. Remove both after testing.
+
+```sh
+cargo zigbuild --release --locked -p fray-netlab --target aarch64-unknown-linux-gnu
+```
+
+Use the [receiver-counted upload](#commands) over IPv4 for 34 seconds per arm
+with a target of 3.5 or 2.0 Mbit/s.
+If driving the upload from a controller, use the
+[wired-host SSH proxy procedure](#reproduce-the-tunnelled-run). Sample the
+Linux monotonic clock after the first write and again while writes continue.
+Compare the samples against the lower bound of the host's clock anchor plus
+the one-second warm-up and the upper bound plus the warm-up and ten-second
+measurement. Keep the rate fixed within each pair and repeat in reverse order.
+
+Replay pairs `1` through `5` with the [paired checker](#paired-clock-ipv4-results),
+`FAMILY=ipv4` and
+`EVIDENCE=crates/fray-netlab/evidence/2026-12-10-cgnat-wired.jsonl`.
+
+### Native IPv6 preflight
+
+The wired host had a link-local IPv6 address and no global address or
+IPv6 default route. Its kernel was configured to ignore router
+advertisements. A link-layer capture saw three router solicitations go
+out on Ethernet and zero advertisements come back. Neither home Mac had
+an IPv6 default route. To run the native IPv6 test, use a residential
+connection with a global prefix and verify inbound UDP with the
+[two-seat preflight](README.md#native-ipv6-preflight).

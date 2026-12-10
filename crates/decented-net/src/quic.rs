@@ -1631,6 +1631,7 @@ pub(crate) async fn race_open(
     while race.outcome().is_none() {
         for idx in race.advance(started.elapsed()) {
             let addr = candidates[idx];
+            log::debug!(target: "fray_join", "stage=quic_dial candidate={idx} ipv6={}", addr.is_ipv6());
             match endpoint.connect(addr, SERVER_NAME) {
                 Ok(connecting) => {
                     let path = paths.get(idx).copied().unwrap_or(PathKind::Direct);
@@ -1657,6 +1658,7 @@ pub(crate) async fn race_open(
                                 }
                             };
                         connected.store(true, Ordering::Relaxed);
+                        log::debug!(target: "fray_join", "stage=quic_connected candidate={idx}");
                         if let Ok(mut l) = live.lock() {
                             l.push(conn.clone());
                         }

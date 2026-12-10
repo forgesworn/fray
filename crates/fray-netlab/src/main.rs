@@ -24,11 +24,11 @@
 //!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
 //! fray-netlab wan-host [--port N] [--clients N] [--seconds N]
 //!                      [--transfer-clients N] [--pace-kib N | --bulk-kib N]
-//!                      [--stun HOST:PORT] [--clock-group LABEL]
+//!                      [--stun HOST:PORT] [--clock-group LABEL] [--join-trace true]
 //! fray-netlab wan-probe --addr HOST:PORT --token HEX [--seconds N] [--bulk-kib N]
-//!                      [--clock-group LABEL]
+//!                      [--clock-group LABEL] [--join-trace true]
 //! fray-netlab wan-probe --room-code CODE --stun HOST:PORT [--seconds N]
-//!                      [--bulk-kib N] [--clock-group LABEL]
+//!                      [--bulk-kib N] [--clock-group LABEL] [--join-trace true]
 //! fray-netlab shape --addr LOOPBACK:PORT [--profile NAME] [--seed N]
 //!                   [--delay-ms N] [--down-kbit N]
 //!                   [--host-up-kbit N] [--host-up-queue-bytes N]
@@ -38,6 +38,8 @@ use std::collections::HashMap;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::process::ExitCode;
 use std::str::FromStr;
+use std::sync::OnceLock;
+use std::time::Instant;
 
 use fray_net::UdpAddressFamily;
 use fray_netlab::baseline_scenarios;
@@ -114,6 +116,29 @@ impl Args {
 const USAGE: &str =
     "usage: fray-netlab baseline | run | mixed | capacity | host | probe | wan-host | wan-probe | shape";
 
+struct JoinTrace;
+
+static JOIN_TRACE_START: OnceLock<Instant> = OnceLock::new();
+
+impl log::Log for JoinTrace {
+    fn enabled(&self, metadata: &log::Metadata<'_>) -> bool {
+        metadata.target() == "fray_join" && metadata.level() == log::Level::Debug
+    }
+
+    fn log(&self, record: &log::Record<'_>) {
+        if self.enabled(record.metadata()) {
+            let elapsed = JOIN_TRACE_START.get_or_init(Instant::now).elapsed();
+            eprintln!(
+                "fray_join elapsed_us={} {}",
+                elapsed.as_micros(),
+                record.args()
+            );
+        }
+    }
+
+    fn flush(&self) {}
+}
+
 fn main() -> ExitCode {
     match real_main() {
         Ok(()) => ExitCode::SUCCESS,
@@ -152,6 +177,16 @@ fn real_main() -> Result<(), String> {
     }
     if args.flags.contains_key("room-code") && args.command != "wan-probe" {
         return Err("--room-code is available on wan-probe".into());
+    }
+    if let Some(trace) = args.get::<bool>("join-trace")? {
+        if !matches!(args.command.as_str(), "wan-host" | "wan-probe") {
+            return Err("--join-trace is available on wan-host and wan-probe".into());
+        }
+        if trace {
+            JOIN_TRACE_START.get_or_init(Instant::now);
+            log::set_logger(&JoinTrace).map_err(|e| e.to_string())?;
+            log::set_max_level(log::LevelFilter::Debug);
+        }
     }
     match args.command.as_str() {
         "baseline" => baseline(&args),

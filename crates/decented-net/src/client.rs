@@ -648,6 +648,7 @@ async fn run(
                     Ok(p) => p,
                     Err(e) => return fail(JoinStage::Preparing, FailReason::Network(e)),
                 };
+            crate::nat::candidates::trace_candidates("client_candidates", &prep.candidates);
             shared.emit(ClientEvent::Progress {
                 stage: JoinStage::FindingHost,
             });
@@ -724,6 +725,7 @@ async fn run(
             // punched and dialled (review-ipv6-1 I4). `targets` and `paths`
             // come from the one filtered list, so their indices agree.
             let dial = dialable(&answer.candidates);
+            crate::nat::candidates::trace_candidates("answer_candidates", &dial);
             let targets = parse_addrs(&dial);
             let paths: Vec<PathKind> = dial
                 .iter()

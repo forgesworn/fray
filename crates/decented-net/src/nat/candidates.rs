@@ -48,6 +48,25 @@ impl CandidateKind {
     }
 }
 
+/// Log only allowlisted candidate types. Candidate strings and addresses are
+/// supplied by the other peer and never belong in this trace.
+pub(crate) fn trace_candidates(stage: &str, candidates: &[Candidate]) {
+    if !log::log_enabled!(target: "fray_join", log::Level::Debug) {
+        return;
+    }
+    let (mut lan, mut v6, mut upnp, mut stun, mut other) = (0, 0, 0, 0, 0);
+    for candidate in candidates {
+        match CandidateKind::parse(&candidate.kind) {
+            Some(CandidateKind::Lan) => lan += 1,
+            Some(CandidateKind::V6) => v6 += 1,
+            Some(CandidateKind::Upnp) => upnp += 1,
+            Some(CandidateKind::Stun) => stun += 1,
+            None => other += 1,
+        }
+    }
+    log::debug!(target: "fray_join", "stage={stage} lan={lan} v6={v6} upnp={upnp} stun={stun} other={other}");
+}
+
 /// At most this many candidates of any one kind are offered. With four kinds
 /// that is exactly [`MAX_CANDIDATE_ADDRS`]: a machine with a pile of global
 /// IPv6 addresses cannot push its own UPnP and STUN (IPv4) entries off the end
@@ -477,6 +496,22 @@ pub fn append_advertised(gathered: Vec<Candidate>, advertised: &[Candidate]) -> 
     out
 }
 
+fn add_stun_v4(candidates: &mut Vec<Candidate>, addr: SocketAddr) {
+    let candidate = Candidate {
+        kind: CandidateKind::Stun.as_str().to_string(),
+        addr: addr.to_string(),
+    };
+    // A directly addressed machine can see its own IPv4 socket reflected
+    // unchanged. Keep the verified public candidate when both describe it:
+    // a remote host skips LAN-labelled addresses outside its own subnet.
+    if matches!(addr.ip(), IpAddr::V4(ip) if is_global_v4(ip)) {
+        candidates.retain(|local| {
+            local.kind != CandidateKind::Lan.as_str() || local.addr != candidate.addr
+        });
+    }
+    candidates.push(candidate);
+}
+
 /// Gather every candidate for `sock`.
 ///
 /// `upnp` is a mapping already obtained by [`crate::nat::upnp::map_port`] (the
@@ -533,10 +568,7 @@ pub fn gather(
             log::debug!("[nat] {e}");
         }
         if let Some(addr) = r.v4 {
-            out.push(Candidate {
-                kind: CandidateKind::Stun.as_str().to_string(),
-                addr: addr.to_string(),
-            });
+            add_stun_v4(&mut out, addr);
         }
         out.extend(v6_candidates(outbound_v6, r.v6, port));
     } else {
@@ -556,6 +588,22 @@ mod tests {
             kind: kind.to_string(),
             addr: addr.to_string(),
         }
+    }
+
+    #[test]
+    fn a_public_socket_reflected_unchanged_can_be_punched() {
+        let public = "81.2.69.160:40000";
+        let mut candidates = vec![c("lan", public), c("lan", "192.168.1.50:40000")];
+        add_stun_v4(&mut candidates, public.parse().unwrap());
+        let sorted = sort_candidates(candidates);
+        assert_eq!(
+            sorted,
+            vec![c("lan", "192.168.1.50:40000"), c("stun", public)]
+        );
+        assert_eq!(
+            punch_targets_within(&sorted, &[]),
+            vec![public.parse().unwrap()]
+        );
     }
 
     /// REGRESSION (whole-branch review, IMPORTANT 2). The candidate list comes
