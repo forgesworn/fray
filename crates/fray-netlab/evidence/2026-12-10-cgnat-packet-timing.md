@@ -110,3 +110,6 @@ split-room workload fixed.
 The [30-second traces](2026-12-10-cgnat-packet-timing-long.jsonl.gz)
 use the same archive format. The paired verifier returns exit 1 with
 `freshness: inconclusive` for both pairs.
+
+The [competing upload comparison](2026-12-10-cgnat-upload-packet-isolation.md)
+repeats the packet timing measurements while varying the added upload.
