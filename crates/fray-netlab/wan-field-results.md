@@ -770,3 +770,63 @@ Router Advertisements. The home Mac's Wi-Fi also had no global IPv6 address.
 The off-site receiver had a global IPv6 address and IPv6 default route.
 The residential run needs a home uplink with a routed IPv6 prefix and the
 two-seat inbound UDP preflight above.
+
+## Snapshot timing against a second QUIC route
+
+On 10 December 2026, the wired Linux host, giffgaff LTE Pixel and off-site
+x86-64 Linux machine ran Netlab at `3494bf12e5761d07c04d8036de267f10cc773d46`.
+The Pixel used a per-process cellular bind with Wi-Fi enabled. UDP preflights
+confirmed its private carrier address and public translation, and a separate
+public source for the off-site Linux client. The off-site machine also counted
+the bytes received by the competing TCP upload. Every gameplay connection
+used direct IPv4 through the temporary UDP 47800 forward.
+
+Each pair used 16 seats, 60 Hz, a one-second warm-up and a ten-second
+measurement window. Pairs 1 and 2 ran all seats on the Pixel. Pairs 3 and 4
+ran 15 seats on the Pixel and one gameplay-only seat on the off-site machine.
+The bulk arm still sent four ordered 128 KiB transfers to the first four
+LTE seats at 96 KiB/s total. The upload covered the entire gameplay window
+in each arm. The router leases and source-scoped firewall rules were
+removed after the runs.
+
+| Pair and order | Route split | Upload control / bulk, Mbit/s | Control minimum snapshots / inputs | Bulk minimum snapshots / inputs | Worst-player p99 increase | Verifier |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1, control first | 16 LTE | 3.499 / 3.497 | 584 / 599 | 601 / 599 | — | Delivery floor missed in control |
+| 2, bulk first | 16 LTE | 3.479 / 3.481 | 589 / 590 | 600 / 600 | −58.493 to −38.558 ms | Pass |
+| 3, control first | 15 LTE + 1 wired | 3.480 / 3.491 | 598 / 600 | 600 / 600 | −72.366 to −48.429 ms | Pass |
+| 4, bulk first | 15 LTE + 1 wired | 3.484 / 3.492 | 589 / 592 | 601 / 600 | −117.513 to −56.806 ms | Pass |
+
+All 16 transfers arrived in order within 5.94 seconds. The worst seat in
+pair 1 received 97.3% of scheduled snapshots in the gameplay-only arm.
+In the eight arms, the longest gap between host submissions during the
+measurement window was 18.706 ms and the longest delay from the host loop
+timestamp to submission was 0.796 ms.
+
+- In pair 3's gameplay-only arm, at host elapsed time 9.700 seconds, the
+  median across LTE seats that received that tick rose by 100.240 ms and
+  the wired seat rose by 72.944 ms. For each seat, the rise is the time
+  from host submission to client poll relative to that seat's median over
+  the first second of measurement. Subtracting this median cancels the
+  seat's constant clock offset. The same host tick slowed on two routes,
+  so the Pixel alone cannot explain this event.
+- In pair 4's gameplay-only arm, one LTE seat went 240.645 ms between
+  fresh snapshots 249 and 262. The wired seat received every snapshot in
+  that range with a largest gap of 24.589 ms. The LTE connection counted
+  four host datagram queue overflows during the connection. The counters
+  cannot assign those overflows to individual snapshots.
+
+The traces bound delays before host submission and show where each
+client observed a gap. The interval after submission includes QUIC,
+kernel and network queues and client polling. The earlier bulk-arm
+latency failure at the same upload rate remains in the record. The
+home uplink still has no native IPv6 default route.
+
+Use the [direct IPv4 setup](#direct-ipv4-with-time-series-samples), with the
+same workload and upload, to reproduce the arms. For split runs, launch 15
+LTE seats and start the wired client about five seconds after launching
+the first LTE seat. Give it `--clock-group wired-offsite` and confirm in the
+reports that the four recipients are on LTE. The
+[compressed snapshot traces](evidence/2026-12-10-cgnat-snapshot-timing.jsonl.gz)
+use seat labels in place of client keys. In Bash, unpack them and run the
+[paired checker](#paired-clock-ipv4-results) with the resulting `EVIDENCE`
+path, `FAMILY=ipv4` and `PAIR=1` through `4`. Expect exits 5, 0, 0 and 0.
