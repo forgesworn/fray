@@ -237,6 +237,12 @@ stagger for both port choices. Start with no bulk or competing upload.
 Keep failed joins in the results. In a multi-seat run, the first snapshot
 also includes the wait for the remaining seats to join.
 
+If clients time out during a QUIC dial, compare the fixed-port runs with
+and without a temporary UDP forward on a home router you control. Confirm
+the host sees a public IPv4 source for each cellular probe. The
+[giffgaff field test](wan-field-results.md#giffgaff-cgnat-with-a-forwarded-home-port)
+records both conditions and the commands for the forwarded route.
+
 #### Competing upload
 
 Measure the idle uplink from the home network to a controlled off-site
