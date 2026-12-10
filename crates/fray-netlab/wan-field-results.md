@@ -558,3 +558,73 @@ To replay a measured pair, use the checker command in
 [Paired-clock IPv4 results](#paired-clock-ipv4-results) with `PAIR=2` or
 `PAIR=4`, `FAMILY=ipv4` and
 `EVIDENCE=crates/fray-netlab/evidence/2026-12-10-cgnat-forwarded.jsonl`.
+
+## Wired Linux follow-up
+
+The macOS control in pair 6 submitted 426 of the 600 scheduled snapshots
+per player. On 10 December, the test moved to an ARM64 Linux machine
+connected by Ethernet to the same Virgin Media router. It used the same
+scheduler, workload, giffgaff LTE handset, Spry observer and Nostr relays.
+All 16 players ran on that handset. Fray reported direct IPv4 at both ends.
+The competing TCP stream reached the same off-site receiver through an SSH
+proxy on the wired host.
+
+### Results
+
+All 16 seats joined in each of the ten measured arms. The host handed
+Fray 600 or 601 snapshots per seat in every arm. Each bulk arm delivered
+512 ordered chunks across all four transfers. The off-site receiver
+measured 3.495–3.500 Mbit/s in pairs 1–3 and 1.999–2.000 Mbit/s in pairs
+4–5. The upload was active throughout every measured window.
+
+| Pair and order | Upload target | Control minimum snapshots / inputs | Bulk minimum snapshots / inputs | Ordered transfers | Worst-player p99 increase | Result |
+| --- | ---: | ---: | ---: | ---: | ---: | --- |
+| 1, control first | 3.5 Mbit/s | 600 / 599 | 596 / 599 | 4/4 | +75.912 to +96.087 ms | Above one tick |
+| 2, bulk first | 3.5 Mbit/s | 600 / 600 | 600 / 600 | 4/4 | −14.862 to +4.955 ms | Pass |
+| 3, control first | 3.5 Mbit/s | 585 / 590 | 601 / 600 | 4/4 | — | Below delivery floor |
+| 4, bulk first | 2.0 Mbit/s | 601 / 600 | 601 / 600 | 4/4 | −62.045 to −43.360 ms | Pass |
+| 5, control first | 2.0 Mbit/s | 589 / 592 | 600 / 599 | 4/4 | −83.770 to −65.296 ms | Pass |
+
+At 3.5 Mbit/s, pair 1 exceeded the p99 limit even at the lower bound
+and pair 3 fell below 98% snapshot delivery in the gameplay-only arm.
+At 2.0 Mbit/s, both run orders passed. The lowest per-seat delivery
+was 98.17% for snapshots and 98.67% for inputs. The last transfer in
+both 2.0 Mbit/s bulk arms finished within 5.87 seconds of the start of
+bulk sending. The size and direction of the p99 difference varied across
+the pairs at 3.5 Mbit/s. The cause of the latency swings remains open.
+[Sanitised per-seat reports](evidence/2026-12-10-cgnat-wired.jsonl).
+
+### Reproduce the wired test
+
+Build the host from `794197e` with the command below. Follow the
+[forwarded workload](#repeat-the-forwarded-test) using `--clock-group wired-home`
+and `--clock-group lte-pixel`. The test used a five-minute UDP 47800 router
+lease and a temporary Linux inbound rule scoped to the source IPv4 address
+seen in a handset preflight datagram. Remove both after testing.
+
+```sh
+cargo zigbuild --release --locked -p fray-netlab --target aarch64-unknown-linux-gnu
+```
+
+Use the [receiver-counted upload](#commands) over IPv4 for 34 seconds per arm
+with a target of 3.5 or 2.0 Mbit/s.
+If driving the upload from a controller, use the
+[wired-host SSH proxy procedure](#reproduce-the-tunnelled-run). Sample the
+Linux monotonic clock after the first write and again while writes continue.
+Compare the samples against the lower bound of the host's clock anchor plus
+the one-second warm-up and the upper bound plus the warm-up and ten-second
+measurement. Keep the rate fixed within each pair and repeat in reverse order.
+
+Replay pairs `1` through `5` with the [paired checker](#paired-clock-ipv4-results),
+`FAMILY=ipv4` and
+`EVIDENCE=crates/fray-netlab/evidence/2026-12-10-cgnat-wired.jsonl`.
+
+### Native IPv6 preflight
+
+The wired host had a link-local IPv6 address and no global address or
+IPv6 default route. Its kernel was configured to ignore router
+advertisements. A link-layer capture saw three router solicitations go
+out on Ethernet and zero advertisements come back. Neither home Mac had
+an IPv6 default route. To run the native IPv6 test, use a residential
+connection with a global prefix and verify inbound UDP with the
+[two-seat preflight](README.md#native-ipv6-preflight).
