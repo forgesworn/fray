@@ -161,6 +161,16 @@ to that device's monotonic clock. Samples include warm-up. Use the fresh
 arrival counts for the measurement window to check qualification. A pause
 in the game loop can also delay a sample.
 
+Match each client's `snapshot_arrivals` to its host seat's
+`snapshot_submissions` by sequence number. The host records the loop time
+carried by the snapshot and the time just before handing it to Fray. The
+client records when its loop polls each fresh snapshot from Fray. These
+traces include warm-up and are written after the run. Subtract the two
+host timestamps to measure delay in the host loop. To compare timestamps
+across the host and client, apply the clock bounds in `freshness`. The
+resulting interval includes Fray's queues, the network and the client's
+polling delay.
+
 ### Field routes and competing upload
 
 Run on equipment and networks you control. For the native IPv6 run, use a

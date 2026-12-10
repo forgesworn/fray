@@ -234,9 +234,19 @@ impl TransferSend {
     }
 }
 
+/// A snapshot that advanced the newest state seen by the client.
+#[derive(Clone, Copy, Debug, Serialize)]
+pub struct SnapshotArrival {
+    pub sequence: u64,
+    /// Host loop time carried in the snapshot.
+    pub host_tick_us: u64,
+    /// Client time when polling the snapshot from Fray.
+    pub client_poll_us: u64,
+}
+
 #[derive(Default)]
 pub(crate) struct ClientTrace {
-    arrivals: Vec<(u64, u64)>,
+    pub(crate) arrivals: Vec<SnapshotArrival>,
     pub(crate) chunks_received: usize,
     pub(crate) invalid_chunks: usize,
     pub(crate) completed_at_us: Option<u64>,
@@ -244,8 +254,12 @@ pub(crate) struct ClientTrace {
 
 impl ClientTrace {
     /// Record only arrivals that advanced the newest state seen by the game.
-    pub(crate) fn fresh(&mut self, arrived_us: u64, sent_us: u64) {
-        self.arrivals.push((arrived_us, sent_us));
+    pub(crate) fn fresh(&mut self, sequence: u64, host_tick_us: u64, client_poll_us: u64) {
+        self.arrivals.push(SnapshotArrival {
+            sequence,
+            host_tick_us,
+            client_poll_us,
+        });
     }
 
     pub(crate) fn reliable(&mut self, frame: &[u8], expected: usize, arrived_us: u64) -> bool {
@@ -280,9 +294,13 @@ impl ClientTrace {
         for (arrived, sent) in self
             .arrivals
             .iter()
-            .copied()
-            .take_while(|&(arrived, _)| arrived <= end_us)
-            .map(|(arrived, sent)| (arrived, Some(sent as i64 + offset_us)))
+            .take_while(|arrival| arrival.client_poll_us <= end_us)
+            .map(|arrival| {
+                (
+                    arrival.client_poll_us,
+                    Some(arrival.host_tick_us as i64 + offset_us),
+                )
+            })
             .chain(std::iter::once((end_us, None)))
         {
             if arrived >= start_us {
@@ -359,8 +377,11 @@ mod tests {
     #[test]
     fn freshness_counts_wall_time_and_clips_to_the_window() {
         let mut trace = ClientTrace::default();
-        for (arrival, sent) in [(80, 70), (120, 110), (240, 235), (301, 298)] {
-            trace.fresh(arrival * 1_000, sent * 1_000);
+        for (sequence, (arrival, sent)) in [(80, 70), (120, 110), (240, 235), (301, 298)]
+            .into_iter()
+            .enumerate()
+        {
+            trace.fresh(sequence as u64, sent * 1_000, arrival * 1_000);
         }
         assert_eq!(
             trace.freshness(100_000, 300_000),
@@ -394,8 +415,8 @@ mod tests {
     #[test]
     fn offset_bounds_keep_time_in_the_window_even_when_the_lower_age_crosses_zero() {
         let mut trace = ClientTrace::default();
-        trace.fresh(20_000, 110_000);
-        trace.fresh(150_000, 240_000);
+        trace.fresh(0, 110_000, 20_000);
+        trace.fresh(1, 240_000, 150_000);
         let lower = trace.freshness_with_offset(20_000, 160_000, -85_000);
         let upper = trace.freshness_with_offset(20_000, 160_000, -95_000);
         assert_eq!(lower.p99_age_us, Some(123_600));
