@@ -27,7 +27,7 @@ The SHA-256 derivation labels remain `decented-net/room-v2/tag\0`, `decented-net
 
 `fray-relays` retains the original priority order, URL normalisation, health reporting, shared pool and retry intervals: 5 seconds, 15 seconds, 45 seconds, then 120 seconds. Configured relays are preferred; built-in fallback behaviour is unchanged. The defaults are `wss://relay.damus.io`, `wss://nos.lol`, and `wss://relay.primal.net`. Default STUN endpoints are `stun.l.google.com:19302` and `stun.cloudflare.com:3478`.
 
-Applications can supply a `RendezvousRelay`; a Nostr rendezvous relay carries setup events, not game payloads. This is distinct from a future peer-assist data relay. All relay-pool consumers in one process must resolve the same package to share settings and health through `RelayPool::global()`.
+Applications can supply a `RendezvousRelay` for Nostr setup events. All relay-pool consumers in one process must resolve the same package to share settings and health through `RelayPool::global()`.
 
 ## Authentication and privacy
 
@@ -43,4 +43,51 @@ can accept eight remote clients. Its default is `true`, preserving the initial
 host-plus-seven behaviour. The option also reaches virtual hosts through their
 shared initializer. It is local configuration, with no new wire fields or v6 bump.
 
-There is no host migration, reachability-based election, data relay, full-checkpoint transfer, authority component or Keep sandbox in this wire. Neither Link nor mesh is wire-compatible merely because it also connects peers. Any later change must specify its own negotiation/versioning, admission guarantees, bounds and failure cases, with fixtures and consumer acceptance.
+There is no host migration, reachability-based election, full-checkpoint transfer, authority component or Keep sandbox in this wire. An operator-run relay can forward the encrypted QUIC datagrams without adding a relay protocol to the wire. Neither Link nor mesh is wire-compatible merely because it also connects peers. Any later change must specify its own negotiation/versioning, admission guarantees, bounds and failure cases, with fixtures and consumer acceptance.
+
+## Operator-run UDP fallback
+
+In current Fray, a host can set `NetConfig::advertise_relay` to one public UDP
+ingress on a node the operator controls. The node routes that port to the
+host's fixed `quic_port` through a private tunnel that the host opens
+outbound. Both players can be behind restrictive NATs. The joiner still enters
+the room code and needs outbound UDP to the node.
+
+The ingress is a `relay` candidate in the encrypted answer. The joiner tries
+direct candidates on their usual schedule. It dials the relay 600 ms after the
+last direct candidate starts, or sooner if all direct attempts fail. With
+only a relay candidate, it dials immediately. The first verified welcome wins
+and Fray reports `PathKind::Relayed` when the relay wins. A failed relay dial
+leaves any outstanding direct dials running. The normal eight-second
+connection-race limit and the existing admission and host checks apply.
+
+The node forwards encrypted QUIC. It sees player addresses, traffic sizes and
+timing. The Nostr relay sees setup events and their metadata. The UDP ingress
+is operator-selected, and its private tunnel keys stay with the endpoints.
+Older room-code joiners treat the unfamiliar globally routable candidate as
+a generic `Direct` path.
+New joiners only send the `Relayed` hello on a candidate labelled by the host.
+
+### Route an ingress on your own node
+
+1. Use a reachable node and a private WireGuard peer for the game host, with
+   each endpoint allowing only the other's tunnel address. The host initiates
+   the connection to the node's WireGuard UDP port. Enable a persistent
+   keepalive on the host peer if its NAT expires idle mappings.
+   [WireGuard quick start](https://www.wireguard.com/quickstart/)
+2. On the node, enable forwarding and map one public UDP port to the game
+   host's tunnel address and fixed QUIC port. Source-NAT those packets to the
+   node's tunnel address so that host replies return on the same tunnel. Scope
+   the rule to the chosen public interface, destination IP and UDP port, and
+   allow only that traffic and its replies in the forwarding firewall. The
+   host firewall needs to accept that port from the node's tunnel address.
+3. Set `quic_port` to the game host's port and `advertise_relay` to the node's
+   public ingress address and port. For a shared `Listener`, set the same two
+   fields on `ListenerConfig`. Set `advertise_only` when the ingress should be
+   the sole advertised route. For mixed direct and relayed play, leave it off.
+
+Keep signalling and UDP ingress configuration independent. A private
+signalling relay that requires authentication needs a `RendezvousRelay`
+implementation with the corresponding admission support. See the
+[Netlab room-code checks](../crates/fray-netlab/README.md#udp-relay-fallback)
+for verification before sharing the room.

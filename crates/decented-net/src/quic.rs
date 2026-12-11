@@ -1618,7 +1618,11 @@ pub(crate) async fn race_open(
     use crate::nat::punch::{ConnectRace, RaceOutcome};
     use std::sync::atomic::AtomicBool;
 
-    let mut race = ConnectRace::new(candidates.len());
+    let first_relay = paths
+        .iter()
+        .position(|path| *path == PathKind::Relayed)
+        .unwrap_or(candidates.len());
+    let mut race = ConnectRace::with_fallback(candidates.len(), first_relay);
     let started = tokio::time::Instant::now();
     let mut attempts = tokio::task::JoinSet::new();
     let mut task_idx = std::collections::HashMap::new();

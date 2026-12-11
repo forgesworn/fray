@@ -7,6 +7,7 @@ mod report;
 
 use std::fmt::Arguments;
 use std::io::{self, Write};
+use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use std::time::{Duration, Instant};
@@ -32,10 +33,15 @@ COMMON OPTIONS
                      IP address, and so can the STUN servers asked for your public
                      address; they do not see game messages.
   --code-relay URL   With --code: use just this WebSocket relay on both peers.
+  --stun HOST:PORT   Use one selected address observer for online discovery.
   --public-relay URL List or find an open game at the given relay. The host's
                      game identity is public. STUN and UDP work as in --code.
 
 HOST OPTIONS
+  --quic-port PORT   Use a fixed UDP game port.
+  --relay-ingress IP:PORT
+                     With --code or --public-relay: advertise this operator-run UDP
+                     fallback. Its tunnel must already route to --quic-port.
   --max-players N    Seats (2 to 8, default 4); the host's own seat counts unless --dedicated
   --dedicated        The host has no player of its own (all seats are for remote players)
   --until-empty      Stop once a player has joined and then everyone has left
@@ -59,7 +65,10 @@ struct Options {
     seconds: Option<u64>,
     public_relays: bool,
     code_relay: Option<String>,
+    stun: Option<String>,
     public_discovery: Option<String>,
+    quic_port: Option<u16>,
+    relay_ingress: Option<SocketAddr>,
     max_players: Option<u8>,
     dedicated: bool,
     until_empty: bool,
@@ -83,7 +92,10 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--seconds" => o.seconds = Some(number(&flag, &value("a number")?)?),
             "--code" => o.public_relays = true,
             "--code-relay" => o.code_relay = Some(value("a relay WebSocket URL")?),
+            "--stun" => o.stun = Some(value("HOST:PORT")?),
             "--public-relay" => o.public_discovery = Some(value("a relay WebSocket URL")?),
+            "--quic-port" => o.quic_port = Some(number(&flag, &value("a port")?)?),
+            "--relay-ingress" => o.relay_ingress = Some(number(&flag, &value("IP:PORT")?)?),
             "--max-players" => o.max_players = Some(number(&flag, &value("a number")?)?),
             "--dedicated" => o.dedicated = true,
             "--until-empty" => o.until_empty = true,
@@ -109,6 +121,11 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         && (o.public_relays || o.room_code.is_some() || o.addr.is_some())
     {
         return Err("--public-relay chooses discovery without a code or direct address".into());
+    }
+    if o.relay_ingress.is_some()
+        && (o.quic_port.unwrap_or(0) == 0 || (!o.public_relays && o.public_discovery.is_none()))
+    {
+        return Err("--relay-ingress requires a fixed --quic-port and online hosting".into());
     }
     Ok(o)
 }
@@ -136,6 +153,12 @@ fn main() -> ExitCode {
     }
     if options.state_trace.is_some() && command.as_deref() != Some("host") {
         eprintln!("--state-trace requires host");
+        return ExitCode::from(2);
+    }
+    if (options.quic_port.is_some() || options.relay_ingress.is_some())
+        && command.as_deref() != Some("host")
+    {
+        eprintln!("--quic-port and --relay-ingress require host");
         return ExitCode::from(2);
     }
     if options.bulk_demo && command.as_deref() != Some("host") {
@@ -176,6 +199,16 @@ fn setup(o: &Options) -> Result<(NetConfig, Identity), String> {
     } else if !o.public_relays {
         config = config.lan_only();
     }
+    if let Some(stun) = &o.stun {
+        if config.relays.is_empty()
+            || !stun.rsplit_once(':').is_some_and(|(host, port)| {
+                !host.is_empty() && port.parse::<std::num::NonZeroU16>().is_ok()
+            })
+        {
+            return Err("--stun requires HOST:PORT and online discovery".into());
+        }
+        config.stun = vec![stun.clone()];
+    }
     if let Some(port) = o.lan_port {
         config.lan_port = port;
     }
@@ -204,6 +237,8 @@ fn next_deadline(deadline: Instant, now: Instant, period: Duration) -> Instant {
 fn run_host(o: &Options) -> Result<(), String> {
     let (mut config, identity) = setup(o)?;
     config.host_has_player = !o.dedicated;
+    config.quic_port = o.quic_port.unwrap_or(0);
+    config.advertise_relay = o.relay_ingress;
     let name = o.name.clone().unwrap_or_else(|| "player".into());
     let room = RoomInfo {
         name: name.clone(),
@@ -470,6 +505,7 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
                 }
                 ClientNote::Connected { host_name } => {
                     report.connected = Some(now);
+                    report.route = session.path();
                     join_log(o, format_args!("connected to {host_name:?}"));
                 }
                 ClientNote::Welcome { player } => {

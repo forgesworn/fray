@@ -25,9 +25,11 @@
 //! fray-netlab wan-host [--port N] [--clients N] [--seconds N]
 //!                      [--transfer-clients N] [--pace-kib N | --bulk-kib N]
 //!                      [--stun HOST:PORT] [--clock-group LABEL] [--join-trace true]
+//!                      [--rendezvous-relay URL] [--relay-ingress IP:PORT]
 //! fray-netlab wan-probe --addr HOST:PORT --token HEX [--seconds N] [--bulk-kib N]
 //!                      [--clock-group LABEL] [--join-trace true]
-//! fray-netlab wan-probe --room-code CODE --stun HOST:PORT [--seconds N]
+//! fray-netlab wan-probe --room-code CODE [--stun HOST:PORT] [--rendezvous-relay URL]
+//!                      [--seconds N]
 //!                      [--bulk-kib N] [--clock-group LABEL] [--join-trace true]
 //! fray-netlab shape --addr LOOPBACK:PORT [--profile NAME] [--seed N]
 //!                   [--delay-ms N] [--down-kbit N]
@@ -46,6 +48,7 @@ use fray_netlab::baseline_scenarios;
 use fray_netlab::capacity::{self, CapacityConfig, HostArgs};
 use fray_netlab::probe::{
     self, Dial, LoopMode, ProbeConfig, RemoteHostConfig, RemoteProbeConfig, WanHostConfig,
+    WanRendezvous,
 };
 use fray_netlab::shaper::{DirProfile, HostUplink, Profile, Shaper, PROFILE_NAMES};
 use serde_json::json;
@@ -171,9 +174,13 @@ fn real_main() -> Result<(), String> {
     {
         return Err("--bulk-kib is available on mixed, wan-host and wan-probe".into());
     }
-    if args.flags.contains_key("stun") && !matches!(args.command.as_str(), "wan-host" | "wan-probe")
+    if (args.flags.contains_key("stun") || args.flags.contains_key("rendezvous-relay"))
+        && !matches!(args.command.as_str(), "wan-host" | "wan-probe")
     {
-        return Err("--stun is available on wan-host and wan-probe".into());
+        return Err("--stun and --rendezvous-relay are available on wan-host and wan-probe".into());
+    }
+    if args.flags.contains_key("relay-ingress") && args.command != "wan-host" {
+        return Err("--relay-ingress is available on wan-host".into());
     }
     if args.flags.contains_key("room-code") && args.command != "wan-probe" {
         return Err("--room-code is available on wan-probe".into());
@@ -484,10 +491,16 @@ fn wan_host(args: &Args) -> Result<(), String> {
         seconds: args.or("seconds", 10.0)?,
         clock_group: args.get("clock-group")?,
     };
-    let report = match wan_stun(args)? {
-        Some(stun) => probe::wan_host_by_code(&cfg, stun, |port, code| {
+    let ingress = args.get("relay-ingress")?;
+    let report = match wan_rendezvous(args)? {
+        Some(routes) => probe::wan_host_by_code(&cfg, routes, ingress, |port, code| {
             eprintln!("{}", json!({"port": port, "room_code": code}));
         }),
+        None if ingress.is_some() => {
+            return Err(
+                "--relay-ingress needs --rendezvous-relay or --stun for room-code setup".into(),
+            );
+        }
         None => probe::wan_host(&cfg, |port, token| {
             eprintln!("{}", json!({"port": port, "token": token}));
         }),
@@ -499,29 +512,37 @@ fn wan_probe(args: &Args) -> Result<(), String> {
     let seconds = args.or("seconds", 10.0)?;
     let bulk_rate = args.bulk_rate()?;
     let clock_group = args.flags.get("clock-group").map(String::as_str);
-    let report = match (args.flags.get("room-code"), wan_stun(args)?) {
-        (Some(code), Some(stun)) => {
+    let report = match (args.flags.get("room-code"), wan_rendezvous(args)?) {
+        (Some(code), Some(routes)) => {
             if args.flags.contains_key("addr") || args.flags.contains_key("token") {
                 return Err("--room-code cannot be combined with --addr or --token".into());
             }
-            probe::wan_probe_by_code(code, stun, seconds, bulk_rate, clock_group)
+            probe::wan_probe_by_code(code, routes, seconds, bulk_rate, clock_group)
         }
         (None, None) => probe::wan_probe(&dial(args)?, seconds, bulk_rate, clock_group),
-        _ => return Err("supply --room-code and --stun together for a room-code join".into()),
+        _ => {
+            return Err(
+                "supply --room-code with --rendezvous-relay or --stun for a room-code join".into(),
+            )
+        }
     }?;
     print_json(&report)
 }
 
-fn wan_stun(args: &Args) -> Result<Option<&str>, String> {
-    let Some(endpoint) = args.flags.get("stun") else {
-        return Ok(None);
-    };
-    if !endpoint.rsplit_once(':').is_some_and(|(host, port)| {
-        !host.is_empty() && port.parse::<std::num::NonZeroU16>().is_ok()
+fn wan_rendezvous(args: &Args) -> Result<Option<WanRendezvous<'_>>, String> {
+    let relay = args.flags.get("rendezvous-relay").map(String::as_str);
+    let stun = args.flags.get("stun").map(String::as_str);
+    if stun.is_some_and(|endpoint| {
+        !endpoint.rsplit_once(':').is_some_and(|(host, port)| {
+            !host.is_empty() && port.parse::<std::num::NonZeroU16>().is_ok()
+        })
     }) {
         return Err("--stun requires HOST:PORT with a nonzero UDP port".into());
     }
-    Ok(Some(endpoint))
+    if relay.is_some_and(|url| !url.starts_with("wss://") && !url.starts_with("ws://")) {
+        return Err("--rendezvous-relay requires a WebSocket URL".into());
+    }
+    Ok((relay.is_some() || stun.is_some()).then_some(WanRendezvous { relay, stun }))
 }
 
 fn shape(args: &Args) -> Result<(), String> {

@@ -350,6 +350,238 @@ IPv4 CGNAT runs and the available IPv6 route. The
 [room-code field results](room-code-field-results.md) record the stock
 starter's join attempts on the same IPv4 paths and a direct UDP control.
 
+### UDP relay fallback
+
+Set up a node's UDP ingress and its outbound tunnel from the host as described
+in [Operator-run UDP fallback](../../docs/transport-v6.md#operator-run-udp-fallback).
+Keep router forwards and UPnP off on both player networks. Netlab disables UPnP
+for these room-code runs. Set `RENDEZVOUS` to the selected Nostr WebSocket URL
+and `INGRESS` to the node's public UDP address and ingress port.
+
+```sh
+"$NETLAB" wan-host --port 47800 --clients 1 --seconds 10 \
+  --rendezvous-relay "$RENDEZVOUS" --relay-ingress "$INGRESS" --join-trace true
+
+"$NETLAB" wan-probe --room-code "$CODE" --seconds 10 \
+  --rendezvous-relay "$RENDEZVOUS" --join-trace true
+```
+
+Set `CODE` from the host's stderr. Pass `--stun "$STUN"` on both commands
+to compare direct hole punching via an operator-selected Spry or other
+observer. With only `--rendezvous-relay`, the probes skip STUN.
+
+Run a no-ingress control on the same networks, then repeat with the ingress
+and check the client JSON for `path: "Relayed"` and advancing snapshots.
+The `first_snapshot_us` value includes the wait for all configured seats
+to join. Add a client on the host's LAN and check that it reports `Lan`
+while the remote client reports `Relayed` in the same room. For the 16-seat
+bulk pair, keep seat routes and transfer recipients consistent between arms.
+Compare delivery, the absolute p99 snapshot age by path and the change in
+worst-seat p99 with bulk enabled.
+
+#### Isolated two-NAT check
+
+In a Linux network namespace test, the host and remote client each used a
+separate IPv4 NAT with randomised UDP source ports and established-only
+inbound forwarding. A dedicated namespace served Spry STUN and Nostr
+signalling. The host opened WireGuard out to the UDP relay namespace.
+The same-LAN client sat on the host side of the first NAT.
+
+With STUN candidates present and no relay ingress advertised, the remote
+probe received a room-code answer and failed at `Connecting`. With ingress,
+three fresh two-seat rooms each admitted the remote seat over `Relayed`
+and the local seat over `Lan`. Both seats received gameplay in every room.
+The relayed seat's first snapshot arrived in 1.77 to 2.17 seconds.
+
+The Stampede headless client and host, built against the same Fray changes,
+also exercised this fixture. With ingress off, the remote game client
+failed at `Connecting`. With ingress on, three fresh races had one LAN seat
+and one relayed seat. The relayed client's first race snapshot arrived in
+2.43, 2.92 and 2.63 seconds. It received 218 of 219, 213 of 215 and 217 of
+219 expected race snapshots. Its p99 inter-snapshot gaps were 110, 141 and
+144 ms respectively. These were eight-second game-client runs.
+
+An earlier 16-seat pair on the same worker filled both rooms with eight
+LAN and eight relayed seats each, and completed all four 128-chunk transfers
+over relayed paths. Delivery fell below 98% on both paths in that pair.
+The run coincided with software builds and used an observer that failed to
+start.
+
+Two repeat pairs on the M4's isolated ARM64 Linux worker passed
+[`check-fray-wan.jq`](../../.github/scripts/check-fray-wan.jq). Spry produced
+STUN candidates for the host and all clients. Each room ran for ten measured
+seconds at 60 Hz, with eight LAN and eight relayed seats and no disconnects.
+The bulk rooms used a 96 KiB/s shared budget. Four relayed seats each received
+all 128 chunks in order. The fewest updates received by any seat were 595
+snapshots and 595 inputs out of 600 scheduled in each direction.
+
+| Arm order | Control worst-seat p99 snapshot age | Bulk worst-seat p99 snapshot age | Upper bound on p99 increase |
+| --- | ---: | ---: | ---: |
+| Control, then bulk | 43.62–48.46 ms | 15.82–20.67 ms | −22.95 ms |
+| Bulk, then control | 16.15–21.02 ms | 18.19–23.03 ms | +6.88 ms |
+
+The first control was slower than its bulk room. With the order reversed,
+the upper bound was 6.88 ms against the 16.667 ms limit. The longest time
+to the first snapshot across the four rooms was 4.19 seconds, including the
+staggered admission of all 16 seats. These runs used the UDP-fallback changes
+on base `18ac244`, with ARM64 Netlab binary SHA-256
+`28170facd1bf6214943449dc95fc87e4966323c04be180872d478eadc15d0679`.
+
+Four further five-second Stampede races checked route selection with the
+operator relay available. All four probes received 129 snapshots. In two
+relay-only rooms, the client started the first QUIC dial 1 and 2 ms after
+processing the relay answer, with no hole-punch rounds. The two rooms with
+both routes advertised exercised automatic fallback across the two NATs and
+direct preference on the host's LAN.
+
+| Candidates advertised | Client network | Path used | Time to first snapshot |
+| --- | --- | --- | ---: |
+| Relay only | Second NAT | Relayed | 1.687 s |
+| Direct and relay | Second NAT | Relayed | 2.053 s |
+| Direct and relay | Same LAN | LAN | 1.721 s |
+| Relay only | Second NAT | Relayed | 1.686 s |
+
+The Stampede headless binary was built on base `45f4cb9` with the local
+Fray changes. Its ARM64 Linux SHA-256 was
+`76bc8809af960d584e41dc6918a3848b83a00a20205c6b495a70cad84627c91d`.
+
+#### Physical Android LAN check
+
+A Pixel joined the M4 by room code on the home Wi-Fi. A private Nostr relay
+carried signalling over a temporary USB TCP mapping. Gameplay used the
+direct IPv4 LAN path. Netlab's first snapshot arrived in 1.17 seconds and
+it received all 300 scheduled snapshots over five measured seconds.
+
+The Stampede Android headless probe joined a separate fresh room the same
+way. The first race snapshot arrived in 2.86 seconds. The probe received
+218 snapshots in eight seconds, with no missing ticks between the first
+and last. The p99 gap was 41 ms. The Android binary was built from the
+headless changes on Stampede base `45f4cb9` against this Fray transport.
+Its SHA-256 was
+`8827bdfd05f52d7a164cba1ae2b19e2698ccee7534ce986dacf674ea118254a1`.
+
+#### giffgaff direct-path control
+
+The same Android build joined three fresh Stampede races from a Pixel whose
+probe process was bound to giffgaff. The host ran on the home M4 with UPnP
+disabled and no relay ingress. The owner-operated Spry observer returned
+public IPv4 mappings. A test datagram from the Pixel did not reach the
+fresh host socket before the race. As in the LAN check, room-code signalling
+used the private Nostr relay over USB TCP. Gameplay used the cellular and
+home internet connections.
+
+| Race | Gameplay path | Time to first snapshot | Snapshots | p99 inter-snapshot gap |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | Direct | 3.77 s | 209 | 54 ms |
+| 2 | Direct | 3.25 s | 212 | 55 ms |
+| 3 | Direct | 3.39 s | 210 | 50 ms |
+
+Each run measured eight seconds of play with no missing ticks between the
+first and last snapshots. This establishes a direct gameplay baseline for
+this pair of connections.
+
+Three more fresh races with join tracing used the same cellular, home and
+USB signalling routes. All three took the direct gameplay path. Each
+received 216 or 217 snapshots with no missing ticks between the first and
+last, and p99 gaps of 48–53 ms.
+
+| Race | Candidates ready to room-code answer | Hole punches | Winning QUIC dial to connection | Time to first snapshot |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 486 ms | 206 ms | 139 ms | 2.443 s |
+| 2 | 457 ms | 204 ms | 207 ms | 2.315 s |
+| 3 | 410 ms | 202 ms | 83 ms | 2.123 s |
+
+The first interval starts once the client's candidates are ready. The
+host's LAN candidate started first in each race. The public IPv4 candidate
+was the only one to connect, 447–575 ms after the room-code answer including
+the punches and stagger. The Android headless binary SHA-256 was
+`a84fbccff43cc73e8b566feb6fca661117b2303485d959d77680c500411a844d`.
+
+#### Internet signalling over giffgaff
+
+Three fresh races used the same Android build, with Fray's three built-in
+Nostr relays for WSS signalling and the owner-operated Spry observer on both
+ends. The host kept UPnP off and advertised no UDP relay ingress. The Pixel's
+process was bound to giffgaff for both signalling and gameplay. USB was used
+to operate the handset, with no TCP bridge or reverse mapping.
+
+| Race | Host WSS connections at ready | Candidates ready to room-code answer | Time to first snapshot | p99 inter-snapshot gap |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 1 of 3 | 705 ms | 2.386 s | 44 ms |
+| 2 | 1 of 3 | 908 ms | 2.612 s | 46 ms |
+| 3 | 2 of 3 | 896 ms | 2.663 s | 45 ms |
+
+All three joined directly and received 217 snapshots over eight seconds,
+with no missing ticks between the first and last. These races exercised
+internet signalling and direct gameplay.
+
+#### Public UDP relay field preflight
+
+On 11 December 2026, an isolated Linux Stampede host on the home M4
+attempted to open WireGuard out to a temporary operator-run VPS relay.
+The host's container published no ports. The Pixel test process bound to
+giffgaff and received a matching binding reply from the owner-operated
+Spry observer, confirming a public mapping for its non-public IPv4 address.
+
+The home container emitted three WireGuard handshake datagrams. None
+appeared at the VPS public interface or the relay container. Separate UDP
+probes from native macOS on the M4 and from the giffgaff-bound Pixel were
+also absent at the VPS interface on both approved UDP ports. An inbound
+SSH SYN from the M4 reached the same interface as a capture control.
+
+The tunnel did not establish during this preflight. Both fixtures and
+their temporary port bindings were removed.
+
+#### Public UDP relay field runs over giffgaff
+
+The repeat allowed WireGuard from the observed home IPv4 and game ingress
+from the observed giffgaff IPv4 in the VPS cloud firewall. The home M4
+container still published no ports and opened the tunnel outbound. All
+eight home-to-VPS tunnel pings returned. The Android client used the
+giffgaff-bound process, public Nostr WSS signalling and the owner-operated
+Spry observer, with no USB network mapping. Both binaries matched the
+SHA-256 values recorded above.
+
+The two unfiltered runs advertised LAN, STUN and relay candidates and
+chose the relay. For the remaining runs, a rule inside the game host
+container dropped direct IPv4 UDP to the game port while allowing Spry
+replies and the tunnel. With ingress absent, the direct-only control
+received a room-code answer and failed at `Connecting` after trying both
+direct candidates. No packet matched the scoped direct UDP ingress drop rule.
+
+| Fresh room | Path | First snapshot | Snapshots | p99 gap | Median RTT |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Unfiltered 1 | Relayed | 4.329 s | 212 | 46 ms | 236 ms |
+| Unfiltered 2 | Relayed | 4.620 s | 215 | 48 ms | 126 ms |
+| Relay only | Relayed | 2.806 s | 215 | 45 ms | 129 ms |
+| Direct and relay 1 | Relayed | 3.584 s | 215 | 47 ms | 146 ms |
+| Direct and relay 2 | Relayed | 3.931 s | 214 | 48 ms | 228 ms |
+| Direct and relay 3 | Relayed | 3.942 s | 215 | 47 ms | 154 ms |
+
+All six gameplay runs completed their eight-second window with no missing
+ticks between the first and last snapshots. The relay-only answer started
+one QUIC dial. Each mixed answer started three. The relay VPS forwarded datagrams
+in both directions, and the fixture used no port forwarding on either
+player router. The temporary cloud rules, host and relay fixtures, both
+public bindings and the Android test files were removed afterwards.
+
+#### ForgeSworn Node signalling preflight
+
+An isolated Node gateway used the published `winter-grid/gateway.conf` and
+`winter-grid/relay.toml` with the pinned Nginx 1.30.9 and nostr-rs-relay 0.8.12
+images. The gateway served Node's NIP-11 information over TLS. Stampede used
+loopback WebSockets to a bridge, which validated the fixture certificate on
+all four upstream connections. The Pixel reached the bridge through USB,
+while race traffic used direct IPv4 over giffgaff and the home connection.
+
+| Client signalling route | Time to first snapshot | Snapshots | p99 inter-snapshot gap |
+| --- | ---: | ---: | ---: |
+| `/fray/relay` | 2.360 s | 217 | 49 ms |
+| `/winter-grid/relay` | 2.209 s | 217 | 43 ms |
+
+Both eight-second runs used the same Android build as the traced direct
+control and had no missing ticks between the first and last snapshots.
+
 ## CI measurements
 
 The [Fray checks workflow](../../.github/workflows/checks.yml) runs the library

@@ -22,7 +22,8 @@
 //!
 //! **The race.** There is no way to know in advance which candidate will work,
 //! so all of them are dialled, staggered 150 ms apart in priority order, and
-//! the first to complete the ALPN handshake wins. [`ConnectRace`] is that
+//! the first to produce a verified welcome wins. A configured relay starts
+//! after a short direct-path grace period. [`ConnectRace`] is that
 //! decision as a pure state machine — no sockets, no clock of its own — so
 //! "first success wins, everything else is aborted, and there is never a second
 //! winner" is provable in a unit test rather than hoped for at a playtest.
@@ -40,6 +41,8 @@ pub const PUNCH_COUNT: usize = 3;
 pub const PUNCH_GAP: Duration = Duration::from_millis(100);
 /// Gap between successive connect attempts, best candidate first.
 pub const CONNECT_STAGGER: Duration = Duration::from_millis(150);
+/// Time from the last scheduled direct dial until the first relay dial.
+const RELAY_GRACE: Duration = Duration::from_millis(600);
 /// Overall budget for the connect race. Past this the joiner shows the
 /// "couldn't reach" copy.
 pub const CONNECT_DEADLINE: Duration = Duration::from_secs(8);
@@ -61,9 +64,9 @@ pub fn punch_datagram(session: &str) -> Vec<u8> {
 ///
 /// Blocking (it sleeps between rounds — about 200 ms total), so call it from a
 /// worker thread, never the app loop. Send errors are logged and skipped: an
-/// unreachable candidate is exactly the case this exists to work around.
+/// unreachable candidate is exactly the case this exists to work around. With
+/// no targets for this socket, return immediately.
 pub fn send_punches(sock: &UdpSocket, targets: &[SocketAddr], session: &str) {
-    let d = punch_datagram(session);
     // Spelled for this socket's family: v4-mapped on a dual-stack socket, and
     // an IPv6 target dropped on an IPv4-only one.
     let v6 = crate::nat::addr::is_v6_socket(sock);
@@ -71,6 +74,10 @@ pub fn send_punches(sock: &UdpSocket, targets: &[SocketAddr], session: &str) {
         .iter()
         .filter_map(|t| crate::nat::addr::for_socket(v6, *t))
         .collect();
+    if targets.is_empty() {
+        return;
+    }
+    let d = punch_datagram(session);
     log::debug!(target: "fray_join", "stage=punch_start targets={}", targets.len());
     let mut sent = 0;
     for round in 0..PUNCH_COUNT {
@@ -110,6 +117,7 @@ pub enum RaceOutcome {
 /// from [`Self::advance`].
 pub struct ConnectRace {
     n: usize,
+    direct: usize,
     dialed: usize,
     failed: usize,
     in_flight: Vec<bool>,
@@ -118,8 +126,16 @@ pub struct ConnectRace {
 
 impl ConnectRace {
     pub fn new(n: usize) -> Self {
+        Self::with_fallback(n, n)
+    }
+
+    /// Direct candidates get their usual start times. When both paths are
+    /// available, let the last direct dial run for 600 ms before using the
+    /// relay. If every direct attempt fails sooner, start the relay at once.
+    pub(crate) fn with_fallback(n: usize, direct: usize) -> Self {
         ConnectRace {
             n,
+            direct,
             dialed: 0,
             failed: 0,
             in_flight: vec![false; n],
@@ -141,7 +157,21 @@ impl ConnectRace {
             self.outcome = Some(RaceOutcome::TimedOut);
             return Vec::new();
         }
-        let due = (elapsed.as_millis() / CONNECT_STAGGER.as_millis()) as usize + 1;
+        let mut due = (elapsed.as_millis() / CONNECT_STAGGER.as_millis()) as usize + 1;
+        if self.direct > 0 && self.direct < self.n {
+            let first_relay_at = CONNECT_STAGGER * (self.direct - 1) as u32 + RELAY_GRACE;
+            if elapsed < first_relay_at {
+                due = due.min(self.direct);
+                if self.failed >= self.direct {
+                    due = self.direct + 1;
+                }
+            } else {
+                due = self.direct
+                    + ((elapsed - first_relay_at).as_millis() / CONNECT_STAGGER.as_millis())
+                        as usize
+                    + 1;
+            }
+        }
         let due = due.min(self.n);
         let mut start = Vec::new();
         while self.dialed < due {
@@ -195,6 +225,27 @@ mod tests {
     use std::time::Duration;
 
     const S: &str = "0123456789abcdef0123456789abcdef";
+
+    #[test]
+    fn fallback_gives_direct_candidates_a_head_start_without_waiting_for_timeout() {
+        let mut race = ConnectRace::with_fallback(3, 2);
+        assert_eq!(race.advance(Duration::ZERO), [0]);
+        assert_eq!(race.advance(CONNECT_STAGGER), [1]);
+        let fallback_at = CONNECT_STAGGER + RELAY_GRACE;
+        assert!(race
+            .advance(fallback_at - Duration::from_millis(1))
+            .is_empty());
+        assert_eq!(race.advance(fallback_at), [2]);
+        assert_eq!(race.on_connected(2), [0, 1]);
+
+        let mut race = ConnectRace::with_fallback(2, 1);
+        assert_eq!(race.advance(Duration::ZERO), [0]);
+        race.on_failed(0);
+        assert_eq!(race.advance(Duration::ZERO), [1]);
+
+        let mut relay_only = ConnectRace::with_fallback(1, 0);
+        assert_eq!(relay_only.advance(Duration::ZERO), [0]);
+    }
 
     /// The inverse of [`punch_datagram`], for the tests only.
     ///
