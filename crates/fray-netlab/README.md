@@ -547,8 +547,7 @@ chose the relay. For the remaining runs, a rule inside the game host
 container dropped direct IPv4 UDP to the game port while allowing Spry
 replies and the tunnel. With ingress absent, the direct-only control
 received a room-code answer and failed at `Connecting` after trying both
-direct candidates. The drop rule counted zero packets, so the control
-also showed that no direct datagram reached that container interface.
+direct candidates. No packet matched the scoped direct UDP ingress drop rule.
 
 | Fresh room | Path | First snapshot | Snapshots | p99 gap | Median RTT |
 | --- | --- | ---: | ---: | ---: | ---: |

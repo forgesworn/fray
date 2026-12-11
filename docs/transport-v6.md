@@ -43,7 +43,7 @@ can accept eight remote clients. Its default is `true`, preserving the initial
 host-plus-seven behaviour. The option also reaches virtual hosts through their
 shared initializer. It is local configuration, with no new wire fields or v6 bump.
 
-There is no host migration, reachability-based election, data relay, full-checkpoint transfer, authority component or Keep sandbox in this wire. Neither Link nor mesh is wire-compatible merely because it also connects peers. Any later change must specify its own negotiation/versioning, admission guarantees, bounds and failure cases, with fixtures and consumer acceptance.
+There is no host migration, reachability-based election, full-checkpoint transfer, authority component or Keep sandbox in this wire. An operator-run relay can forward the encrypted QUIC datagrams without adding a relay protocol to the wire. Neither Link nor mesh is wire-compatible merely because it also connects peers. Any later change must specify its own negotiation/versioning, admission guarantees, bounds and failure cases, with fixtures and consumer acceptance.
 
 ## Operator-run UDP fallback
 
