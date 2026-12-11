@@ -5,7 +5,7 @@ use std::io::{self, BufWriter, Write};
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use fray_net::{JoinStage, LinkStats, PeerId, UdpAddressFamily, NET_PROTOCOL_VERSION};
+use fray_net::{JoinStage, LinkStats, PathKind, PeerId, UdpAddressFamily, NET_PROTOCOL_VERSION};
 use serde_json::{json, Value};
 
 pub const RTT_SAMPLE_EVERY: Duration = Duration::from_millis(250);
@@ -121,6 +121,7 @@ pub struct MatchReport {
     pub match_ended: Option<Instant>,
     pub last_join_stage: Option<JoinStage>,
     pub connected: Option<Instant>,
+    pub route: Option<PathKind>,
     pub welcomed: Option<Instant>,
     pub positions_submitted: u64,
     pub states_received: u64,
@@ -239,6 +240,7 @@ impl MatchReport {
             };
             json!({
                 "gameplay_path": path,
+                "route": self.route,
                 "sent_packets": s.sent_packets,
                 "lost_packets": s.lost_packets,
                 "mtu_bytes": s.mtu,

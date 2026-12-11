@@ -23,7 +23,8 @@ pub const CLOCK_SKEW_SECS: u64 = 120;
 /// Ciphertext larger than this is not even decrypted.
 const MAX_CONTENT_LEN: usize = 16 * 1024;
 
-/// One address a peer might be reachable at. `kind` is `lan | v6 | upnp | stun`.
+/// One address a peer might be reachable at. `kind` is `lan | v6 | upnp | stun`,
+/// or `relay` for an operator-configured ingress in an answer.
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Candidate {
     pub kind: String,

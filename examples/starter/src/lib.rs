@@ -459,6 +459,7 @@ pub enum ClientNote {
 pub struct ClientSession {
     client: ClientHandle,
     name: String,
+    path: Option<fray_net::PathKind>,
     player: Option<u8>,
     seq: u16,
     last_tick: Option<u16>,
@@ -472,6 +473,7 @@ impl ClientSession {
         ClientSession {
             client,
             name: name.to_string(),
+            path: None,
             player: None,
             seq: 0,
             last_tick: None,
@@ -483,6 +485,11 @@ impl ClientSession {
     /// Our player number, once the host has sent its welcome.
     pub fn player(&self) -> Option<u8> {
         self.player
+    }
+
+    /// The transport path selected at admission.
+    pub fn path(&self) -> Option<fray_net::PathKind> {
+        self.path
     }
 
     /// Whether all chunks of the optional host demonstration arrived in order.
@@ -517,7 +524,10 @@ impl ClientSession {
         while let Some((event, received_at)) = self.client.poll_with_receive_time() {
             let note = match event {
                 ClientEvent::Progress { stage } => ClientNote::Joining(stage),
-                ClientEvent::Connected { host_name, .. } => {
+                ClientEvent::Connected {
+                    host_name, path, ..
+                } => {
+                    self.path = Some(path);
                     let hello = Message::Hello {
                         name: self.name.clone(),
                     };

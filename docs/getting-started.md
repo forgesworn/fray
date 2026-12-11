@@ -207,7 +207,10 @@ The client handles events in `ClientSession::poll_notes`. It reads from the same
 ```rust
 let note = match event {
     ClientEvent::Progress { stage } => ClientNote::Joining(stage),
-    ClientEvent::Connected { host_name, .. } => {
+    ClientEvent::Connected {
+        host_name, path, ..
+    } => {
+        self.path = Some(path);
         let hello = Message::Hello {
             name: self.name.clone(),
         };
@@ -380,7 +383,15 @@ must allow Fray's encrypted offer and answer events (kinds `20910` and `20911`).
 The host prints its connected relay count while the room runs. The count
 measures WebSocket connections. A successful join confirms the event exchange.
 
-**Third-party relays see the lookup.** Per [the security notes](../crates/decented-net/SECURITY.md), a relay operator can see the room tag, the signer keys, timestamps, message sizes and the IP address of every client connected to it. The offer and answer are encrypted, but the offer is encrypted under a key derived from the code, and a determined observer can recover a day's codes within that day (see [room codes](../crates/decented-net/SECURITY.md#room-codes-protocol-v5)). That reveals the joiner's candidate addresses. Game messages never pass through a relay: after the lookup, peers talk to the host directly over QUIC. The host may also ask STUN servers for its public address and try a router port mapping (UPnP), which `lan_only()` avoids. A set `vpn_active` skips the port mapping but not STUN.
+**Third-party relays see the lookup.** Per [the security notes](../crates/decented-net/SECURITY.md), a Nostr relay operator can see the room tag, the signer keys, timestamps, message sizes and the IP address of every client connected to it. The offer and answer are encrypted, but the offer is encrypted under a key derived from the code, and a determined observer can recover a day's codes within that day (see [room codes](../crates/decented-net/SECURITY.md#room-codes-protocol-v5)). That reveals the joiner's candidate addresses. After the lookup, game traffic uses QUIC. The host may also ask STUN servers for its public address and try a router port mapping (UPnP), which `lan_only()` avoids. A set `vpn_active` skips the port mapping but not STUN.
+
+For a room hosted behind NAT, you can route a public UDP ingress on your own
+node back to the host's fixed port over a private tunnel. Add
+`--quic-port "$HOST_PORT" --relay-ingress "$INGRESS"` to the starter host
+command and use the same room-code join command. The match report's
+`link.route` records `Relayed` when this path wins. To choose your own address
+observer, pass `--stun "$STUN_HOST_PORT"` on both peers.
+[Operator-run UDP fallback](transport-v6.md#operator-run-udp-fallback)
 
 Fray tries several candidate addresses and hole punching. It does not promise a connection on every network. `FailReason::PunchFailed` is what a failure looks like.
 

@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use bytes::Bytes;
 use fray_net::{
     ClientEvent, ClientHandle, EventWaiter, HostEvent, HostHandle, Identity, LinkStats, Listener,
-    ListenerConfig, NetConfig, PeerId, RoomInfo, UdpAddressFamily,
+    ListenerConfig, NetConfig, PathKind, PeerId, RoomInfo, UdpAddressFamily,
 };
 use serde::{Deserialize, Serialize};
 
@@ -1527,19 +1527,23 @@ pub fn remote_probe(dial: &Dial, cfg: &RemoteProbeConfig) -> Result<RemoteReport
     })
 }
 
-fn wait_client(client: &ClientHandle, first_state: bool) -> Result<(), String> {
+fn wait_client(client: &ClientHandle, first_state: bool) -> Result<PathKind, String> {
     let end = Instant::now() + SETUP_TIMEOUT;
     let waiter = client.waiter();
+    let mut path = None;
     while Instant::now() < end {
         while let Some(ev) = client.poll() {
             match ev {
-                ClientEvent::Connected { .. } if !first_state => return Ok(()),
-                ClientEvent::Connected { path, .. } => {
-                    log::debug!(target: "fray_join", "stage=admitted path={path:?}");
+                ClientEvent::Connected { path: joined, .. } => {
+                    log::debug!(target: "fray_join", "stage=admitted path={joined:?}");
+                    if !first_state {
+                        return Ok(joined);
+                    }
+                    path = Some(joined);
                 }
                 ClientEvent::Lossy(bytes) if first_state && Header::decode(&bytes).is_some() => {
                     log::debug!(target: "fray_join", "stage=first_snapshot");
-                    return Ok(());
+                    return path.ok_or_else(|| "snapshot arrived before admission".into());
                 }
                 ClientEvent::Failed { stage, reason } => {
                     log::debug!(target: "fray_join", "stage=join_failed at={stage:?}");
@@ -1717,23 +1721,35 @@ pub fn wan_host(cfg: &WanHostConfig, say: impl FnOnce(u16, &str)) -> Result<WanH
     wan_host_inner(cfg, None, say)
 }
 
-/// Host a room-code WAN run with one explicitly selected address observer.
-pub fn wan_host_by_code(
-    cfg: &WanHostConfig,
-    stun: &str,
-    say: impl FnOnce(u16, &str),
-) -> Result<WanHostReport, String> {
-    wan_host_inner(cfg, Some(stun), say)
+/// The signalling relay and address observer for a room-code WAN run.
+#[derive(Clone, Copy)]
+pub struct WanRendezvous<'a> {
+    pub relay: Option<&'a str>,
+    pub stun: Option<&'a str>,
 }
 
-fn wan_net_config(dir: &TempDir, host: bool, stun: Option<&str>) -> NetConfig {
+/// Host a room-code WAN run. The UDP relay ingress, if given, must already
+/// be routing to the configured host port.
+pub fn wan_host_by_code(
+    cfg: &WanHostConfig,
+    rendezvous: WanRendezvous<'_>,
+    relay_ingress: Option<SocketAddr>,
+    say: impl FnOnce(u16, &str),
+) -> Result<WanHostReport, String> {
+    wan_host_inner(cfg, Some((rendezvous, relay_ingress)), say)
+}
+
+fn wan_net_config(dir: &TempDir, host: bool, rendezvous: Option<WanRendezvous<'_>>) -> NetConfig {
     let mut net = net_config(dir, host, Some(WAN_QUEUE_BYTES));
-    if let Some(endpoint) = stun {
-        net.relays = fray_net::DEFAULT_RELAYS
-            .iter()
-            .map(|url| url.to_string())
-            .collect();
-        net.stun = vec![endpoint.to_owned()];
+    if let Some(routes) = rendezvous {
+        net.relays = match routes.relay {
+            Some(relay) => vec![relay.to_owned()],
+            None => fray_net::DEFAULT_RELAYS
+                .iter()
+                .map(|url| url.to_string())
+                .collect(),
+        };
+        net.stun = routes.stun.map(str::to_owned).into_iter().collect();
         // Exercise hole punching without creating an automatic router forward.
         net.vpn_active = true;
     }
@@ -1742,7 +1758,7 @@ fn wan_net_config(dir: &TempDir, host: bool, stun: Option<&str>) -> NetConfig {
 
 fn wan_host_inner(
     cfg: &WanHostConfig,
-    stun: Option<&str>,
+    online: Option<(WanRendezvous<'_>, Option<SocketAddr>)>,
     say: impl FnOnce(u16, &str),
 ) -> Result<WanHostReport, String> {
     let window = wan_delivery_window(cfg.seconds)?;
@@ -1755,12 +1771,13 @@ fn wan_host_inner(
         );
     }
     let dir = TempDir::new().map_err(|e| e.to_string())?;
-    let mut net = wan_net_config(&dir, true, stun);
+    let mut net = wan_net_config(&dir, true, online.map(|(routes, _)| routes));
+    net.advertise_relay = online.and_then(|(_, ingress)| ingress);
     net.quic_port = cfg.port;
     let host = fray_net::host(&net, &Identity::ephemeral(), room_info(cfg.clients));
     wait_ready(&host, &mut Vec::new())?;
     let port = host.local_addr().ok_or("host has no address")?.port();
-    if stun.is_some() {
+    if online.is_some() {
         let deadline = Instant::now() + SETUP_TIMEOUT;
         while host.relays_connected().0 == 0 {
             if host.is_closed() || Instant::now() >= deadline {
@@ -1847,6 +1864,8 @@ pub struct WanFreshness {
 #[derive(Debug, Serialize)]
 pub struct WanClientReport {
     pub client_id: String,
+    pub path: PathKind,
+    pub first_snapshot_us: u64,
     pub seconds: f64,
     pub disconnected: bool,
     pub delivered_snapshots: u64,
@@ -1873,16 +1892,16 @@ pub fn wan_probe(
     wan_probe_inner(WanJoin::Address(dial), seconds, bulk_rate, clock_group)
 }
 
-/// Join a room-code WAN run using the same observer as the host.
+/// Join a room-code WAN run using the configured setup services.
 pub fn wan_probe_by_code(
     code: &str,
-    stun: &str,
+    rendezvous: WanRendezvous<'_>,
     seconds: f64,
     bulk_rate: Option<NonZeroU64>,
     clock_group: Option<&str>,
 ) -> Result<WanClientReport, String> {
     wan_probe_inner(
-        WanJoin::Code { code, stun },
+        WanJoin::Code { code, rendezvous },
         seconds,
         bulk_rate,
         clock_group,
@@ -1891,7 +1910,10 @@ pub fn wan_probe_by_code(
 
 enum WanJoin<'a> {
     Address(&'a Dial),
-    Code { code: &'a str, stun: &'a str },
+    Code {
+        code: &'a str,
+        rendezvous: WanRendezvous<'a>,
+    },
 }
 
 fn wan_probe_inner(
@@ -1903,17 +1925,19 @@ fn wan_probe_inner(
     let window = wan_delivery_window(seconds)?;
     let dir = TempDir::new().map_err(|e| e.to_string())?;
     let identity = Identity::ephemeral();
+    let started = Instant::now();
     let client = match join {
         WanJoin::Address(dial) => {
             let net = wan_net_config(&dir, false, None);
             fray_net::join_addr(&net, &identity, dial.addr, &dial.token)
         }
-        WanJoin::Code { code, stun } => {
-            let net = wan_net_config(&dir, false, Some(stun));
+        WanJoin::Code { code, rendezvous } => {
+            let net = wan_net_config(&dir, false, Some(rendezvous));
             fray_net::join(&net, &identity, code)
         }
     };
-    wait_client(&client, true)?;
+    let path = wait_client(&client, true)?;
+    let first_snapshot_us = started.elapsed().as_micros() as u64;
     let (clock, clock_anchor) = wan_clock(clock_group)?;
     let timing = Timing {
         clock,
@@ -1953,6 +1977,8 @@ fn wan_probe_inner(
     });
     Ok(WanClientReport {
         client_id: identity.pubkey().to_hex(),
+        path,
+        first_snapshot_us,
         seconds,
         disconnected: out.disconnected,
         delivered_snapshots: out.recv.delivered,

@@ -724,22 +724,27 @@ async fn run(
             // Whoever answered chose these addresses: only sane ones are
             // punched and dialled (review-ipv6-1 I4). `targets` and `paths`
             // come from the one filtered list, so their indices agree.
-            let dial = dialable(&answer.candidates);
+            use crate::nat::candidates::RELAY_KIND;
+            let mut dial = dialable(&answer.candidates);
+            dial.sort_by_key(|candidate| candidate.kind == RELAY_KIND);
             crate::nat::candidates::trace_candidates("answer_candidates", &dial);
             let targets = parse_addrs(&dial);
             let paths: Vec<PathKind> = dial
                 .iter()
-                .map(|c| {
-                    if c.kind == "lan" {
-                        PathKind::Lan
-                    } else {
-                        PathKind::Direct
-                    }
+                .map(|c| match c.kind.as_str() {
+                    "lan" => PathKind::Lan,
+                    RELAY_KIND => PathKind::Relayed,
+                    _ => PathKind::Direct,
                 })
                 .collect();
             log::info!("[join] host candidates {targets:?}");
             // Punch before quinn owns the socket.
-            let (socket, punch_targets, s) = (prep.socket, targets.clone(), session.clone());
+            let punch_targets = targets
+                .iter()
+                .zip(&paths)
+                .filter_map(|(&target, path)| (*path != PathKind::Relayed).then_some(target))
+                .collect::<Vec<_>>();
+            let (socket, s) = (prep.socket, session.clone());
             let socket = match tokio::task::spawn_blocking(move || {
                 crate::nat::punch::send_punches(&socket, &punch_targets, &s);
                 socket

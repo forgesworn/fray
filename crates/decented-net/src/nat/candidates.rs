@@ -13,6 +13,10 @@ use std::time::Duration;
 
 use crate::rendezvous::Candidate;
 
+/// Answer-only candidate. The host already has a route through this ingress,
+/// so it takes a QUIC dial and never a hole punch.
+pub(crate) const RELAY_KIND: &str = "relay";
+
 /// The four ways a peer might reach this machine.
 ///
 /// **Declaration order is priority order** and `Ord` is derived from it: same
@@ -54,8 +58,12 @@ pub(crate) fn trace_candidates(stage: &str, candidates: &[Candidate]) {
     if !log::log_enabled!(target: "fray_join", log::Level::Debug) {
         return;
     }
-    let (mut lan, mut v6, mut upnp, mut stun, mut other) = (0, 0, 0, 0, 0);
+    let (mut lan, mut v6, mut upnp, mut stun, mut relay, mut other) = (0, 0, 0, 0, 0, 0);
     for candidate in candidates {
+        if candidate.kind == RELAY_KIND {
+            relay += 1;
+            continue;
+        }
         match CandidateKind::parse(&candidate.kind) {
             Some(CandidateKind::Lan) => lan += 1,
             Some(CandidateKind::V6) => v6 += 1,
@@ -64,7 +72,7 @@ pub(crate) fn trace_candidates(stage: &str, candidates: &[Candidate]) {
             None => other += 1,
         }
     }
-    log::debug!(target: "fray_join", "stage={stage} lan={lan} v6={v6} upnp={upnp} stun={stun} other={other}");
+    log::debug!(target: "fray_join", "stage={stage} lan={lan} v6={v6} upnp={upnp} stun={stun} relay={relay} other={other}");
 }
 
 /// At most this many candidates of any one kind are offered. With four kinds
@@ -125,10 +133,11 @@ pub fn sort_candidates(list: Vec<Candidate>) -> Vec<Candidate> {
 /// a host-side "friends outside your network may not reach you" warning.
 pub fn reachable_beyond_lan(list: &[Candidate]) -> bool {
     list.iter().any(|c| {
-        matches!(
-            CandidateKind::parse(&c.kind),
-            Some(CandidateKind::V6 | CandidateKind::Upnp | CandidateKind::Stun)
-        )
+        c.kind == RELAY_KIND
+            || matches!(
+                CandidateKind::parse(&c.kind),
+                Some(CandidateKind::V6 | CandidateKind::Upnp | CandidateKind::Stun)
+            )
     })
 }
 
@@ -193,6 +202,9 @@ pub(crate) fn punch_targets_within(
     let (mut v4s, mut v6s) = (0, 0);
     let mut out: Vec<SocketAddr> = Vec::new();
     for c in list {
+        if c.kind == RELAY_KIND {
+            continue;
+        }
         let Ok(a) = c.addr.parse::<SocketAddr>() else {
             continue;
         };

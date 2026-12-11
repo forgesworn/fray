@@ -300,10 +300,15 @@ pub struct NetConfig {
     /// [`NetConfig::lan_socket_hook`] is set (the hooked socket serves local
     /// sources only, and its replies bypass a VPN). Default empty.
     pub advertise: Vec<SocketAddr>,
-    /// Announce only [`NetConfig::advertise`]: the host skips its own LAN,
+    /// Operator-provisioned public UDP relay ingress for this host. The relay
+    /// must forward both ways to the fixed `quic_port` over a private tunnel.
+    /// Offered in online answers after direct candidates. No relay is selected
+    /// by default. Requires a socket without a LAN hook.
+    pub advertise_relay: Option<SocketAddr>,
+    /// Announce only the explicitly configured addresses: the host skips its own LAN,
     /// STUN, UPnP and IPv6 gathering, starts no router mapping, and sends no
-    /// LAN beacon, so nothing it discovers is announced. Fails the host at
-    /// start if `advertise` is empty. The host also sends no hole punches
+    /// LAN beacon. Fails the host at start if neither advertised address
+    /// setting is populated. The host also sends no hole punches
     /// towards the addresses a joiner offers: joiners reach it by dialling the
     /// advertised addresses. Its relay connections still leave by the default
     /// route (relay operators see its address; players do not). Default false.
@@ -403,6 +408,7 @@ impl NetConfig {
             keep_alive: quic::KEEP_ALIVE,
             app_binding_label: None,
             advertise: Vec::new(),
+            advertise_relay: None,
             advertise_only: false,
             max_reliable_len: MAX_RELIABLE_LEN,
             host_inbound: QueueBound {
@@ -524,6 +530,7 @@ impl NetConfig {
     pub(crate) fn advertised(&self) -> Result<Vec<rendezvous::Candidate>, String> {
         checked_advertise(
             &self.advertise,
+            self.advertise_relay,
             self.advertise_only,
             self.lan_socket_hook.is_some(),
             self.quic_port,
@@ -535,6 +542,7 @@ impl NetConfig {
         self.relays.clear();
         self.relay_fallback = false;
         self.stun.clear();
+        self.advertise_relay = None;
         self
     }
 }
@@ -543,14 +551,34 @@ impl NetConfig {
 /// [`NetConfig::advertise`] describes (a host's or a [`Listener`]'s).
 pub(crate) fn checked_advertise(
     advertise: &[SocketAddr],
+    advertise_relay: Option<SocketAddr>,
     advertise_only: bool,
     hooked: bool,
     quic_port: u16,
 ) -> Result<Vec<rendezvous::Candidate>, String> {
-    if advertise_only && advertise.is_empty() {
+    if advertise_only && advertise.is_empty() && advertise_relay.is_none() {
         return Err("advertise_only is set but advertise is empty".into());
     }
-    let list = nat::candidates::advertised_candidates(advertise)?;
+    let mut list = nat::candidates::advertised_candidates(advertise)?;
+    if let Some(addr) = advertise_relay {
+        use nat::candidates::{dialable, MAX_CANDIDATE_ADDRS, RELAY_KIND};
+        let relay = rendezvous::Candidate {
+            kind: RELAY_KIND.into(),
+            addr: nat::addr::canonical(addr).to_string(),
+        };
+        if dialable(std::slice::from_ref(&relay)).is_empty() {
+            return Err("advertise_relay needs a public unicast address and port >= 1024".into());
+        }
+        if list.iter().any(|c| c.addr == relay.addr) {
+            return Err("advertise_relay repeats a direct advertised address".into());
+        }
+        if list.len() == MAX_CANDIDATE_ADDRS {
+            return Err(format!(
+                "advertise and advertise_relay together allow {MAX_CANDIDATE_ADDRS} addresses"
+            ));
+        }
+        list.push(relay);
+    }
     if hooked {
         // The hooked endpoint serves `is_lan_ip` sources only, which
         // leaves out carrier-NAT (100.64/10) as well as public ones.
@@ -672,6 +700,8 @@ pub enum PathKind {
     Direct,
     /// Over a [`VirtualLink`] (Bluetooth LE L2CAP in the app).
     Virtual,
+    /// Through the host's advertised UDP relay ingress.
+    Relayed,
 }
 
 /// Which admission token a joiner's hello proved: how it got in. Reported on
