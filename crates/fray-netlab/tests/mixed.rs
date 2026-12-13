@@ -267,6 +267,7 @@ fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
         addr: front.local_addr().unwrap(),
         token,
     };
+    let started = Instant::now();
     let client = thread::spawn(move || probe::wan_probe(&dial, 5.0, None, None).unwrap());
 
     // Keep the address seen by the client stable. To the host this is a
@@ -281,7 +282,7 @@ fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
     }
     let mut peer = None;
     let mut packet = [0u8; 65536];
-    let started = Instant::now();
+    let mut discarded = [0usize; 2];
     let mut replies = [0usize; 2];
     while !client.is_finished() && started.elapsed() < Duration::from_secs(15) {
         let elapsed_ms = started.elapsed().as_millis();
@@ -289,12 +290,19 @@ fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
         let path = usize::from(elapsed_ms >= 2850);
         let upstream = [&old, &new][path];
         while let Ok((n, from)) = front.recv_from(&mut packet) {
-            if *peer.get_or_insert(from) == from && !blackout {
+            if *peer.get_or_insert(from) != from {
+                continue;
+            }
+            if blackout {
+                discarded[0] += 1;
+            } else {
                 upstream.send(&packet[..n]).unwrap();
             }
         }
         while let Ok(n) = upstream.recv(&mut packet) {
-            if !blackout {
+            if blackout {
+                discarded[1] += 1;
+            } else {
                 replies[path] += 1;
                 front.send_to(&packet[..n], peer.unwrap()).unwrap();
             }
@@ -303,6 +311,8 @@ fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
     }
     let client = client.join().unwrap();
     let host = host.join().unwrap();
+    assert!(client.first_snapshot_us < 2_600_000);
+    assert!(discarded.iter().all(|count| *count > 0));
     assert!(replies.iter().all(|count| *count > 0));
     assert_eq!(host.joined_seats, 1);
     let seat = &host.seats[0];

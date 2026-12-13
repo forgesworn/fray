@@ -111,6 +111,12 @@ for problem in "$stall" "$healthy | del(.seats[7].input_continuity)"; do
     test "$verdict" -eq 2
   done
 done
+for invalid in 'longest_gap_us=1 | .seats[0].input_continuity.trailing_gap_us=1' 'trailing_gap_us=0'; do
+  if check_wan false '' true "$healthy" "$healthy | .seats[0].input_continuity.$invalid" >/dev/null 2>&1; then
+    echo "Accepted impossible input timing" >&2
+    exit 1
+  fi
+done
 for bad in 'null' '"5000"' '100001' '-10'; do
   if check_wan false '' true "$healthy" "$healthy | .seats[0].input_continuity.longest_gap_us=$bad" >/dev/null 2>&1; then
     echo "Accepted malformed input gap" >&2

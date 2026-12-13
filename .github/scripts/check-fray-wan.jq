@@ -63,7 +63,10 @@ def input_gaps($duration):
     if type != "object" or
        any(.longest_gap_us, .gaps_over_100ms, .trailing_gap_us;
            type != "number" or . < 0 or . != floor) or
-       .longest_gap_us == 0 or .longest_gap_us > $duration or
+       # Even if every 60 Hz update since warm-up arrived in this window,
+       # the intervals (including the last one) must cover its duration.
+       .longest_gap_us * (((($duration + 1000000) / 16666) | floor) + 2) < $duration or
+       .longest_gap_us > $duration or .trailing_gap_us == 0 or
        .trailing_gap_us > .longest_gap_us or
        (.longest_gap_us > 100000) != (.gaps_over_100ms > 0) or
        .gaps_over_100ms * 100001 > $duration
