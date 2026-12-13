@@ -79,7 +79,8 @@ def arm($host; $clients; $family; $loaded):
     INDEX($clients[]; .client_id) as $by_id |
     [$host.seats[] | . as $seat | $by_id[$seat.client_id] as $client |
       (if $seat.transfer_recipient then 128 else 0 end) as $chunks |
-      if ($client | has("path")) and (["Lan", "Direct", "Relayed"] | index($client.path)) == null
+      if ($client | has("path")) and (($client.path | type) != "string" or
+          (["Lan", "Direct", "Relayed"] | index($client.path)) == null)
       then error("unexpected gameplay path")
       elif $seat.left_during_window != false or $client.disconnected != false or
          $client.seconds != $host.seconds or $client.bulk_bytes_per_second != $host.bulk_bytes_per_second or

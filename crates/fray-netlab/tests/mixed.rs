@@ -128,6 +128,7 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
                 transfer_clients: 1,
                 pace_kib: None,
                 bulk_rate,
+                adaptive_bulk: true,
                 seconds: 5.0,
                 clock_group: clock_group.map(str::to_owned),
             },
@@ -155,6 +156,10 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
     assert_eq!(host.joined_seats, 2);
     assert_eq!(host.offered_updates_per_seat, 300);
     assert_eq!(host.bulk_bytes_per_second, bulk_rate);
+    assert!(host.adaptive_bulk);
+    assert!(host.bulk_min_bytes_per_second.is_some());
+    assert!(host.bulk_min_bytes_per_second <= host.bulk_last_bytes_per_second);
+    assert!(host.bulk_last_bytes_per_second <= bulk_rate);
     assert_eq!(host.reliable_chunks_submitted, 128);
     assert!(host.transfer_start_host_us.is_some_and(|t| t >= 2_000_000));
     assert!(host.reliable_min_submission_gap_us.unwrap() >= 10_416);

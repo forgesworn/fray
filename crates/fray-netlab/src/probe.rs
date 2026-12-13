@@ -992,7 +992,7 @@ pub fn run(cfg: &ProbeConfig) -> Result<Report, String> {
 /// Start ordered reliable transfers to the configured first clients a quarter
 /// of the way through one room's run. Zero chunks gives a matching control.
 pub fn run_mixed(cfg: &ProbeConfig, chunks: usize) -> Result<Report, String> {
-    run_mixed_probe(cfg, chunks, None, None)
+    run_mixed_probe(cfg, chunks, None, None, false)
 }
 
 /// Run the same transfers, submitting at most one 1 KiB chunk per recipient
@@ -1003,12 +1003,17 @@ pub fn run_paced(
     kib_per_second: NonZeroU64,
 ) -> Result<Report, String> {
     let interval_us = 1_000_000_u64.div_ceil(kib_per_second.get());
-    run_mixed_probe(cfg, chunks, Some(interval_us), None)
+    run_mixed_probe(cfg, chunks, Some(interval_us), None, false)
 }
 
 /// Run the transfers with the library's room-wide bulk budget and real receipts.
 pub fn run_budgeted(cfg: &ProbeConfig, chunks: usize, rate: NonZeroU64) -> Result<Report, String> {
-    run_mixed_probe(cfg, chunks, None, Some(rate))
+    run_mixed_probe(cfg, chunks, None, Some(rate), false)
+}
+
+/// Use the same room budget and receipts with feedback from all the gameplay links.
+pub fn run_adaptive(cfg: &ProbeConfig, chunks: usize, rate: NonZeroU64) -> Result<Report, String> {
+    run_mixed_probe(cfg, chunks, None, Some(rate), true)
 }
 
 fn run_mixed_probe(
@@ -1016,6 +1021,7 @@ fn run_mixed_probe(
     chunks: usize,
     pace_interval_us: Option<u64>,
     bulk_rate: Option<NonZeroU64>,
+    adaptive_bulk: bool,
 ) -> Result<Report, String> {
     if cfg.rooms != 1 || cfg.clients_per_room < 2 {
         return Err("mixed traffic needs one room with at least two clients".into());
@@ -1038,6 +1044,7 @@ fn run_mixed_probe(
             chunks,
             pace_interval_us,
             bulk_rate,
+            adaptive_bulk,
             slow_receipts: false,
         }),
     )
@@ -1584,12 +1591,17 @@ pub struct WanHostConfig {
     pub transfer_clients: usize,
     pub pace_kib: Option<NonZeroU64>,
     pub bulk_rate: Option<NonZeroU64>,
+    pub adaptive_bulk: bool,
     pub seconds: f64,
     pub clock_group: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct WanHostReport {
+    pub adaptive_bulk: bool,
+    pub bulk_min_bytes_per_second: Option<NonZeroU64>,
+    pub bulk_last_bytes_per_second: Option<NonZeroU64>,
+    pub bulk_rate_changes: usize,
     pub clients: usize,
     pub seconds: f64,
     pub snapshots_sent: Vec<u64>,
@@ -1765,6 +1777,9 @@ fn wan_host_inner(
     if !(1..=usize::from(MAX_ROOM)).contains(&cfg.clients) || cfg.transfer_clients > cfg.clients {
         return Err("WAN run needs 1 to 255 clients and at most one transfer per client".into());
     }
+    if cfg.adaptive_bulk && cfg.bulk_rate.is_none() {
+        return Err("adaptive pacing needs a bulk rate".into());
+    }
     if cfg.bulk_rate.is_some() && (cfg.pace_kib.is_some() || cfg.transfer_clients == 0) {
         return Err(
             "--bulk-kib needs transfer recipients and cannot be used with --pace-kib".into(),
@@ -1808,6 +1823,7 @@ fn wan_host_inner(
             chunks: WAN_CHUNKS,
             pace_interval_us,
             bulk_rate: cfg.bulk_rate,
+            adaptive_bulk: cfg.adaptive_bulk,
             slow_receipts: false,
         }),
         delivery_window: Some(window),
@@ -1821,6 +1837,10 @@ fn wan_host_inner(
         out.transfer.submitted * cfg.transfer_clients
     };
     Ok(WanHostReport {
+        adaptive_bulk: cfg.adaptive_bulk,
+        bulk_min_bytes_per_second: out.transfer.min_rate,
+        bulk_last_bytes_per_second: out.transfer.last_rate,
+        bulk_rate_changes: out.transfer.rate_changes,
         clients: cfg.clients,
         seconds: cfg.seconds,
         snapshots_sent: seats.iter().map(|(id, _)| out.peers[id].sent).collect(),
@@ -1953,6 +1973,7 @@ fn wan_probe_inner(
             chunks: WAN_CHUNKS,
             pace_interval_us: None,
             bulk_rate,
+            adaptive_bulk: false,
             slow_receipts: false,
         }),
         delivery_window: Some(window),

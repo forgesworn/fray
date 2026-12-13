@@ -35,6 +35,29 @@ for bound in null 16667; do
   done
 done
 
+check_adaptive() {
+  jq -c '.scenarios[1].label = "small-adaptive" |
+    .scenarios[1].mixed += {adaptive_bulk:true,bulk_min_bytes_per_second:24576,
+      bulk_last_bytes_per_second:98304,bulk_rate_changes:6} | '"$1" <<<"$report" |
+    jq -e --argjson adaptive true --argjson max_delta_us null -f .github/scripts/check-fray-bulk.jq
+}
+check_adaptive . >/dev/null
+for invalid in 'adaptive_bulk=false' 'bulk_min_bytes_per_second=null' 'bulk_last_bytes_per_second=98305' \
+    'bulk_min_bytes_per_second=1' 'bulk_last_bytes_per_second=25000.1' 'bulk_rate_changes=0' \
+    'bulk_rate_changes=512' 'reliable_min_submission_gap_us="0"' 'reliable_min_submission_gap_us=10415'; do
+  if check_adaptive ".scenarios[1].mixed.$invalid" 2>/dev/null; then
+    echo "Accepted invalid adaptive pacing evidence" >&2
+    exit 1
+  fi
+done
+
+for invalid in 0 null '"98304"' 98304.5; do
+  if check_adaptive ".bulk_bytes_per_second=$invalid" >/dev/null 2>&1; then
+    echo "Accepted invalid bulk ceiling" >&2
+    exit 1
+  fi
+done
+
 # A real control with a 240.645 ms gap still passes the relative p99 check.
 # Preserve the historical verdict and exercise the stricter gameplay check.
 trace=crates/fray-netlab/evidence/2026-12-10-cgnat-snapshot-timing.jsonl.gz
@@ -59,3 +82,7 @@ if result=$(check_wan false '| .path = "Relayed"' 2>&1); then
   exit 1
 fi
 [[ "$result" == *"route mix changed"* ]] || { echo "$result" >&2; exit 1; }
+if check_wan false '| .path = ["Lan"]' >/dev/null 2>&1; then
+  echo "Accepted a non-string route" >&2
+  exit 1
+fi

@@ -1594,6 +1594,20 @@ impl HostHandle {
 }
 
 impl Shared {
+    // Include players receiving only gameplay. Read QUIC statistics after
+    // releasing the peer lock so admission and disconnects remain independent.
+    pub(crate) fn bulk_links(&self) -> Vec<(PeerId, Arc<Link>)> {
+        self.peers
+            .lock()
+            .map(|peers| {
+                peers
+                    .iter()
+                    .map(|(&id, link)| (id, Arc::clone(link)))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
     pub(crate) fn link(&self, peer: PeerId) -> Option<Arc<Link>> {
         self.peers.lock().ok()?.get(&peer).map(Arc::clone)
     }

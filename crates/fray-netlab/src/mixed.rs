@@ -32,6 +32,10 @@ impl Freshness {
 /// Downstream freshness and the reliable transfer as seen by the game loops.
 #[derive(Clone, Debug, Serialize)]
 pub struct MixedReport {
+    pub adaptive_bulk: bool,
+    pub bulk_min_bytes_per_second: Option<NonZeroU64>,
+    pub bulk_last_bytes_per_second: Option<NonZeroU64>,
+    pub bulk_rate_changes: usize,
     pub window_start_us: u64,
     pub window_end_us: u64,
     pub reliable_chunks_planned: usize,
@@ -64,6 +68,7 @@ pub(crate) struct MixedWindow {
     pub(crate) chunks: usize,
     pub(crate) pace_interval_us: Option<u64>,
     pub(crate) bulk_rate: Option<NonZeroU64>,
+    pub(crate) adaptive_bulk: bool,
     pub(crate) slow_receipts: bool,
 }
 
@@ -102,6 +107,10 @@ impl MixedWindow {
         });
         let mut freshness = traces.iter().map(|c| c.freshness(self.start_us, end_us));
         MixedReport {
+            adaptive_bulk: self.adaptive_bulk,
+            bulk_min_bytes_per_second: send.min_rate,
+            bulk_last_bytes_per_second: send.last_rate,
+            bulk_rate_changes: send.rate_changes,
             window_start_us: self.start_us,
             window_end_us: end_us,
             reliable_chunks_planned: self.chunks * self.target_count,
@@ -141,14 +150,19 @@ pub(crate) struct BulkTransfer {
 
 impl BulkTransfer {
     pub(crate) fn new(host: &HostHandle, window: MixedWindow, rate: NonZeroU64) -> Self {
+        let sender = BulkSender::new(
+            host,
+            rate,
+            NonZeroUsize::new((window.chunks * window.target_count * MAX_RELIABLE_LEN).max(1))
+                .unwrap(),
+            NonZeroUsize::new(8 * MAX_RELIABLE_LEN).unwrap(),
+        );
         Self {
-            sender: BulkSender::new(
-                host,
-                rate,
-                NonZeroUsize::new((window.chunks * window.target_count * MAX_RELIABLE_LEN).max(1))
-                    .unwrap(),
-                NonZeroUsize::new(8 * MAX_RELIABLE_LEN).unwrap(),
-            ),
+            sender: if window.adaptive_bulk {
+                sender.with_adaptive_pacing()
+            } else {
+                sender
+            },
             next_receipt: HashMap::new(),
         }
     }
@@ -186,6 +200,15 @@ impl BulkTransfer {
 
     pub(crate) fn poll(&mut self, now: Instant, elapsed_us: u64, report: &mut TransferSend) {
         if self.sender.poll(now).is_some() {
+            let rate = self.sender.current_rate();
+            report.min_rate = Some(report.min_rate.unwrap_or(rate).min(rate));
+            if report
+                .last_rate
+                .replace(rate)
+                .is_some_and(|last| last != rate)
+            {
+                report.rate_changes += 1;
+            }
             report.submitted += 1;
             report.record(elapsed_us);
         }
@@ -194,6 +217,9 @@ impl BulkTransfer {
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct TransferSend {
+    pub(crate) min_rate: Option<NonZeroU64>,
+    pub(crate) last_rate: Option<NonZeroU64>,
+    pub(crate) rate_changes: usize,
     pub(crate) submitted: usize,
     pub(crate) first_us: Option<u64>,
     last_us: Option<u64>,
@@ -358,6 +384,7 @@ mod tests {
             chunks: 3,
             pace_interval_us: Some(20),
             bulk_rate: None,
+            adaptive_bulk: false,
             slow_receipts: false,
         };
         let mut send = TransferSend::default();

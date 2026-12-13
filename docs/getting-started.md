@@ -332,6 +332,15 @@ call `BulkSender::poll` with the current `Instant`. A call hands over at
 most one eligible chunk, rotating between peers. Poll at least as often as
 the desired chunk interval allows, or accept a lower effective rate.
 
+For variable links, opt in with `BulkSender::new(…).with_adaptive_pacing()`.
+The Starter bulk demo uses this mode. Poll before the first transfer as well
+as during it. Every 250 ms the sender checks every player's smoothed RTT,
+packet loss and lossy queue overflows. It reduces the room's bulk allowance
+under pressure and raises it in eighths as links recover. `current_rate()`
+reports the current payload ceiling in bytes per second. Without the opt-in
+the ceiling stays fixed. Both modes leave reliable ordering, gameplay and
+QUIC's own congestion controller alone.
+
 When the remote game has accepted a chunk, send a receipt with its transfer
 ID and sequence number. Have the sender validate that receipt and call
 `acknowledge` once with the newly accepted payload length, including the
