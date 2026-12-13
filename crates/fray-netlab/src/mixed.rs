@@ -51,6 +51,23 @@ pub struct MixedReport {
     pub transfers: Vec<TransferReport>,
     pub target: Freshness,
     pub other_clients: Vec<Freshness>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub blackout: Option<BlackoutReport>,
+}
+
+/// Shared probe clock, with one row per seat in client index order.
+#[derive(Clone, Debug, Serialize)]
+pub struct BlackoutReport {
+    pub offline_us: u64,
+    pub restored_us: u64,
+    pub dropped_packets: u64,
+    pub clients: Vec<Recovery>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct Recovery {
+    pub last_before: Option<SnapshotArrival>,
+    pub first_after: Option<SnapshotArrival>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -87,6 +104,7 @@ impl MixedWindow {
         end_us: u64,
         send: TransferSend,
         traces: Vec<ClientTrace>,
+        blackout: Option<(Range<u64>, u64)>,
     ) -> MixedReport {
         let (targets, other_clients) = traces.split_at(self.target_count);
         let transfers: Vec<TransferReport> = targets
@@ -133,6 +151,15 @@ impl MixedWindow {
             transfers,
             target: freshness.next().unwrap_or_default(),
             other_clients: freshness.collect(),
+            blackout: blackout.map(|(offline, dropped_packets)| BlackoutReport {
+                offline_us: offline.start,
+                restored_us: offline.end,
+                dropped_packets,
+                clients: traces
+                    .iter()
+                    .map(|trace| trace.recovery(self.start_us, end_us, &offline))
+                    .collect(),
+            }),
         }
     }
 }
@@ -279,6 +306,24 @@ pub(crate) struct ClientTrace {
 }
 
 impl ClientTrace {
+    fn recovery(&self, start_us: u64, end_us: u64, offline: &Range<u64>) -> Recovery {
+        // Queued state can advance the sequence after restoration without
+        // showing that a new host tick can reach this seat. Exclude drain.
+        Recovery {
+            last_before: self
+                .arrivals
+                .iter()
+                .rev()
+                .find(|a| (start_us..offline.start).contains(&a.client_poll_us))
+                .copied(),
+            first_after: self
+                .arrivals
+                .iter()
+                .find(|a| a.host_tick_us >= offline.end && a.client_poll_us <= end_us)
+                .copied(),
+        }
+    }
+
     /// Record only arrivals that advanced the newest state seen by the game.
     pub(crate) fn fresh(&mut self, sequence: u64, host_tick_us: u64, client_poll_us: u64) {
         self.arrivals.push(SnapshotArrival {
@@ -375,6 +420,39 @@ fn p99_age(ranges: &[Range<i64>], window_us: u64) -> Option<u64> {
 #[cfg(test)]
 mod tests {
     use super::{p99_age, ClientTrace, Freshness, MixedWindow, TransferSend};
+
+    #[test]
+    fn recovery_requires_a_new_tick_inside_the_gameplay_window() {
+        let mut trace = ClientTrace::default();
+        for (seq, (sent, polled)) in [
+            (70, 90),
+            (100, 149),
+            (130, 150),
+            (240, 260),
+            (250, 280),
+            (270, 300),
+            (290, 301),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            trace.fresh(seq as u64, sent, polled);
+        }
+        let recovery = trace.recovery(100, 300, &(150..250));
+        assert_eq!(recovery.last_before.unwrap().sequence, 1);
+        assert_eq!(recovery.first_after.unwrap().sequence, 4);
+        let missing = trace.recovery(100, 279, &(149..250));
+        assert!(missing.last_before.is_none());
+        assert!(missing.first_after.is_none());
+        assert_eq!(
+            trace
+                .recovery(100, 300, &(150..270))
+                .first_after
+                .unwrap()
+                .sequence,
+            5
+        );
+    }
 
     #[test]
     fn a_late_paced_pass_does_not_catch_up_in_a_burst() {
