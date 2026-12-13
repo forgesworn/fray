@@ -10,6 +10,8 @@ def uint: type == "number" and . >= 0 and floor == .;
 
 def arrival:
   all(.sequence, .host_tick_us, .client_poll_us; uint) and
+  # Sender starts at sequence zero and can skip deadlines, never advance them.
+  .sequence <= (.host_tick_us / (1000000 / 60 | floor) | floor) and
   .host_tick_us <= .client_poll_us;
 
 def recovery($step):
@@ -40,8 +42,9 @@ def freshness($require_recovery; $step):
   (if $require_recovery then recovery($step) else {} end) as $recovery |
   .mixed |
   [.target, .other_clients[]] |
-  if length == 16 and all(.[]; .fresh_updates > 0 and
-     all(.p99_age_us, .longest_gap_us, .over_100ms_us; type == "number" and . >= 0))
+  if length == 16 and all(.[]; (.fresh_updates | uint) and
+     .fresh_updates >= (if $require_recovery then 2 else 1 end) and
+     all(.p99_age_us, .longest_gap_us, .over_100ms_us; uint))
   then $recovery + {age: (map(.p99_age_us) | max),
         longest_gap_us: (map(.longest_gap_us) | max),
         worst_time_over_100ms_us: (map(.over_100ms_us) | max)}
@@ -53,6 +56,7 @@ def freshness($require_recovery; $step):
 (if $adaptive then "small-adaptive" else "small-budgeted" end) as $label |
 (.scenarios | map(select(.label == $label)) | first) as $budgeted |
 if (.bulk_bytes_per_second | type != "number" or . <= 0 or . != floor) or $control.seconds != $budgeted.seconds or
+   $control.host_uplink != $budgeted.host_uplink or
    any($control, $budgeted;
        .clients != 16 or .disconnected != 0 or .lossy_send_queue_bytes != 3072) or
    $control.mixed.reliable_chunks_received != 0 or

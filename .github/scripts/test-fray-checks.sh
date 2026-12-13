@@ -42,8 +42,8 @@ check_recovery() {
       .mixed += {window_start_us:2500000, window_end_us:10000000,
         blackout:{offline_us:3500000,restored_us:3650000,dropped_packets:112,
           clients:[range(16) | {
-            last_before:{sequence:209,host_tick_us:3480000,client_poll_us:3490000},
-            first_after:{sequence:220,host_tick_us:3650000,client_poll_us:(3660000 + . * 1000)}
+            last_before:{sequence:208,host_tick_us:3480000,client_poll_us:3490000},
+            first_after:{sequence:219,host_tick_us:3650000,client_poll_us:(3660000 + . * 1000)}
           }]}}) | '"$1" <<<"$report" |
     jq -e --argjson require_recovery true --argjson max_delta_us null -f .github/scripts/check-fray-bulk.jq
 }
@@ -53,7 +53,8 @@ check_recovery . | jq -e 'all(.control, .budgeted; .blackout_us == 150000 and
 for arm in 0 1; do
   for invalid in 'dropped_packets=0' 'restored_us=3649999' 'offline_us=3499999' \
       'clients[15]=null' 'clients[0].last_before=null' 'clients[0].first_after=null' \
-      'clients[4].first_after.host_tick_us=3649999' 'clients[2].first_after.sequence=209' \
+      'clients[4].first_after.host_tick_us=3649999' 'clients[2].first_after.sequence=208' \
+      'clients[5].first_after.sequence=220' 'clients[6].last_before.sequence=209' \
       'clients[1].first_after.client_poll_us=10000001' 'clients[3].first_after.client_poll_us=3649999' \
       'clients[10].last_before.client_poll_us=3500000' 'clients |= .[:15]'; do
     if result=$(check_recovery ".scenarios[$arm].mixed.blackout.$invalid" 2>&1); then
@@ -61,6 +62,13 @@ for arm in 0 1; do
       exit 1
     fi
     [[ "$result" == *"blackout recovery"* ]] || { echo "$result" >&2; exit 1; }
+  done
+  for invalid in 'host_uplink.rate_bytes_per_s=1250001' 'mixed.target.fresh_updates=1' \
+      'mixed.other_clients[6].fresh_updates="bad"' 'mixed.other_clients[1].fresh_updates=2.5'; do
+    if check_recovery ".scenarios[$arm].$invalid" >/dev/null 2>&1; then
+      echo "Accepted inconsistent recovery report $invalid" >&2
+      exit 1
+    fi
   done
 done
 if check_recovery 'del(.scenarios[].mixed.blackout)' 2>/dev/null; then
