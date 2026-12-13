@@ -18,9 +18,11 @@ gap, and a single seat with the original identity.
 
 The host keeps the original reply source when it matches the peer's current
 address family, counting mapped IPv4 as IPv4. Otherwise the same bound
-socket lets the operating system select a source for the new family. The
-client still sees a stable destination. These checks leave phone route
-selection, multi-homed routing and residential IPv6 untested.
+socket lets the operating system select a source for the new family.
+A separate socket bound to the LAN around a VPN still discards non-local
+traffic in both directions, including during migration. The client still
+sees a stable destination. These checks leave phone route selection,
+multi-homed routing and residential IPv6 untested.
 
 ## Residential IPv4 and mobile data, 13 December 2026
 
