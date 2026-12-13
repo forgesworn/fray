@@ -32,13 +32,16 @@ COMMON OPTIONS
                      The relays you reach can see that a lookup happened and your
                      IP address, and so can the STUN servers asked for your public
                      address; they do not see game messages.
-  --code-relay URL   With --code: use just this WebSocket relay on both peers.
-  --stun HOST:PORT   Use one selected address observer for online discovery.
+  --code-relay URL   Repeat with --code to use only the specified signalling relays.
+  --stun HOST:PORT   Repeat to use only these address observers for online discovery.
+  --no-stun          Skip address observers during online discovery.
   --public-relay URL List or find an open game at the given relay. The host's
                      game identity is public. STUN and UDP work as in --code.
 
 HOST OPTIONS
   --quic-port PORT   Use a fixed UDP game port.
+  --no-upnp          Skip the automatic router port mapping.
+  --no-lan-beacon    Suppress LAN announcements for an online room.
   --relay-ingress IP:PORT
                      With --code or --public-relay: advertise this operator-run UDP
                      fallback. Repeat for multiple regions. Each tunnel must
@@ -67,8 +70,11 @@ struct Options {
     lan_port: Option<u16>,
     seconds: Option<u64>,
     public_relays: bool,
-    code_relay: Option<String>,
-    stun: Option<String>,
+    code_relays: Vec<String>,
+    stun: Vec<String>,
+    no_stun: bool,
+    no_upnp: bool,
+    no_lan_beacon: bool,
     public_discovery: Option<String>,
     quic_port: Option<u16>,
     relay_ingress: Vec<SocketAddr>,
@@ -88,15 +94,22 @@ struct Options {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut o = Options::default();
     while let Some(flag) = args.next() {
-        let mut value = |what: &str| args.next().ok_or(format!("{flag} needs {what}"));
+        let mut value = |what: &str| {
+            args.next()
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{flag} needs {what}"))
+        };
         match flag.as_str() {
             "--name" => o.name = Some(value("a name")?),
             "--data-dir" => o.data_dir = Some(PathBuf::from(value("a directory")?)),
             "--lan-port" => o.lan_port = Some(number(&flag, &value("a port")?)?),
             "--seconds" => o.seconds = Some(number(&flag, &value("a number")?)?),
             "--code" => o.public_relays = true,
-            "--code-relay" => o.code_relay = Some(value("a relay WebSocket URL")?),
-            "--stun" => o.stun = Some(value("HOST:PORT")?),
+            "--code-relay" => o.code_relays.push(value("a relay WebSocket URL")?),
+            "--stun" => o.stun.push(value("HOST:PORT")?),
+            "--no-stun" => o.no_stun = true,
+            "--no-upnp" => o.no_upnp = true,
+            "--no-lan-beacon" => o.no_lan_beacon = true,
             "--public-relay" => o.public_discovery = Some(value("a relay WebSocket URL")?),
             "--quic-port" => o.quic_port = Some(number(&flag, &value("a port")?)?),
             "--relay-ingress" => o.relay_ingress.push(number(&flag, &value("IP:PORT")?)?),
@@ -117,7 +130,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if o.keep_plan.is_some()
         && (o.data_dir.is_none()
             || !o.public_relays
-            || o.code_relay.is_none()
+            || o.code_relays.is_empty()
             || o.room_code.is_some()
             || o.addr.is_some()
             || o.token.is_some()
@@ -128,13 +141,26 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
                 .into(),
         );
     }
-    if let Some(relay) = &o.code_relay {
-        if !o.public_relays || o.addr.is_some() {
-            return Err("--code-relay requires --code without a direct address".into());
-        }
-        if !(relay.starts_with("ws://") || relay.starts_with("wss://")) {
-            return Err("--code-relay needs a ws:// or wss:// URL".into());
-        }
+    let online = o.public_relays || o.public_discovery.is_some();
+    if o.no_stun && !o.stun.is_empty() {
+        return Err("Choose either --no-stun or --stun".into());
+    }
+    if (o.no_stun || !o.stun.is_empty() || o.no_lan_beacon) && !online {
+        return Err("Address discovery and beacon options require online discovery".into());
+    }
+    if !o.code_relays.is_empty() && (!o.public_relays || o.addr.is_some()) {
+        return Err("--code-relay requires --code without a direct address".into());
+    }
+    if !o
+        .code_relays
+        .iter()
+        .chain(&o.public_discovery)
+        .all(|r| valid_relay(r))
+    {
+        return Err("A signalling relay needs a ws:// or wss:// URL with a host".into());
+    }
+    if !o.stun.iter().all(|s| valid_observer(s)) {
+        return Err("--stun requires HOST:PORT with a nonzero port".into());
     }
     if o.public_discovery.is_some()
         && (o.public_relays || o.room_code.is_some() || o.addr.is_some())
@@ -147,6 +173,43 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         return Err("--relay-ingress requires a fixed --quic-port and online hosting".into());
     }
     Ok(o)
+}
+
+fn valid_relay(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("wss://")
+        .or_else(|| value.strip_prefix("ws://"))
+    else {
+        return false;
+    };
+    !rest.starts_with('/')
+        && !value.contains(['\\', '#'])
+        && !value.chars().any(char::is_whitespace)
+        && url::Url::parse(value).is_ok_and(|url| {
+            url.has_host()
+                && url.port() != Some(0)
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
+fn valid_observer(value: &str) -> bool {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return addr.port() != 0;
+    }
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<std::num::NonZeroU16>().is_ok()
 }
 
 fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
@@ -166,6 +229,10 @@ fn main() -> ExitCode {
     };
     if options.keep_plan.is_some() && command.as_deref() != Some("join") {
         eprintln!("--keep-plan requires join");
+        return ExitCode::from(2);
+    }
+    if (options.no_upnp || options.no_lan_beacon) && command.as_deref() != Some("host") {
+        eprintln!("--no-upnp and --no-lan-beacon require host");
         return ExitCode::from(2);
     }
     if options.report_json
@@ -216,22 +283,20 @@ fn setup(o: &Options) -> Result<(NetConfig, Identity), String> {
         config.relays = vec![relay.clone()];
         config.relay_fallback = false;
         config.lan_beacon = false;
-    } else if let Some(relay) = &o.code_relay {
-        config.relays = vec![relay.clone()];
+    } else if !o.code_relays.is_empty() {
+        config.relays.clone_from(&o.code_relays);
         config.relay_fallback = false;
     } else if !o.public_relays {
         config = config.lan_only();
     }
-    if let Some(stun) = &o.stun {
-        if config.relays.is_empty()
-            || !stun.rsplit_once(':').is_some_and(|(host, port)| {
-                !host.is_empty() && port.parse::<std::num::NonZeroU16>().is_ok()
-            })
-        {
-            return Err("--stun requires HOST:PORT and online discovery".into());
-        }
-        config.stun = vec![stun.clone()];
+    if o.no_stun {
+        config.stun.clear();
+    } else if !o.stun.is_empty() {
+        config.stun.clone_from(&o.stun);
     }
+    // Fray uses this flag to suppress automatic UPnP. It never starts a VPN.
+    config.vpn_active |= o.no_upnp;
+    config.lan_beacon &= !o.no_lan_beacon;
     if let Some(port) = o.lan_port {
         config.lan_port = port;
     }
@@ -663,6 +728,94 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn network(args: &[&str]) -> Result<NetConfig, String> {
+        let options = parse(args.iter().map(|a| a.to_string()))?;
+        setup(&options).map(|(config, _)| config)
+    }
+
+    #[test]
+    fn custom_services_never_mix_in_the_built_in_lists() {
+        let cfg = network(&[
+            "--code",
+            "--code-relay",
+            "wss://one.invalid",
+            "--code-relay",
+            "wss://two.invalid",
+            "--stun",
+            "observer.invalid:3478",
+            "--stun",
+            "[::1]:3479",
+            "--no-upnp",
+            "--no-lan-beacon",
+        ])
+        .unwrap();
+        assert_eq!(cfg.relays, ["wss://one.invalid", "wss://two.invalid"]);
+        assert!(!cfg.relay_fallback);
+        assert_eq!(cfg.stun, ["observer.invalid:3478", "[::1]:3479"]);
+        assert!(cfg.vpn_active);
+        assert!(!cfg.lan_beacon);
+        assert!(cfg.advertise_relay.is_none());
+
+        let online = network(&["--code", "--no-stun"]).unwrap();
+        assert!(online.stun.is_empty());
+        assert!(online.relay_fallback && !online.relays.is_empty());
+        assert!(online.lan_beacon && !online.vpn_active);
+        let listing = network(&["--public-relay", "wss://list.invalid", "--no-stun"]).unwrap();
+        assert!(listing.stun.is_empty() && !listing.relay_fallback && !listing.lan_beacon);
+        let default = network(&[]).unwrap();
+        assert!(default.stun.is_empty() && default.relays.is_empty() && !default.relay_fallback);
+    }
+
+    #[test]
+    fn conflicting_or_malformed_services_fail_before_launch() {
+        for flag in ["--no-stun", "--no-upnp", "--no-lan-beacon"] {
+            assert!(network(&["--code", "--name", flag]).is_err());
+        }
+        for url in [
+            "wss://",
+            "wss:///bad",
+            "ws://bad:0",
+            "wss://bad:65536",
+            "ws://bad name",
+            "wss://bad#fragment",
+        ] {
+            assert!(network(&[
+                "--code",
+                "--code-relay",
+                "wss://ok.invalid",
+                "--code-relay",
+                url
+            ])
+            .is_err());
+            assert!(network(&["--public-relay", url]).is_err());
+        }
+        for observer in [
+            "http://bad:3478",
+            "bad:port",
+            ":3478",
+            "host:65536",
+            "[::1:3478",
+        ] {
+            assert!(network(&["--code", "--stun", "ok.invalid:3478", "--stun", observer]).is_err());
+        }
+        for args in [
+            &["--code", "--stun", "bad:0", "--stun", "good.invalid:3478"][..],
+            &[
+                "--code",
+                "--code-relay",
+                "bad",
+                "--code-relay",
+                "wss://good.invalid",
+            ],
+            &["--code", "--no-stun", "--stun", "good.invalid:3478"],
+            &["--no-lan-beacon"],
+            &["--no-stun"],
+            &["--stun", "bad:1"],
+        ] {
+            assert!(network(args).is_err(), "{args:?}");
+        }
+    }
 
     #[test]
     fn keep_plan_is_explicit_and_cannot_mix_with_other_join_methods() {
