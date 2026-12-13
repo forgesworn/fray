@@ -293,7 +293,7 @@ from slot filenames to field route notes.
 ```sh
 cat control/client-*.json > control-clients.jsonl
 cat bulk/client-*.json > bulk-clients.jsonl
-jq -ne --arg family ipv6 \
+jq -ne --arg family ipv6 --argjson require_continuity true \
   --slurpfile control_host control-host.json --slurpfile control_clients control-clients.jsonl \
   --slurpfile bulk_host bulk-host.json --slurpfile bulk_clients bulk-clients.jsonl \
   -f .github/scripts/check-fray-wan.jq
@@ -307,6 +307,18 @@ one second of warm-up, with a short receive drain. The checker requires each
 transfer to finish in order during play and zero chunks at non-recipients.
 Publish the commands, same-build revision, actual paths, upload measurements,
 and verdicts. Omit join tokens and subscriber addresses.
+
+Check continuity independently of the change in p99. A slow control can
+make a poor treatment look good. The command above rejects a gap over
+100 ms between fresh snapshots for any player in either arm (exit 2
+when the relative test passes). The threshold is a test budget for this
+60 Hz workload. The checker always reports the longest gap, the number
+of affected seats, and per-route p99 bounds and gaps. It rejects a change
+in the number of seats on each route. Older reports without route labels
+appear as `unrecorded`. To reproduce a historical relative verdict, omit
+`--argjson require_continuity true` and read the separate `continuity` field.
+A gap measures time without new state. It does not establish where a packet
+was delayed or whether the player saw a freeze.
 
 Each client measures a fixed-length window after one second of warm-up.
 The report provides lower and upper bounds for time-weighted p99 snapshot
@@ -677,10 +689,15 @@ submission to the last valid chunk reaching the last receiving game loop.
 It is `null` when any intended transfer is incomplete or invalid, or when
 there is no transfer. Linux CI retains the per-client comparison, both
 shared uplink comparisons and the room-budget runs on IPv4, IPv6 and the
-interrupted IPv4 path. It checks that every player sees fresh updates, each
+interrupted IPv4 path. It checks that both arms send at least 98% of planned gameplay updates in
+each direction, every player sees fresh updates, each
 transfer reaches its recipient in order, and paced submissions meet their
 configured spacing. CI records freshness and completion times without
-applying the one-tick threshold to shared runners.
+applying the one-tick threshold to shared runners. The checker also reports
+the longest gap and the most time any player spent with state over 100 ms
+old in each arm. The deliberate 150 ms blackout is included in those figures.
+Run `bash .github/scripts/test-fray-checks.sh` to replay the workload and
+continuity regression checks.
 
 ### Measured room budget
 
