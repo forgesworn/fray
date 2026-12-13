@@ -12,7 +12,7 @@
 //!                 [--host-up-kbit N] [--host-up-queue-bytes N]
 //! fray-netlab mixed [--seconds N] [--family ipv4|ipv6] [--seed N] [--down-kbit N]
 //!                   [--pace-kib N] [--bulk-kib N] [--transfer-clients N]
-//!                   [--step-down-kbit N]
+//!                   [--step-down-kbit N] [--adaptive-bulk true]
 //!                   [--host-up-kbit N] [--host-up-queue-bytes N]
 //! fray-netlab capacity [--sizes 8,16,32,64,128] [--modes sleep,wait] [--ms N]
 //!                      [--seconds N] [--down-bytes N] [--down-hz N] [--up-bytes N]
@@ -23,7 +23,7 @@
 //! fray-netlab probe --addr HOST:PORT --token HEX [--seconds N] [--up-bytes N]
 //!                   [--up-hz N] [--sleep-ms N | --wait-ms N] [--lossy-queue-bytes N]
 //! fray-netlab wan-host [--port N] [--clients N] [--seconds N]
-//!                      [--transfer-clients N] [--pace-kib N | --bulk-kib N]
+//!                      [--transfer-clients N] [--pace-kib N | --bulk-kib N] [--adaptive-bulk true]
 //!                      [--stun HOST:PORT] [--clock-group LABEL] [--join-trace true]
 //!                      [--rendezvous-relay URL] [--relay-ingress IP:PORT]
 //! fray-netlab wan-probe --addr HOST:PORT --token HEX [--seconds N] [--bulk-kib N]
@@ -154,6 +154,11 @@ fn main() -> ExitCode {
 
 fn real_main() -> Result<(), String> {
     let args = Args::parse()?;
+    if args.flags.contains_key("adaptive-bulk")
+        && (!matches!(args.command.as_str(), "mixed" | "wan-host") || args.bulk_rate()?.is_none())
+    {
+        return Err("--adaptive-bulk requires mixed or wan-host with --bulk-kib".into());
+    }
     if args.flags.contains_key("family")
         && !matches!(args.command.as_str(), "run" | "baseline" | "mixed")
     {
@@ -287,6 +292,7 @@ fn run(args: &Args) -> Result<(), String> {
 }
 
 fn mixed(args: &Args) -> Result<(), String> {
+    let adaptive = args.or("adaptive-bulk", false)?;
     let pace = args.get::<NonZeroU64>("pace-kib")?;
     let bulk_rate = args.bulk_rate()?;
     let mut profile = named_profile("wifi")?;
@@ -338,6 +344,11 @@ fn mixed(args: &Args) -> Result<(), String> {
             cfg.label = format!("{label}-budgeted");
             eprintln!("running {} ({} s)", cfg.label, cfg.seconds);
             scenarios.push(probe::run_budgeted(&cfg, 128, rate)?);
+            if adaptive && queue.is_some() {
+                cfg.label = format!("{label}-adaptive");
+                eprintln!("running {} ({} s)", cfg.label, cfg.seconds);
+                scenarios.push(probe::run_adaptive(&cfg, 128, rate)?);
+            }
         }
     }
     print_json(&json!({
@@ -488,6 +499,7 @@ fn wan_host(args: &Args) -> Result<(), String> {
         transfer_clients: args.or("transfer-clients", 0)?,
         pace_kib: args.get("pace-kib")?,
         bulk_rate: args.bulk_rate()?,
+        adaptive_bulk: args.or("adaptive-bulk", false)?,
         seconds: args.or("seconds", 10.0)?,
         clock_group: args.get("clock-group")?,
     };

@@ -230,12 +230,15 @@ impl HostSession {
 
     /// Demonstrate a paced transfer alongside gameplay after each welcome.
     pub fn with_bulk_demo(mut self) -> Self {
-        self.bulk = Some(BulkSender::new(
-            &self.host,
-            NonZeroU64::new(64 * 1024).unwrap(),
-            NonZeroUsize::new(usize::from(BULK_DEMO_CHUNKS) * MAX_RELIABLE_LEN * 8).unwrap(),
-            NonZeroUsize::new(8 * MAX_RELIABLE_LEN).unwrap(),
-        ));
+        self.bulk = Some(
+            BulkSender::new(
+                &self.host,
+                NonZeroU64::new(64 * 1024).unwrap(),
+                NonZeroUsize::new(usize::from(BULK_DEMO_CHUNKS) * MAX_RELIABLE_LEN * 8).unwrap(),
+                NonZeroUsize::new(8 * MAX_RELIABLE_LEN).unwrap(),
+            )
+            .with_adaptive_pacing(),
+        );
         self
     }
 

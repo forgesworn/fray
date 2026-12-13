@@ -649,6 +649,22 @@ host uplink rate and fall to `N` kbit/s at the planned transfer start.
 One second later the downstream path drops traffic for 150 ms while upstream
 continues. The first recipient's game loop also defers bulk receipts by 250 ms.
 
+Add `--adaptive-bulk true` to `mixed --bulk-kib N` to run a further
+`small-adaptive` arm alongside the fixed budget and control. On `wan-host`
+the flag enables feedback for that host. Keep the clients on `--bulk-kib N`.
+The minimum, last and number of changes describe the rates at actual chunk
+submissions. Allow enough time for the payload at a reduced rate. A partial
+transfer still fails the check.
+
+Every 250 ms the sender compares smoothed RTT to a slowly ageing minimum
+and checks changes in lost packets and gameplay queue overflows. A rise
+above both 12 ms and 25%, at least two losses and at least 2% loss in the
+interval, or an overflow triggers a reduction. The payload floor is half the
+configured rate for one affected path in a multiplayer room and a quarter
+when multiple paths or a sole player are affected. Healthy samples restore
+one eighth of the configured rate. Short stalls can still happen before
+the next sample, and transfers already handed to QUIC stay in order.
+
 Run the release probe on an otherwise idle machine. The following check
 requires 16 connected players with freshness data, at least 98% of the
 planned gameplay sends in each direction in both runs, and all 512 ordered
@@ -658,6 +674,8 @@ gameplay-only control with the same 3,072-byte datagram queue.
 
 ```sh
 jq -e --argjson max_delta_us 16667 -f .github/scripts/check-fray-bulk.jq bulk-10.json
+# For a report collected with --adaptive-bulk true
+jq -e --argjson adaptive true --argjson max_delta_us 16667 -f .github/scripts/check-fray-bulk.jq adaptive.json
 ```
 
 `--host-up-kbit N` caps the combined traffic leaving the host. Every player's

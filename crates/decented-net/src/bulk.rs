@@ -1,3 +1,5 @@
+mod pacing;
+
 use std::collections::VecDeque;
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::{Arc, Weak};
@@ -30,6 +32,7 @@ struct PeerQueue {
 pub struct BulkSender {
     room: Weak<Shared>,
     rate: NonZeroU64,
+    pacing: Option<pacing::Pacing>,
     queue_limit: NonZeroUsize,
     peer_window: NonZeroUsize,
     queued: usize,
@@ -53,9 +56,25 @@ impl BulkSender {
             queue_limit,
             peer_window,
             queued: 0,
+            pacing: None,
             ready_at: None,
             peers: VecDeque::new(),
         }
+    }
+
+    /// Opt in to reducing the room budget on rising RTT, packet loss or
+    /// gameplay queue overflows. Poll regularly, including before enqueueing,
+    /// to measure the path without bulk traffic. The original rate is a ceiling.
+    pub fn with_adaptive_pacing(mut self) -> Self {
+        self.pacing = Some(pacing::Pacing::default());
+        self
+    }
+
+    /// Current aggregate payload ceiling in bytes per second.
+    pub fn current_rate(&self) -> NonZeroU64 {
+        self.pacing
+            .as_ref()
+            .map_or(self.rate, |p| p.rate(self.rate))
     }
 
     /// Queue one non-empty bulk chunk. Hold a `Bytes` clone if you need to
@@ -133,6 +152,14 @@ impl BulkSender {
             self.queued = 0;
             return None;
         };
+        if let Some(pacing) = self.pacing.as_mut().filter(|p| p.due(now)) {
+            pacing.sample(
+                now,
+                room.bulk_links()
+                    .into_iter()
+                    .map(|(peer, link)| (peer, link.link_stats())),
+            );
+        }
         self.send_due(now, |peer, bytes| {
             room.link(peer).map(|link| link.try_send_bulk(bytes))
         })
@@ -161,7 +188,7 @@ impl BulkSender {
                     queue.awaiting_ack += len;
                     self.queued -= len;
                     self.peers.push_back((peer, queue));
-                    let nanos = (len as u64 * 1_000_000_000).div_ceil(self.rate.get());
+                    let nanos = (len as u64 * 1_000_000_000).div_ceil(self.current_rate().get());
                     self.ready_at = Some(now + Duration::from_nanos(nanos));
                     return Some((peer, len));
                 }
@@ -184,6 +211,7 @@ mod tests {
             queue_limit: NonZeroUsize::new(5).unwrap(),
             peer_window: NonZeroUsize::new(1).unwrap(),
             queued: 0,
+            pacing: None,
             ready_at: None,
             peers: VecDeque::new(),
         }

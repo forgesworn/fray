@@ -17,7 +17,9 @@ def freshness:
   end;
 
 (.scenarios | map(select(.label == "small-control")) | first) as $control |
-(.scenarios | map(select(.label == "small-budgeted")) | first) as $budgeted |
+($ARGS.named.adaptive // false) as $adaptive |
+(if $adaptive then "small-adaptive" else "small-budgeted" end) as $label |
+(.scenarios | map(select(.label == $label)) | first) as $budgeted |
 if .bulk_bytes_per_second == null or $control.seconds != $budgeted.seconds or
    any($control, $budgeted;
        .clients != 16 or .disconnected != 0 or .lossy_send_queue_bytes != 3072) or
@@ -33,7 +35,14 @@ elif any($control, $budgeted; sent_enough | not)
 then error("control or treatment sent fewer than 98% of the planned gameplay updates")
 else
   .bulk_bytes_per_second as $rate |
-  if $budgeted.mixed.reliable_min_submission_gap_us < (1024000000 / $rate | floor)
+  if $adaptive and ($budgeted.mixed |
+      .adaptive_bulk != true or
+      any(.bulk_min_bytes_per_second, .bulk_last_bytes_per_second;
+          type != "number" or . <= 0 or . > $rate) or
+      .bulk_min_bytes_per_second > .bulk_last_bytes_per_second or
+      (.bulk_rate_changes | type != "number" or . < 0 or floor != .))
+  then error("missing or invalid adaptive pacing measurements")
+  elif $budgeted.mixed.reliable_min_submission_gap_us < (1024000000 / $rate | floor)
   then error("the room exceeded its configured submission rate")
   else
     ($control.mixed | freshness) as $base |
@@ -42,6 +51,10 @@ else
     if $max_delta_us != null and $delta > $max_delta_us
     then error("worst-player p99 age increased by \($delta) µs")
     else {
+      treatment: $label,
+      minimum_rate: $budgeted.mixed.bulk_min_bytes_per_second,
+      last_rate: $budgeted.mixed.bulk_last_bytes_per_second,
+      rate_changes: $budgeted.mixed.bulk_rate_changes,
       control_p99_us: $base.age,
       control: ($base | del(.age)),
       budgeted: ($bulk | del(.age)),
