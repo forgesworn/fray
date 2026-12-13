@@ -3,18 +3,24 @@
 A session can survive a change of network and still leave the player without
 fresh state for a second. Check continuity and authenticated recovery separately.
 
-## Repeatable local regression
+## Repeatable local regressions
 
 ```sh
-cargo test --locked -p fray-netlab --test mixed authenticated_room_recovers_after_a_blackout_and_client_port_change -- --exact
+cargo test --locked -p fray-netlab --test mixed authenticated_room_recovers_after_
 ```
 
-One real QUIC client joins a token-protected host through a loopback UDP
-forwarder. The forwarder discards both directions for 250 ms, then sends
-from a new source port. It never terminates QUIC. The test requires fresh
-input and snapshots after the interruption, a measurable gap in both
-directions and a single seat with the original identity. This exercises the
-host's response to rebinding. It leaves phone route selection untested.
+Each test joins one real QUIC client to a token-protected host through a
+loopback UDP forwarder. The forwarder discards both directions for 250 ms,
+then changes the source seen by the host. The cases cover a new IPv4 port,
+IPv4 to IPv6 and IPv6 to IPv4. The forwarder never terminates QUIC. Each
+case requires replies on both paths, fresh inputs and snapshots after the
+gap, and a single seat with the original identity.
+
+The host keeps the original reply source when it matches the peer's current
+address family, counting mapped IPv4 as IPv4. Otherwise the same bound
+socket lets the operating system select a source for the new family. The
+client still sees a stable destination. These checks leave phone route
+selection, multi-homed routing and residential IPv6 untested.
 
 ## Residential IPv4 and mobile data, 13 December 2026
 

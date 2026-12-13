@@ -7,6 +7,8 @@
 //!
 //! Adapted from Axe'n'Stax `network.rs` (MIT); datagrams re-enabled.
 
+mod reply;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -301,10 +303,13 @@ pub(crate) fn server_endpoint_with(
     config: quinn::ServerConfig,
 ) -> Result<quinn::Endpoint, String> {
     let runtime = quinn::default_runtime().ok_or("no async runtime")?;
-    quinn::Endpoint::new(
+    let socket = runtime
+        .wrap_udp_socket(socket)
+        .map_err(|e| format!("endpoint: {e}"))?;
+    quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(config),
-        socket,
+        Arc::new(reply::ReplySocket(socket)),
         runtime,
     )
     .map_err(|e| format!("endpoint: {e}"))
