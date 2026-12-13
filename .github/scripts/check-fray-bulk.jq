@@ -20,7 +20,7 @@ def freshness:
 ($ARGS.named.adaptive // false) as $adaptive |
 (if $adaptive then "small-adaptive" else "small-budgeted" end) as $label |
 (.scenarios | map(select(.label == $label)) | first) as $budgeted |
-if .bulk_bytes_per_second == null or $control.seconds != $budgeted.seconds or
+if (.bulk_bytes_per_second | type != "number" or . <= 0 or . != floor) or $control.seconds != $budgeted.seconds or
    any($control, $budgeted;
        .clients != 16 or .disconnected != 0 or .lossy_send_queue_bytes != 3072) or
    $control.mixed.reliable_chunks_received != 0 or
@@ -38,11 +38,14 @@ else
   if $adaptive and ($budgeted.mixed |
       .adaptive_bulk != true or
       any(.bulk_min_bytes_per_second, .bulk_last_bytes_per_second;
-          type != "number" or . <= 0 or . > $rate) or
+          type != "number" or . != floor or . < ([1, ($rate / 4 | floor)] | max) or . > $rate) or
       .bulk_min_bytes_per_second > .bulk_last_bytes_per_second or
-      (.bulk_rate_changes | type != "number" or . < 0 or floor != .))
+      (.bulk_rate_changes | type != "number" or . < 0 or floor != .) or
+      .bulk_rate_changes >= .reliable_chunks_submitted or
+      (.bulk_rate_changes == 0 and .bulk_min_bytes_per_second != .bulk_last_bytes_per_second))
   then error("missing or invalid adaptive pacing measurements")
-  elif $budgeted.mixed.reliable_min_submission_gap_us < (1024000000 / $rate | floor)
+  elif ($budgeted.mixed.reliable_min_submission_gap_us |
+        type != "number" or . < 0 or . != floor or . < (1024000000 / $rate | floor))
   then error("the room exceeded its configured submission rate")
   else
     ($control.mixed | freshness) as $base |

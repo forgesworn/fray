@@ -42,9 +42,18 @@ check_adaptive() {
     jq -e --argjson adaptive true --argjson max_delta_us null -f .github/scripts/check-fray-bulk.jq
 }
 check_adaptive . >/dev/null
-for invalid in 'adaptive_bulk=false' 'bulk_min_bytes_per_second=null' 'bulk_last_bytes_per_second=98305'; do
+for invalid in 'adaptive_bulk=false' 'bulk_min_bytes_per_second=null' 'bulk_last_bytes_per_second=98305' \
+    'bulk_min_bytes_per_second=1' 'bulk_last_bytes_per_second=25000.1' 'bulk_rate_changes=0' \
+    'bulk_rate_changes=512' 'reliable_min_submission_gap_us="0"' 'reliable_min_submission_gap_us=10415'; do
   if check_adaptive ".scenarios[1].mixed.$invalid" 2>/dev/null; then
     echo "Accepted invalid adaptive pacing evidence" >&2
+    exit 1
+  fi
+done
+
+for invalid in 0 null '"98304"' 98304.5; do
+  if check_adaptive ".bulk_bytes_per_second=$invalid" >/dev/null 2>&1; then
+    echo "Accepted invalid bulk ceiling" >&2
     exit 1
   fi
 done
