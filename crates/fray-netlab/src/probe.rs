@@ -718,7 +718,41 @@ pub(crate) fn client_loop(
     }
 }
 
+/// Fresh inputs as seen by the host, including silence at either edge of
+/// its measurement window. The sender timestamps used for delivery counts
+/// belong to another clock and must not define the gaps.
+#[derive(Default, Debug, Serialize)]
+pub struct InputContinuity {
+    pub longest_gap_us: u64,
+    pub gaps_over_100ms: u64,
+    pub trailing_gap_us: u64,
+    #[serde(skip)]
+    last_arrival_us: Option<u64>,
+}
+
+impl InputContinuity {
+    fn observe(&mut self, window: DeliveryWindow, now: u64) {
+        if window.contains(now) {
+            self.record_gap(window, now);
+            self.last_arrival_us = Some(now);
+        }
+    }
+
+    fn record_gap(&mut self, window: DeliveryWindow, now: u64) {
+        let gap = now - self.last_arrival_us.unwrap_or(window.start_us);
+        self.longest_gap_us = self.longest_gap_us.max(gap);
+        self.gaps_over_100ms += u64::from(gap > 100_000);
+    }
+
+    fn finish(mut self, window: DeliveryWindow) -> Self {
+        self.record_gap(window, window.end_us);
+        self.trailing_gap_us = window.end_us - self.last_arrival_us.unwrap_or(window.start_us);
+        self
+    }
+}
+
 pub(crate) struct PeerOut {
+    input_continuity: InputContinuity,
     pub(crate) recv: Recv,
     pub(crate) sent: u64,
     sent_in_window: u64,
@@ -799,9 +833,12 @@ pub(crate) fn host_passes(
                 HostEvent::Lossy { peer, bytes } => {
                     if let (Some((p, _)), Some(h)) = (peers.get_mut(&peer), Header::decode(&bytes))
                     {
-                        let fresh = p.recv.on_datagram(t.clock.now_us(), &h, t.shared_clock);
-                        if fresh && t.delivery_window.is_some_and(|w| w.contains(h.sent_us)) {
-                            p.recv.in_window += 1;
+                        let arrival = t.clock.now_us();
+                        if p.recv.on_datagram(arrival, &h, t.shared_clock) {
+                            if let Some(window) = t.delivery_window {
+                                p.input_continuity.observe(window, arrival);
+                                p.recv.in_window += u64::from(window.contains(h.sent_us));
+                            }
                         }
                     }
                 }
@@ -873,6 +910,7 @@ pub(crate) fn host_passes(
 fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
     (
         PeerOut {
+            input_continuity: InputContinuity::default(),
             recv: Recv::default(),
             sent: 0,
             sent_in_window: 0,
@@ -1346,7 +1384,29 @@ impl Collected {
 
 #[cfg(test)]
 mod tests {
-    use super::{ClockOffset, Collected, Header, Recv};
+    use super::{ClockOffset, Collected, DeliveryWindow, Header, InputContinuity, Recv};
+
+    #[test]
+    fn input_continuity_includes_both_edges_and_ignores_warmup_and_drain() {
+        let window = DeliveryWindow {
+            start_us: 1_000_000,
+            end_us: 1_600_000,
+        };
+        let mut inputs = InputContinuity::default();
+        for arrival in [
+            999_999, 1_150_000, 1_250_000, 1_475_000, 1_600_000, 1_700_000,
+        ] {
+            inputs.observe(window, arrival);
+        }
+        let result = inputs.finish(window);
+        assert_eq!(result.gaps_over_100ms, 3);
+        assert_eq!(result.longest_gap_us, 225_000);
+        assert_eq!(result.trailing_gap_us, 125_000);
+        let silent = InputContinuity::default().finish(window);
+        assert_eq!(silent.gaps_over_100ms, 1);
+        assert_eq!(silent.longest_gap_us, 600_000);
+        assert_eq!(silent.trailing_gap_us, silent.longest_gap_us);
+    }
 
     #[test]
     fn pooled_delivery_includes_a_peer_that_received_nothing() {
@@ -1625,6 +1685,7 @@ pub struct WanHostSeat {
     pub left_during_window: bool,
     pub snapshots_sent: u64,
     pub inputs_received: u64,
+    pub input_continuity: InputContinuity,
     pub link: Option<LinkReport>,
     pub snapshot_submissions: Vec<WanSnapshotSubmission>,
 }
@@ -1866,6 +1927,7 @@ fn wan_host_inner(
                     left_during_window: out.left_during_window,
                     snapshots_sent: out.sent_in_window,
                     inputs_received: out.recv.in_window,
+                    input_continuity: out.input_continuity.finish(window),
                     link: out.link,
                     snapshot_submissions: out.snapshot_submissions,
                 }

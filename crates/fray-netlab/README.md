@@ -293,7 +293,7 @@ from slot filenames to field route notes.
 ```sh
 cat control/client-*.json > control-clients.jsonl
 cat bulk/client-*.json > bulk-clients.jsonl
-jq -ne --arg family ipv6 --argjson require_continuity true \
+jq -ne --arg family ipv6 --argjson require_continuity true --argjson require_input_continuity true \
   --slurpfile control_host control-host.json --slurpfile control_clients control-clients.jsonl \
   --slurpfile bulk_host bulk-host.json --slurpfile bulk_clients bulk-clients.jsonl \
   -f .github/scripts/check-fray-wan.jq
@@ -317,7 +317,19 @@ of affected seats, and per-route p99 bounds and gaps. It rejects a change
 in the number of seats on each route. Older reports without route labels
 appear as `unrecorded`. To reproduce a historical relative verdict, omit
 `--argjson require_continuity true` and read the separate `continuity` field.
-A gap measures time without new state. It does not establish where a packet
+Use the second flag, `--argjson require_input_continuity true`, to apply
+the same 100 ms budget to inputs at the host. Each seat's `input_continuity`
+measures in-order advances on the host clock. Gaps start at the window
+boundary or the previous fresh input and include silence through the end
+of the window. Compare `gaps_over_100ms` with `trailing_gap_us` to tell
+whether play resumed. Inputs arriving in the drain count towards delivery
+if sent in the measurement window, but cannot shorten a stall during play.
+The strict input check exits 2 for a gap or missing measurements in either
+arm when freshness passes. Omit both flags to replay older reports. The
+input verdict then reads `unrecorded` when any seat lacks measurements.
+
+See the [mobile handover trial](handover.md) for the distinction between
+recovery and continuous delivery. A gap measures time without new state. It does not establish where a packet
 was delayed or whether the player saw a freeze.
 
 Each client measures a fixed-length window after one second of warm-up.

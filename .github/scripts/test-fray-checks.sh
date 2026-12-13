@@ -61,14 +61,21 @@ done
 # A real control with a 240.645 ms gap still passes the relative p99 check.
 # Preserve the historical verdict and exercise the stricter gameplay check.
 trace=crates/fray-netlab/evidence/2026-12-10-cgnat-snapshot-timing.jsonl.gz
+# Decode once and discard the packet traces the checker does not read.
+pair=$(mktemp)
+trap 'rm -f "$pair"' EXIT
+gzip -dc "$trace" | jq -c 'select(.pair == 4) |
+  del(.host.seats[].snapshot_submissions, .host.seats[].link.samples,
+      .clients[].snapshot_arrivals, .clients[].link.samples)' >"$pair"
 extract() {
-  gzip -dc "$trace" | jq -c --arg arm "$1" 'select(.pair == 4 and .arm == $arm) | '"$2"
+  jq -c --arg arm "$1" 'select(.arm == $arm) | '"$2" "$pair"
 }
 check_wan() {
   jq -ne --arg family ipv4 --argjson require_continuity "$1" \
-    --slurpfile control_host <(extract control .host) \
+    --argjson require_input_continuity "${3:-false}" \
+    --slurpfile control_host <(extract control ".host ${4:-}") \
     --slurpfile control_clients <(extract control '.clients[]') \
-    --slurpfile bulk_host <(extract bulk .host) \
+    --slurpfile bulk_host <(extract bulk ".host ${5:-}") \
     --slurpfile bulk_clients <(extract bulk ".clients[] $2") \
     -f .github/scripts/check-fray-wan.jq
 }
@@ -86,3 +93,27 @@ if check_wan false '| .path = ["Lan"]' >/dev/null 2>&1; then
   echo "Accepted a non-string route" >&2
   exit 1
 fi
+
+# Exercise host arrival gaps on both arms, independently of snapshot age.
+healthy='| .seats[].input_continuity = {longest_gap_us:100000,gaps_over_100ms:0,trailing_gap_us:5000}'
+stall="$healthy | .seats[2].input_continuity = {longest_gap_us:150000,gaps_over_100ms:1,trailing_gap_us:150000}"
+check_wan false '' true "$healthy" "$healthy" | jq -e '.input_continuity == "pass"'
+check_wan false '' false "$healthy" "$stall" | jq -e '
+  .input_continuity == "gap-over-100ms" and .bulk.seats_over_100ms_input_gap == 1 and
+  .bulk.seats_ending_in_input_gap == 1 and .bulk.paths[0].longest_input_gap_us == 150000'
+for problem in "$stall" "$healthy | del(.seats[7].input_continuity)"; do
+  for arm in control bulk; do
+    a=$healthy
+    b=$healthy
+    if [[ $arm == control ]]; then a=$problem; else b=$problem; fi
+    verdict=0
+    check_wan false '' true "$a" "$b" 2>/dev/null || verdict=$?
+    test "$verdict" -eq 2
+  done
+done
+for bad in 'null' '"5000"' '100001' '-10'; do
+  if check_wan false '' true "$healthy" "$healthy | .seats[0].input_continuity.longest_gap_us=$bad" >/dev/null 2>&1; then
+    echo "Accepted malformed input gap" >&2
+    exit 1
+  fi
+done

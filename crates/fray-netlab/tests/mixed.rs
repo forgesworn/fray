@@ -233,3 +233,87 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
         );
     }
 }
+
+#[test]
+fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
+    use std::net::UdpSocket;
+    use std::time::Instant;
+
+    let (ready, dial) = mpsc::channel();
+    let host = thread::spawn(move || {
+        probe::wan_host(
+            &probe::WanHostConfig {
+                port: 0,
+                clients: 1,
+                transfer_clients: 0,
+                pace_kib: None,
+                bulk_rate: None,
+                adaptive_bulk: false,
+                seconds: 5.0,
+                clock_group: None,
+            },
+            |port, token| ready.send((port, token.to_owned())).unwrap(),
+        )
+        .unwrap()
+    });
+    let (port, token) = dial.recv_timeout(Duration::from_secs(10)).unwrap();
+    let socket = || {
+        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+        udp.set_nonblocking(true).unwrap();
+        udp
+    };
+    let front = socket();
+    let dial = probe::Dial {
+        addr: front.local_addr().unwrap(),
+        token,
+    };
+    let client = thread::spawn(move || probe::wan_probe(&dial, 5.0, None, None).unwrap());
+
+    // Keep the address seen by the client stable. To the host this is a
+    // NAT rebinding. The proxy never sees plaintext or starts a second join.
+    let old = socket();
+    let new = socket();
+    assert_ne!(old.local_addr().unwrap(), new.local_addr().unwrap());
+    for upstream in [&old, &new] {
+        upstream
+            .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
+            .unwrap();
+    }
+    let mut peer = None;
+    let mut packet = [0u8; 65536];
+    let started = Instant::now();
+    let mut replies = [0usize; 2];
+    while !client.is_finished() && started.elapsed() < Duration::from_secs(15) {
+        let elapsed_ms = started.elapsed().as_millis();
+        let blackout = (2600..2850).contains(&elapsed_ms);
+        let path = usize::from(elapsed_ms >= 2850);
+        let upstream = [&old, &new][path];
+        while let Ok((n, from)) = front.recv_from(&mut packet) {
+            if *peer.get_or_insert(from) == from && !blackout {
+                upstream.send(&packet[..n]).unwrap();
+            }
+        }
+        while let Ok(n) = upstream.recv(&mut packet) {
+            if !blackout {
+                replies[path] += 1;
+                front.send_to(&packet[..n], peer.unwrap()).unwrap();
+            }
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    let client = client.join().unwrap();
+    let host = host.join().unwrap();
+    assert!(replies.iter().all(|count| *count > 0));
+    assert_eq!(host.joined_seats, 1);
+    let seat = &host.seats[0];
+    assert_eq!(seat.client_id, client.client_id);
+    assert!(!seat.left_during_window && !client.disconnected);
+    assert!(seat.input_continuity.longest_gap_us >= 200_000);
+    assert!(seat.input_continuity.gaps_over_100ms > 0);
+    assert!(seat.input_continuity.trailing_gap_us < 1_000_000);
+    assert!(client.freshness.unwrap().age_upper.longest_gap_us >= 200_000);
+    assert!(client
+        .snapshot_arrivals
+        .iter()
+        .any(|a| a.host_tick_us > 4_000_000));
+}

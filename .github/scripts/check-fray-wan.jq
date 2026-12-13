@@ -55,6 +55,22 @@ def paired_delta($control; $bulk; $control_age; $bulk_age):
     end
   end;
 
+# Legacy reports have no host arrival gaps. They can reproduce a snapshot
+# verdict but cannot establish that player input stayed responsive.
+def input_gaps($duration):
+  if (has("input_continuity") | not) then null
+  else .input_continuity |
+    if type != "object" or
+       any(.longest_gap_us, .gaps_over_100ms, .trailing_gap_us;
+           type != "number" or . < 0 or . != floor) or
+       .longest_gap_us == 0 or .longest_gap_us > $duration or
+       .trailing_gap_us > .longest_gap_us or
+       (.longest_gap_us > 100000) != (.gaps_over_100ms > 0) or
+       .gaps_over_100ms * 100001 > $duration
+    then error("invalid input continuity measurements")
+    else . end
+  end;
+
 def arm($host; $clients; $family; $loaded):
   ($host.offered_updates_per_seat) as $offered |
   (if $loaded then 4 else 0 end) as $recipients |
@@ -108,6 +124,7 @@ def arm($host; $clients; $family; $loaded):
           lower_us: $fresh.age_lower.p99_age_us,
           upper_us: $fresh.age_upper.p99_age_us,
           gap_us: $fresh.age_upper.longest_gap_us,
+          arrivals: ($seat | input_gaps(($host.seconds * 1000000 | floor))),
           path: ($client.path // "unrecorded"),
           snapshots: $client.snapshots_received_in_window,
           inputs: $seat.inputs_received,
@@ -122,9 +139,14 @@ def arm($host; $clients; $family; $loaded):
     {worst_p99_age_us: {lower: (map(.lower_us) | max), upper: (map(.upper_us) | max)},
      minimum_snapshots_received: (map(.snapshots) | min), minimum_inputs_received: (map(.inputs) | min),
      longest_gap_us: (map(.gap_us) | max),
+     input_seats_measured: (map(select(.arrivals != null)) | length),
+     longest_input_gap_us: (map(.arrivals.longest_gap_us) | max),
+     seats_over_100ms_input_gap: (map(select(.arrivals.longest_gap_us > 100000)) | length),
+     seats_ending_in_input_gap: (map(select(.arrivals.trailing_gap_us > 100000)) | length),
      seats_over_100ms_gap: (map(select(.gap_us > 100000)) | length),
      paths: (group_by(.path) | map({path: .[0].path, seats: length,
              longest_gap_us: (map(.gap_us) | max),
+             longest_input_gap_us: (map(.arrivals.longest_gap_us) | max),
              worst_p99_age_us: {lower: (map(.lower_us) | max), upper: (map(.upper_us) | max)}})),
      paired_ages: map(.paired_age),
      last_transfer_us: (map(.completion | select(. != null)) |
@@ -150,11 +172,16 @@ else
   {family: $family, offered_updates_per_seat: $control.offered_updates_per_seat,
    control: ($baseline | del(.paired_ages)), bulk: ($treatment | del(.paired_ages)),
    p99_increase_us: $bounds, paired_clock_p99_increase_us: $paired,
+   input_continuity: (if any($baseline, $treatment; .input_seats_measured != 16)
+                      then "unrecorded"
+                      elif any($baseline, $treatment; .longest_input_gap_us > 100000)
+                      then "gap-over-100ms" else "pass" end),
    continuity: (if [$baseline.longest_gap_us, $treatment.longest_gap_us] | max > 100000
                 then "gap-over-100ms" else "pass" end),
    freshness: (if $bounds.upper <= 16667 then "pass" elif $bounds.lower > 16667 then "fail" else "inconclusive" end)} |
   if .freshness != "pass" then halt_error(1)
   elif $ARGS.named.require_continuity == true and .continuity != "pass" then halt_error(2)
+  elif $ARGS.named.require_input_continuity == true and .input_continuity != "pass" then halt_error(2)
   else . end
   end
 end
