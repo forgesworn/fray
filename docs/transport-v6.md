@@ -51,13 +51,23 @@ In current Fray, a host can set `NetConfig::advertise_relay` to one public UDP
 ingress on a node the operator controls. The node routes that port to the
 host's fixed `quic_port` through a private tunnel that the host opens
 outbound. Both players can be behind restrictive NATs. The joiner still enters
-the room code and needs outbound UDP to the node.
+the room code and needs outbound UDP to the node. Set
+`additional_relay_ingresses` on the same config to offer more regions.
+Each ingress must reach the same authority. Unique direct and relay entries
+together have a limit of eight. The same rules apply to a shared listener.
 
 The ingress is a `relay` candidate in the encrypted answer. The joiner tries
 direct candidates on their usual schedule. It dials the relay 600 ms after the
 last direct candidate starts, or sooner if all direct attempts fail. With
-only a relay candidate, it dials immediately. The first verified welcome wins
-and Fray reports `PathKind::Relayed` when the relay wins. A failed relay dial
+only relay candidates, it dials immediately. All configured ingresses
+race together once fallback starts. Each contacted operator sees the
+joiner's address even when another route wins. A verified direct welcome
+wins immediately. With multiple ingresses, the joiner allows up to 40 ms
+from the first verified relay welcome for alternatives. It compares QUIC
+RTT, change in the RTT estimate since handshake, packet loss fraction and
+then advertisement order. These brief samples cannot predict sustained
+gameplay jitter. Losing connections close before the joiner identifies
+itself. Fray reports `PathKind::Relayed` when the relay wins. A failed relay dial
 leaves any outstanding direct dials running. The normal eight-second
 connection-race limit and the existing admission and host checks apply.
 

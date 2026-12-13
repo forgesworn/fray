@@ -41,7 +41,8 @@ HOST OPTIONS
   --quic-port PORT   Use a fixed UDP game port.
   --relay-ingress IP:PORT
                      With --code or --public-relay: advertise this operator-run UDP
-                     fallback. Its tunnel must already route to --quic-port.
+                     fallback. Repeat for multiple regions. Each tunnel must
+                     already route to --quic-port.
   --max-players N    Seats (2 to 8, default 4); the host's own seat counts unless --dedicated
   --dedicated        The host has no player of its own (all seats are for remote players)
   --until-empty      Stop once a player has joined and then everyone has left
@@ -68,7 +69,7 @@ struct Options {
     stun: Option<String>,
     public_discovery: Option<String>,
     quic_port: Option<u16>,
-    relay_ingress: Option<SocketAddr>,
+    relay_ingress: Vec<SocketAddr>,
     max_players: Option<u8>,
     dedicated: bool,
     until_empty: bool,
@@ -95,7 +96,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--stun" => o.stun = Some(value("HOST:PORT")?),
             "--public-relay" => o.public_discovery = Some(value("a relay WebSocket URL")?),
             "--quic-port" => o.quic_port = Some(number(&flag, &value("a port")?)?),
-            "--relay-ingress" => o.relay_ingress = Some(number(&flag, &value("IP:PORT")?)?),
+            "--relay-ingress" => o.relay_ingress.push(number(&flag, &value("IP:PORT")?)?),
             "--max-players" => o.max_players = Some(number(&flag, &value("a number")?)?),
             "--dedicated" => o.dedicated = true,
             "--until-empty" => o.until_empty = true,
@@ -122,7 +123,7 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     {
         return Err("--public-relay chooses discovery without a code or direct address".into());
     }
-    if o.relay_ingress.is_some()
+    if !o.relay_ingress.is_empty()
         && (o.quic_port.unwrap_or(0) == 0 || (!o.public_relays && o.public_discovery.is_none()))
     {
         return Err("--relay-ingress requires a fixed --quic-port and online hosting".into());
@@ -155,7 +156,7 @@ fn main() -> ExitCode {
         eprintln!("--state-trace requires host");
         return ExitCode::from(2);
     }
-    if (options.quic_port.is_some() || options.relay_ingress.is_some())
+    if (options.quic_port.is_some() || !options.relay_ingress.is_empty())
         && command.as_deref() != Some("host")
     {
         eprintln!("--quic-port and --relay-ingress require host");
@@ -238,7 +239,10 @@ fn run_host(o: &Options) -> Result<(), String> {
     let (mut config, identity) = setup(o)?;
     config.host_has_player = !o.dedicated;
     config.quic_port = o.quic_port.unwrap_or(0);
-    config.advertise_relay = o.relay_ingress;
+    if let Some((&first, rest)) = o.relay_ingress.split_first() {
+        config.advertise_relay = Some(first);
+        config.additional_relay_ingresses = rest.to_vec();
+    }
     let name = o.name.clone().unwrap_or_else(|| "player".into());
     let room = RoomInfo {
         name: name.clone(),

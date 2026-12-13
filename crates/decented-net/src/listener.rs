@@ -48,6 +48,8 @@ pub struct ListenerConfig {
     pub advertise: Vec<SocketAddr>,
     /// See [`NetConfig::advertise_relay`] (checked at bind).
     pub advertise_relay: Option<SocketAddr>,
+    /// See [`NetConfig::additional_relay_ingresses`] (checked at bind).
+    pub additional_relay_ingresses: Vec<SocketAddr>,
     /// See [`NetConfig::advertise_only`]. Every room on the listener then
     /// sends no LAN beacon and no hole punches.
     pub advertise_only: bool,
@@ -82,6 +84,7 @@ impl ListenerConfig {
             vpn_active: false,
             advertise: Vec::new(),
             advertise_relay: None,
+            additional_relay_ingresses: Vec::new(),
             advertise_only: false,
             idle_timeout: quic::IDLE_TIMEOUT,
             keep_alive: quic::KEEP_ALIVE,
@@ -102,6 +105,7 @@ impl ListenerConfig {
             vpn_active: cfg.vpn_active,
             advertise: cfg.advertise.clone(),
             advertise_relay: cfg.advertise_relay,
+            additional_relay_ingresses: cfg.additional_relay_ingresses.clone(),
             advertise_only: cfg.advertise_only,
             idle_timeout: cfg.idle_timeout,
             keep_alive: cfg.keep_alive,
@@ -119,6 +123,8 @@ impl ListenerConfig {
         cfg.vpn_active = self.vpn_active;
         cfg.advertise = self.advertise.clone();
         cfg.advertise_relay = self.advertise_relay;
+        cfg.additional_relay_ingresses
+            .clone_from(&self.additional_relay_ingresses);
         cfg.advertise_only = self.advertise_only;
         cfg.idle_timeout = self.idle_timeout;
         cfg.keep_alive = self.keep_alive;
@@ -412,6 +418,7 @@ impl Listener {
         let advertised = crate::checked_advertise(
             &cfg.advertise,
             cfg.advertise_relay,
+            &cfg.additional_relay_ingresses,
             cfg.advertise_only,
             cfg.lan_socket_hook.is_some(),
             cfg.quic_port,
