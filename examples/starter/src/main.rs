@@ -51,6 +51,8 @@ HOST OPTIONS
 JOIN OPTIONS
   --addr HOST:PORT   Join a host directly, with --token (skips LAN discovery)
   --token HEX        The LAN token the host printed
+  --keep-plan FILE   Choose a saved Keep from a trusted local match plan.
+                     Requires --data-dir, --code and --code-relay.
   --room-code CODE   With --code: the room code the host printed
   --find-seconds N   How long to look for a LAN or public room (default 10)
   --report-json      Write one match report to stdout and progress to stderr.
@@ -77,6 +79,7 @@ struct Options {
     addr: Option<String>,
     token: Option<String>,
     room_code: Option<String>,
+    keep_plan: Option<PathBuf>,
     find_seconds: Option<u64>,
     report_json: bool,
 }
@@ -103,11 +106,26 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
             "--state-trace" => o.state_trace = Some(value("a trace file path")?.into()),
             "--addr" => o.addr = Some(value("HOST:PORT")?),
             "--token" => o.token = Some(value("the token")?),
+            "--keep-plan" => o.keep_plan = Some(value("a trusted local match plan")?.into()),
             "--room-code" => o.room_code = Some(value("the code")?),
             "--find-seconds" => o.find_seconds = Some(number(&flag, &value("a number")?)?),
             "--report-json" => o.report_json = true,
             other => return Err(format!("unknown option {other}")),
         }
+    }
+    if o.keep_plan.is_some()
+        && (o.data_dir.is_none()
+            || !o.public_relays
+            || o.code_relay.is_none()
+            || o.room_code.is_some()
+            || o.addr.is_some()
+            || o.token.is_some()
+            || o.public_discovery.is_some())
+    {
+        return Err(
+            "--keep-plan requires --data-dir, --code and --code-relay without another join method"
+                .into(),
+        );
     }
     if let Some(relay) = &o.code_relay {
         if !o.public_relays || o.addr.is_some() {
@@ -145,6 +163,10 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
+    if options.keep_plan.is_some() && command.as_deref() != Some("join") {
+        eprintln!("--keep-plan requires join");
+        return ExitCode::from(2);
+    }
     if options.report_json
         && (command.as_deref() != Some("join") || options.seconds.unwrap_or(0) == 0)
     {
@@ -373,6 +395,25 @@ fn announce(session: &HostSession, code: &str) {
     );
 }
 
+fn choose_invite(
+    plan: &[u8],
+    identity: &Identity,
+    now: u64,
+    keeps: &[fray_keep::Keep],
+) -> Result<fray_keep::Invite, String> {
+    let host = fray_keep::selection::select_host(plan, identity.pubkey().to_bytes(), now)
+        .ok_or("No eligible Keep in the local match plan")?;
+    let (_, secret) = keeps
+        .iter()
+        .filter_map(fray_keep::Keep::keys)
+        .find(|(key, _)| *key == host)
+        .ok_or("No saved pass for the chosen Keep")?;
+    Ok(fray_keep::Invite {
+        host_key: host,
+        secret,
+    })
+}
+
 fn start_join(
     o: &Options,
     config: &NetConfig,
@@ -393,6 +434,27 @@ fn start_join(
             std::thread::sleep(Duration::from_millis(50));
         }
         return Err("No compatible public room found on the relay.".into());
+    }
+    if let Some(plan) = &o.keep_plan {
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        std::fs::File::open(plan)
+            .and_then(|file| file.take(256 * 1024 + 1).read_to_end(&mut bytes))
+            .map_err(|_| "Cannot read the local match plan")?;
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "Cannot check match plan expiry")?
+            .as_secs();
+        let keeps = fray_keep::Keeps::load(config.data_dir.join("keeps.json"))
+            .map_err(|_| "Cannot read saved Keeps")?;
+        let invite = choose_invite(&bytes, identity, now, keeps.list())?;
+        report.join_started = Some(Instant::now());
+        return Ok(fray_net::join_invite(
+            config,
+            identity,
+            &invite.secret,
+            invite.host_key,
+        ));
     }
     if o.public_relays {
         let code = o
@@ -440,7 +502,9 @@ fn run_join(o: &Options) -> Result<(), String> {
     let mut report = MatchReport::default();
     let result = play(o, &mut report);
     if o.report_json {
-        let method = if o.public_discovery.is_some() {
+        let method = if o.keep_plan.is_some() {
+            "keep"
+        } else if o.public_discovery.is_some() {
             "public_discovery"
         } else if o.public_relays {
             "room_code"
@@ -591,6 +655,95 @@ fn play(o: &Options, report: &mut MatchReport) -> Result<Outcome, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keep_plan_is_explicit_and_cannot_mix_with_other_join_methods() {
+        let args = [
+            "--keep-plan",
+            "plan.json",
+            "--code",
+            "--code-relay",
+            "wss://relay.invalid",
+            "--data-dir",
+            "player",
+        ];
+        assert!(parse(args.into_iter().map(String::from)).is_ok());
+        assert!(parse(args[..3].iter().map(|a| a.to_string())).is_err());
+        for method in ["--room-code", "--public-relay", "--addr", "--token"] {
+            assert!(parse(args.into_iter().chain([method, "unused"]).map(String::from)).is_err());
+        }
+    }
+
+    #[test]
+    fn group_choice_uses_only_the_winning_saved_pass_and_pins_the_host() {
+        use fray_net::{relay::FakeRelayHub, ClientEvent, HostEvent};
+        use serde_json::json;
+        let local = Identity::ephemeral();
+        let host = Identity::ephemeral();
+        let other = Identity::ephemeral();
+        let player = local.pubkey().to_hex();
+        let candidate = |id: &Identity, rtt: u32| {
+            json!({
+                "host_key":id.pubkey().to_hex(),"owner_consents":true,"free_seats":2,
+                "paths":[{"player":player,"trusted":true,"rtt_us":rtt,"jitter_us":700,"loss_ppm":30}]
+            })
+        };
+        let plan = serde_json::to_vec(&json!({"players":[player],"expires_at":100,
+            "keeps":[candidate(&other,50000),candidate(&host,40000)]}))
+        .unwrap();
+        let mut saved = vec![fray_keep::Keep::new(
+            &other.pubkey().to_bytes(),
+            &[3; 32],
+            None,
+            1,
+        )];
+        assert!(choose_invite(&plan, &local, 1, &saved).is_err());
+        saved.push(fray_keep::Keep::new(
+            &host.pubkey().to_bytes(),
+            &[4; 32],
+            None,
+            1,
+        ));
+        let invite = choose_invite(&plan, &local, 1, &saved).unwrap();
+        let hub = FakeRelayHub::new();
+        let mut cfg = NetConfig::new(std::env::temp_dir(), APP_TAG).lan_only();
+        cfg.lan_beacon = false;
+        let room = fray_net::host_with_relay(
+            &cfg,
+            &host,
+            RoomInfo {
+                name: "Group".into(),
+                max_players: 2,
+            },
+            Some(Box::new(hub.client())),
+        );
+        let deadline = Instant::now() + Duration::from_secs(12);
+        while !matches!(room.poll(), Some(HostEvent::Ready { .. })) {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        room.add_invite([4; 32]).unwrap();
+        std::thread::sleep(Duration::from_millis(300));
+        let client = fray_net::join_invite_with_relay(
+            &cfg,
+            &local,
+            &invite.secret,
+            invite.host_key,
+            Box::new(hub.client()),
+        );
+        loop {
+            assert!(Instant::now() < deadline);
+            match client.poll() {
+                Some(ClientEvent::Connected { host_pubkey, .. }) => {
+                    assert_eq!(host_pubkey, host.pubkey());
+                    break;
+                }
+                Some(ClientEvent::Failed { stage, reason }) => panic!("{stage:?} {reason:?}"),
+                _ => std::thread::sleep(Duration::from_millis(5)),
+            }
+        }
+        room.shutdown();
+    }
 
     #[test]
     fn update_deadlines_keep_their_cadence_and_recover_from_stalls() {

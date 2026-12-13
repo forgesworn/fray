@@ -420,6 +420,7 @@ dependencies = [
 name = "fray-starter"
 version = "0.1.0"
 dependencies = [
+ "fray-keep",
  "fray-net",
  "serde_json",
 ]
