@@ -1660,7 +1660,18 @@ pub(crate) async fn race_open(
         if !verified.is_empty() && (attempts.is_empty() || elapsed >= compare_until) {
             if let Some((opened, idx, _)) = verified
                 .drain(..)
-                .filter(|(o, _, _)| o.conn.close_reason().is_none())
+                .filter(|(o, idx, _)| {
+                    if let Some(reason) = o.conn.close_reason() {
+                        errors.push(AttemptError::Open(
+                            HandshakeError::Io("closed during relay comparison".into()),
+                            Some(ended_of(&reason)),
+                        ));
+                        race.on_failed(*idx);
+                        false
+                    } else {
+                        true
+                    }
+                })
                 .min_by_key(|(o, idx, initial)| {
                     let p = o.conn.stats().path;
                     relay_score(*initial, p.rtt, p.lost_packets, p.sent_packets, *idx)
@@ -1670,8 +1681,7 @@ pub(crate) async fn race_open(
                 winner = Some((opened, idx));
                 break;
             }
-            // Every verified connection closed during comparison.
-            if attempts.is_empty() {
+            if race.outcome().is_some() {
                 break;
             }
         }
