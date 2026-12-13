@@ -661,6 +661,22 @@ host uplink rate and fall to `N` kbit/s at the planned transfer start.
 One second later the downstream path drops traffic for 150 ms while upstream
 continues. The first recipient's game loop also defers bulk receipts by 250 ms.
 
+In these runs, `mixed.blackout` records the probe clock just after disabling
+and restoring the downstream path, with the shaper's loss count between
+the switches. The `clients` array follows client index order. Each entry
+pairs the last fresh snapshot polled in the measurement window before the
+interruption with the first fresh snapshot generated at or after restoration
+and polled by the end of gameplay. Missing observations are `null`. A queued
+older tick or an arrival during drain cannot demonstrate recovery.
+
+The checker reports the longest wait from restoration to that new snapshot
+across all players, the first four seats and the other twelve. In the control,
+the first four seats are the corresponding players without transfers. This
+measures when current play can resume. Check the age and gap measurements
+as well to see whether progress was sustained. The checker validates recovery
+whenever either arm includes blackout data. Pass `--argjson require_recovery true`
+to reject older reports without those observations.
+
 Add `--adaptive-bulk true` to `mixed --bulk-kib N` to run a further
 `small-adaptive` arm alongside the fixed budget and control. On `wan-host`
 the flag enables feedback for that host. Keep the clients on `--bulk-kib N`.

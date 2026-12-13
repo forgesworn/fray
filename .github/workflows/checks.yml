@@ -121,14 +121,17 @@ jobs:
         run: |
           measure_bulk() {
             report="$REPORT_DIR/bulk-$1.json"
+            recovery=false
+            if [ "$1" = ipv4-step ]; then recovery=true; fi
             shift
             target/release/fray-netlab mixed --transfer-clients 4 --bulk-kib 96 "$@" > "$report"
-            jq -e --argjson max_delta_us null -f .github/scripts/check-fray-bulk.jq "$report"
+            jq -e --argjson require_recovery "$recovery" --argjson max_delta_us null \
+              -f .github/scripts/check-fray-bulk.jq "$report"
           }
           measure_bulk ipv4-10 --host-up-kbit 10000
           measure_bulk ipv6-20 --host-up-kbit 20000 --family ipv6
           measure_bulk ipv4-step --host-up-kbit 20000 --step-down-kbit 10000 --adaptive-bulk true --seconds 16
-          jq -e --argjson adaptive true --argjson max_delta_us null \
+          jq -e --argjson adaptive true --argjson require_recovery true --argjson max_delta_us null \
             -f .github/scripts/check-fray-bulk.jq "$REPORT_DIR/bulk-ipv4-step.json"
       - name: Exercise bulk workload and WAN continuity checks
         run: bash .github/scripts/test-fray-checks.sh

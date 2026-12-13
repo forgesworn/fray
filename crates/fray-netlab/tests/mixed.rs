@@ -22,6 +22,7 @@ fn only_the_target_receives_the_ordered_transfer_while_gameplay_continues() {
         .expect("the mixed probe runs");
         assert_eq!(report.disconnected, 0);
         let mixed = report.mixed.unwrap();
+        assert!(mixed.blackout.is_none());
         assert_eq!(mixed.window_start_us, 500_000);
         assert_eq!(mixed.window_end_us, 2_000_000);
         assert!(mixed.burst_sent_at_us.is_some_and(|t| t >= 500_000));
@@ -43,6 +44,34 @@ fn only_the_target_receives_the_ordered_transfer_while_gameplay_continues() {
             assert_eq!(mixed.reliable_min_submission_gap_us, None);
             assert_eq!(mixed.reliable_submission_span_us, Some(0));
         }
+    }
+}
+
+#[test]
+fn interrupted_room_observes_new_host_ticks_at_every_seat() {
+    let cfg = ProbeConfig {
+        clients_per_room: 3,
+        seconds: 3.0,
+        loop_mode: LoopMode::Wait(4),
+        host_uplink: Some(HostUplink {
+            rate_bytes_per_s: NonZeroU64::new(2_500_000).unwrap(),
+            queue_bytes: 65536,
+        }),
+        mixed_uplink_step: NonZeroU64::new(1_250_000),
+        ..ProbeConfig::default()
+    };
+    let report = probe::run_mixed(&cfg, 0).unwrap();
+    let mixed = report.mixed.unwrap();
+    let blackout = mixed.blackout.unwrap();
+    assert!(blackout.offline_us >= mixed.window_start_us + 1_000_000);
+    assert!(blackout.restored_us >= blackout.offline_us + 150_000);
+    assert!(blackout.dropped_packets > 0);
+    assert_eq!(blackout.clients.len(), 3);
+    for client in blackout.clients {
+        assert!(client.last_before.unwrap().client_poll_us < blackout.offline_us);
+        let first = client.first_after.unwrap();
+        assert!(first.host_tick_us >= blackout.restored_us);
+        assert!(first.client_poll_us <= mixed.window_end_us);
     }
 }
 

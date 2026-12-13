@@ -35,6 +35,39 @@ for bound in null 16667; do
   done
 done
 
+check_recovery() {
+  jq -c '.step_down_bytes_per_second = 1250000 |
+    .scenarios[] |= (.host_uplink.rate_bytes_per_s = 2500000 |
+      .shaper.down.dropped_loss = 120 |
+      .mixed += {window_start_us:2500000, window_end_us:10000000,
+        blackout:{offline_us:3500000,restored_us:3650000,dropped_packets:112,
+          clients:[range(16) | {
+            last_before:{sequence:209,host_tick_us:3480000,client_poll_us:3490000},
+            first_after:{sequence:220,host_tick_us:3650000,client_poll_us:(3660000 + . * 1000)}
+          }]}}) | '"$1" <<<"$report" |
+    jq -e --argjson require_recovery true --argjson max_delta_us null -f .github/scripts/check-fray-bulk.jq
+}
+check_recovery . | jq -e 'all(.control, .budgeted; .blackout_us == 150000 and
+  .worst_recovery_us == 25000 and .worst_recipient_recovery_us == 13000 and
+  .worst_other_recovery_us == 25000)' >/dev/null
+for arm in 0 1; do
+  for invalid in 'dropped_packets=0' 'restored_us=3649999' 'offline_us=3499999' \
+      'clients[15]=null' 'clients[0].last_before=null' 'clients[0].first_after=null' \
+      'clients[4].first_after.host_tick_us=3649999' 'clients[2].first_after.sequence=209' \
+      'clients[1].first_after.client_poll_us=10000001' 'clients[3].first_after.client_poll_us=3649999' \
+      'clients[10].last_before.client_poll_us=3500000' 'clients |= .[:15]'; do
+    if result=$(check_recovery ".scenarios[$arm].mixed.blackout.$invalid" 2>&1); then
+      echo "Accepted invalid recovery measurement $invalid" >&2
+      exit 1
+    fi
+    [[ "$result" == *"blackout recovery"* ]] || { echo "$result" >&2; exit 1; }
+  done
+done
+if check_recovery 'del(.scenarios[].mixed.blackout)' 2>/dev/null; then
+  echo "Accepted missing blackout measurements" >&2
+  exit 1
+fi
+
 check_adaptive() {
   jq -c '.scenarios[1].label = "small-adaptive" |
     .scenarios[1].mixed += {adaptive_bulk:true,bulk_min_bytes_per_second:24576,

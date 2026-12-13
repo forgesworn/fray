@@ -6,11 +6,43 @@ def sent_enough:
   ($s | type == "number" and . > 0) and .down_hz == 60 and .up_hz == 60 and
   (.down.sent >= $n * $s * 60 * 0.98) and (.up.sent >= $n * $s * 60 * 0.98);
 
-def freshness:
+def uint: type == "number" and . >= 0 and floor == .;
+
+def arrival:
+  all(.sequence, .host_tick_us, .client_poll_us; uint) and
+  .host_tick_us <= .client_poll_us;
+
+def recovery($step):
+  .mixed.blackout as $b |
+  .mixed.window_start_us as $start |
+  .mixed.window_end_us as $end |
+  if all($start, $end, $step, .host_uplink.rate_bytes_per_s, .shaper.down.dropped_loss,
+         $b.offline_us, $b.restored_us, $b.dropped_packets; uint) and
+     $step > 0 and $step < .host_uplink.rate_bytes_per_s and
+     $start == ($end / 4 | floor) and $end == (.seconds * 1000000 | floor) and
+     $b.offline_us >= $start + 1000000 and $b.restored_us >= $b.offline_us + 150000 and
+     $b.dropped_packets > 0 and $b.dropped_packets <= .shaper.down.dropped_loss and
+     ($b.clients | type == "array" and length == 16) and
+     all($b.clients[];
+         (.last_before | arrival) and (.first_after | arrival) and
+         .last_before.client_poll_us >= $start and .last_before.client_poll_us < $b.offline_us and
+         .first_after.sequence > .last_before.sequence and
+         .first_after.host_tick_us >= $b.restored_us and .first_after.client_poll_us <= $end)
+  then ($b.clients | map(.first_after.client_poll_us - $b.restored_us)) as $waits |
+       {blackout_us: ($b.restored_us - $b.offline_us),
+        worst_recovery_us: ($waits | max),
+        worst_recipient_recovery_us: ($waits[:4] | max),
+        worst_other_recovery_us: ($waits[4:] | max)}
+  else error("missing or invalid blackout recovery for \(.label)")
+  end;
+
+def freshness($require_recovery; $step):
+  (if $require_recovery then recovery($step) else {} end) as $recovery |
+  .mixed |
   [.target, .other_clients[]] |
   if length == 16 and all(.[]; .fresh_updates > 0 and
      all(.p99_age_us, .longest_gap_us, .over_100ms_us; type == "number" and . >= 0))
-  then {age: (map(.p99_age_us) | max),
+  then $recovery + {age: (map(.p99_age_us) | max),
         longest_gap_us: (map(.longest_gap_us) | max),
         worst_time_over_100ms_us: (map(.over_100ms_us) | max)}
   else error("missing freshness measurements")
@@ -48,8 +80,11 @@ else
         type != "number" or . < 0 or . != floor or . < (1024000000 / $rate | floor))
   then error("the room exceeded its configured submission rate")
   else
-    ($control.mixed | freshness) as $base |
-    ($budgeted.mixed | freshness) as $bulk |
+    (($ARGS.named.require_recovery // false) or
+     any($control, $budgeted; .mixed | has("blackout"))) as $recover |
+    .step_down_bytes_per_second as $step |
+    ($control | freshness($recover; $step)) as $base |
+    ($budgeted | freshness($recover; $step)) as $bulk |
     ($bulk.age - $base.age) as $delta |
     if $max_delta_us != null and $delta > $max_delta_us
     then error("worst-player p99 age increased by \($delta) µs")

@@ -1263,16 +1263,22 @@ fn run_probe(cfg: &ProbeConfig, mixed_transfer: Option<MixedWindow>) -> Result<R
             thread::spawn(move || client_loop(c, client_timing, size, hz, skew))
         })
         .collect();
-    if let (Some(rate), Some(window)) = (cfg.mixed_uplink_step, timing.mixed) {
+    let blackout = if let (Some(rate), Some(window)) = (cfg.mixed_uplink_step, timing.mixed) {
         let start = timing.clock.0 + Duration::from_micros(window.start_us);
         thread::sleep(start.saturating_duration_since(Instant::now()));
         shaper.set_host_uplink_rate(rate);
         let offline = start + Duration::from_secs(1);
         thread::sleep(offline.saturating_duration_since(Instant::now()));
         shaper.set_downstream_offline(true);
+        let offline_us = timing.clock.now_us();
+        let drops_before = shaper.stats().down;
         thread::sleep(Duration::from_millis(150));
+        let dropped = shaper.stats().down.since(&drops_before).dropped_loss;
         shaper.set_downstream_offline(false);
-    }
+        Some((offline_us..timing.clock.now_us(), dropped))
+    } else {
+        None
+    };
     let host_outs: Vec<HostOut> = host_threads
         .into_iter()
         .map(|t| t.join().map_err(|_| "a host thread panicked".to_string()))
@@ -1315,7 +1321,7 @@ fn run_probe(cfg: &ProbeConfig, mixed_transfer: Option<MixedWindow>) -> Result<R
     }
     let mixed = timing
         .mixed
-        .map(|window| window.report(send_end_us, transfer, traces));
+        .map(|window| window.report(send_end_us, transfer, traces, blackout));
     Ok(Report {
         label: cfg.label.clone(),
         rooms: cfg.rooms,
