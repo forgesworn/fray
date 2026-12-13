@@ -383,6 +383,27 @@ must allow Fray's encrypted offer and answer events (kinds `20910` and `20911`).
 The host prints its connected relay count while the room runs. The count
 measures WebSocket connections. A successful join confirms the event exchange.
 
+For several signalling relays, repeat `--code-relay` on both peers in
+priority order. Fray can connect to all listed relays. Specifying any
+disables fallback to the built-in list. Each operator may observe the
+lookup. Public listings still use the one chosen `--public-relay`.
+
+Choose address discovery separately. Repeat `--stun` to replace the default
+servers. Fray can ask every selected server and uses the first usable reply
+per address family. Use `--no-stun` to avoid those queries altogether. On
+the host, `--no-upnp` skips automatic port mapping and `--no-lan-beacon`
+suppresses LAN announcements. These controls can reduce reachability.
+They leave candidate exchange and direct connections enabled. They cannot
+hide a home address or provide a tunnel.
+
+For example, to use only the selected signalling services and no STUN,
+with a host that skips router mapping and LAN announcements, run
+
+```sh
+fray-starter host --code --code-relay "$PRIMARY" --code-relay "$BACKUP" --no-stun --no-upnp --no-lan-beacon
+fray-starter join --code --code-relay "$PRIMARY" --code-relay "$BACKUP" --no-stun --room-code "$CODE"
+```
+
 **Third-party relays see the lookup.** Per [the security notes](../crates/decented-net/SECURITY.md), a Nostr relay operator can see the room tag, the signer keys, timestamps, message sizes and the IP address of every client connected to it. The offer and answer are encrypted, but the offer is encrypted under a key derived from the code, and a determined observer can recover a day's codes within that day (see [room codes](../crates/decented-net/SECURITY.md#room-codes-protocol-v5)). That reveals the joiner's candidate addresses. After the lookup, game traffic uses QUIC. The host may also ask STUN servers for its public address and try a router port mapping (UPnP), which `lan_only()` avoids. A set `vpn_active` skips the port mapping but not STUN.
 
 For a room hosted behind NAT, you can route a public UDP ingress on your own
