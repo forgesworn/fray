@@ -79,7 +79,9 @@ def arm($host; $clients; $family; $loaded):
     INDEX($clients[]; .client_id) as $by_id |
     [$host.seats[] | . as $seat | $by_id[$seat.client_id] as $client |
       (if $seat.transfer_recipient then 128 else 0 end) as $chunks |
-      if $seat.left_during_window != false or $client.disconnected != false or
+      if ($client | has("path")) and (["Lan", "Direct", "Relayed"] | index($client.path)) == null
+      then error("unexpected gameplay path")
+      elif $seat.left_during_window != false or $client.disconnected != false or
          $client.seconds != $host.seconds or $client.bulk_bytes_per_second != $host.bulk_bytes_per_second or
          any($seat, $client; .link.udp_address_family != $family)
       then error("changed workload, disconnected seat or unexpected UDP family for \($seat.client_id)")
@@ -94,7 +96,9 @@ def arm($host; $clients; $family; $loaded):
       then error("incomplete, out-of-order or misdirected transfer for \($seat.client_id)")
       else
         $client.freshness as $fresh |
-        if any($fresh.age_lower, $fresh.age_upper; (.p99_age_us | type) != "number" or .fresh_updates <= 0) or
+        if ($fresh.age_upper.longest_gap_us | type != "number" or . < 0) or
+           $fresh.age_upper.longest_gap_us != $fresh.age_lower.longest_gap_us or
+           any($fresh.age_lower, $fresh.age_upper; (.p99_age_us | type) != "number" or .fresh_updates <= 0) or
            $fresh.age_lower.p99_age_us > $fresh.age_upper.p99_age_us or
            ($fresh.clock_offset.lower_us | type) != "number" or ($fresh.clock_offset.upper_us | type) != "number" or
            $fresh.clock_offset.lower_us > $fresh.clock_offset.upper_us
@@ -102,6 +106,8 @@ def arm($host; $clients; $family; $loaded):
         else {
           lower_us: $fresh.age_lower.p99_age_us,
           upper_us: $fresh.age_upper.p99_age_us,
+          gap_us: $fresh.age_upper.longest_gap_us,
+          path: ($client.path // "unrecorded"),
           snapshots: $client.snapshots_received_in_window,
           inputs: $seat.inputs_received,
           paired_age: anchored_age($host; $client),
@@ -114,6 +120,11 @@ def arm($host; $clients; $family; $loaded):
       end] |
     {worst_p99_age_us: {lower: (map(.lower_us) | max), upper: (map(.upper_us) | max)},
      minimum_snapshots_received: (map(.snapshots) | min), minimum_inputs_received: (map(.inputs) | min),
+     longest_gap_us: (map(.gap_us) | max),
+     seats_over_100ms_gap: (map(select(.gap_us > 100000)) | length),
+     paths: (group_by(.path) | map({path: .[0].path, seats: length,
+             longest_gap_us: (map(.gap_us) | max),
+             worst_p99_age_us: {lower: (map(.lower_us) | max), upper: (map(.upper_us) | max)}})),
      paired_ages: map(.paired_age),
      last_transfer_us: (map(.completion | select(. != null)) |
        if length == 0 then null else {lower: (map(.lower_us) | max), upper: (map(.upper_us) | max)} end)}
@@ -126,6 +137,8 @@ then error("set the UDP family and use the same measurement duration in both arm
 else
   arm($control; $control_clients; $family; false) as $baseline |
   arm($bulk; $bulk_clients; $family; true) as $treatment |
+  if ($baseline.paths | map([.path, .seats])) != ($treatment.paths | map([.path, .seats]))
+  then error("gameplay route mix changed between arms") else . end |
   paired_delta($control; $bulk; $baseline.paired_ages; $treatment.paired_ages) as $paired |
   {lower: ($treatment.worst_p99_age_us.lower - $baseline.worst_p99_age_us.upper),
    upper: ($treatment.worst_p99_age_us.upper - $baseline.worst_p99_age_us.lower)} as $absolute |
@@ -136,7 +149,11 @@ else
   {family: $family, offered_updates_per_seat: $control.offered_updates_per_seat,
    control: ($baseline | del(.paired_ages)), bulk: ($treatment | del(.paired_ages)),
    p99_increase_us: $bounds, paired_clock_p99_increase_us: $paired,
+   continuity: (if [$baseline.longest_gap_us, $treatment.longest_gap_us] | max > 100000
+                then "gap-over-100ms" else "pass" end),
    freshness: (if $bounds.upper <= 16667 then "pass" elif $bounds.lower > 16667 then "fail" else "inconclusive" end)} |
-  if .freshness == "pass" then . else halt_error(1) end
+  if .freshness != "pass" then halt_error(1)
+  elif $ARGS.named.require_continuity == true and .continuity != "pass" then halt_error(2)
+  else . end
   end
 end
