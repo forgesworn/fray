@@ -1964,6 +1964,7 @@ mod review_v2 {
         Foreign,
         /// Signed by `identity` but claiming `PublicKey` in `host_pubkey`.
         Claim(nostr::PublicKey),
+        CloseWhenVerified(Arc<tokio::sync::Notify>),
     }
 
     /// What a scripted host saw.
@@ -2036,6 +2037,11 @@ mod review_v2 {
                     }
                     let json = serde_json::to_vec(&w).unwrap();
                     let _ = send.write_all(&quic::encode_frame(&json).unwrap()).await;
+                    if let Mode::CloseWhenVerified(signal) = &mode {
+                        signal.notified().await;
+                        conn.close(9u32.into(), b"refused");
+                        return;
+                    }
                     // Whatever comes next, up to the connection's end.
                     let rest = async {
                         if let Ok(Some(f)) =
@@ -2387,6 +2393,98 @@ mod review_v2 {
         assert!(matches!(ev, ClientEvent::Connected { .. }), "{ev:?}");
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(seen.identities.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn closed_verified_relay_then_failed_dial_ends_without_waiting_for_deadline() {
+        let host = nostr::Keys::generate();
+        let relay = nostr::Keys::generate().public_key();
+        let signal = Arc::new(tokio::sync::Notify::new());
+        let (a, first) = welcomer(
+            host.clone(),
+            relay,
+            Mode::CloseWhenVerified(signal.clone()),
+            Duration::ZERO,
+        );
+        let (b, second) = welcomer(host, relay, Mode::Foreign, Duration::from_millis(250));
+        crate::runtime().block_on(async move {
+            let ep = quic::client_endpoint(loopback_fixture_socket(), TAG, quic::Liveness::DEFAULT)
+                .unwrap();
+            let check: quic::HostCheck = Arc::new(move |_| {
+                signal.notify_one();
+                Ok(())
+            });
+            let result = tokio::time::timeout(
+                Duration::from_secs(5),
+                quic::race_open(
+                    &ep,
+                    &[a, b],
+                    &[PathKind::Relayed; 2],
+                    None,
+                    &[[1; 32]],
+                    &check,
+                ),
+            )
+            .await
+            .expect("waited for the overall deadline");
+            let failure = result.err().expect("neither relay is usable");
+            assert_eq!(failure.errors.len(), 2);
+            assert!(failure.errors.iter().any(|e| matches!(
+                e,
+                quic::AttemptError::Open(_, Some(quic::Ended::Remote(9, _)))
+            )));
+            assert_eq!(first.identities.load(Ordering::Relaxed), 0);
+            assert_eq!(second.identities.load(Ordering::Relaxed), 0);
+        });
+    }
+
+    #[test]
+    fn parallel_relay_welcomes_disclose_identity_only_on_one_verified_path() {
+        let host = nostr::Keys::generate();
+        let relay = nostr::Keys::generate().public_key();
+        let (bad, rejected) = welcomer(nostr::Keys::generate(), relay, Mode::Own, Duration::ZERO);
+        let (a, first) = welcomer(host.clone(), relay, Mode::Own, Duration::from_millis(60));
+        let (b, second) = welcomer(host.clone(), relay, Mode::Own, Duration::from_millis(60));
+        crate::runtime().block_on(async move {
+            let ep = quic::client_endpoint(loopback_fixture_socket(), TAG, quic::Liveness::DEFAULT)
+                .unwrap();
+            let pin: quic::HostCheck = Arc::new(move |proof| {
+                if proof.pubkey == host.public_key() {
+                    Ok(())
+                } else {
+                    Err("wrong host".into())
+                }
+            });
+            let (mut opened, idx) = quic::race_open(
+                &ep,
+                &[bad, a, b],
+                &[PathKind::Relayed; 3],
+                None,
+                &[[1; 32]],
+                &pin,
+            )
+            .await
+            .unwrap();
+            assert!(idx == 1 || idx == 2);
+            quic::client_identify(
+                &mut opened,
+                &nostr::Keys::generate(),
+                Some(MARKER),
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+            assert_eq!(rejected.identities.load(Ordering::Relaxed), 0);
+            assert_eq!(
+                first.identities.load(Ordering::Relaxed),
+                usize::from(idx == 1)
+            );
+            assert_eq!(
+                second.identities.load(Ordering::Relaxed),
+                usize::from(idx == 2)
+            );
+        });
     }
 
     #[test]
@@ -4552,4 +4650,37 @@ fn explicit_beacon_suppression_keeps_direct_connections_working_for_standalone_a
             l.shutdown();
         }
     }
+}
+
+#[test]
+fn several_ingresses_share_the_candidate_limit_and_privacy_rules() {
+    let mut c = cfg();
+    c.quic_port = 40100;
+    c.advertise_only = true;
+    c.advertise_relay = Some("8.8.8.8:45000".parse().unwrap());
+    c.additional_relay_ingresses = vec!["1.1.1.1:45000".parse().unwrap()];
+    let addresses = c.advertised().unwrap();
+    assert_eq!(addresses.len(), 2);
+    assert!(addresses.iter().all(|a| a.kind == "relay"));
+    assert!(crate::nat::candidates::punch_targets(&addresses).is_empty());
+    assert_eq!(
+        ListenerConfig::from_net(&c).additional_relay_ingresses,
+        c.additional_relay_ingresses
+    );
+    assert!(c.clone().lan_only().advertised().is_err());
+    for bad in [
+        "[::ffff:8.8.8.8]:45000",
+        "127.0.0.1:45000",
+        "10.1.1.1:45000",
+        "1.1.1.1:53",
+    ] {
+        c.additional_relay_ingresses = vec![bad.parse().unwrap()];
+        assert!(c.advertised().is_err());
+    }
+    c.additional_relay_ingresses = (45001..=45008).map(|p| ([1, 1, 1, 1], p).into()).collect();
+    assert!(c.advertised().is_err());
+    c.additional_relay_ingresses.pop();
+    assert_eq!(c.advertised().unwrap().len(), 8);
+    c.quic_port = 0;
+    assert!(c.advertised().is_err());
 }

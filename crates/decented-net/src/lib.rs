@@ -305,6 +305,10 @@ pub struct NetConfig {
     /// Offered in online answers after direct candidates. No relay is selected
     /// by default. Requires a socket without a LAN hook.
     pub advertise_relay: Option<SocketAddr>,
+    /// Additional operator-run UDP ingresses to the same fixed game port.
+    /// These have the same validation as [`Self::advertise_relay`]. The joiner
+    /// can contact every configured ingress when falling back.
+    pub additional_relay_ingresses: Vec<SocketAddr>,
     /// Announce only the explicitly configured addresses: the host skips its own LAN,
     /// STUN, UPnP and IPv6 gathering, starts no router mapping, and sends no
     /// LAN beacon. Fails the host at start if neither advertised address
@@ -409,6 +413,7 @@ impl NetConfig {
             app_binding_label: None,
             advertise: Vec::new(),
             advertise_relay: None,
+            additional_relay_ingresses: Vec::new(),
             advertise_only: false,
             max_reliable_len: MAX_RELIABLE_LEN,
             host_inbound: QueueBound {
@@ -531,6 +536,7 @@ impl NetConfig {
         checked_advertise(
             &self.advertise,
             self.advertise_relay,
+            &self.additional_relay_ingresses,
             self.advertise_only,
             self.lan_socket_hook.is_some(),
             self.quic_port,
@@ -543,6 +549,7 @@ impl NetConfig {
         self.relay_fallback = false;
         self.stun.clear();
         self.advertise_relay = None;
+        self.additional_relay_ingresses.clear();
         self
     }
 }
@@ -552,15 +559,20 @@ impl NetConfig {
 pub(crate) fn checked_advertise(
     advertise: &[SocketAddr],
     advertise_relay: Option<SocketAddr>,
+    additional: &[SocketAddr],
     advertise_only: bool,
     hooked: bool,
     quic_port: u16,
 ) -> Result<Vec<rendezvous::Candidate>, String> {
-    if advertise_only && advertise.is_empty() && advertise_relay.is_none() {
+    if advertise_only && advertise.is_empty() && advertise_relay.is_none() && additional.is_empty()
+    {
         return Err("advertise_only is set but advertise is empty".into());
     }
     let mut list = nat::candidates::advertised_candidates(advertise)?;
-    if let Some(addr) = advertise_relay {
+    for addr in advertise_relay
+        .into_iter()
+        .chain(additional.iter().copied())
+    {
         use nat::candidates::{dialable, MAX_CANDIDATE_ADDRS, RELAY_KIND};
         let relay = rendezvous::Candidate {
             kind: RELAY_KIND.into(),
@@ -570,7 +582,7 @@ pub(crate) fn checked_advertise(
             return Err("advertise_relay needs a public unicast address and port >= 1024".into());
         }
         if list.iter().any(|c| c.addr == relay.addr) {
-            return Err("advertise_relay repeats a direct advertised address".into());
+            return Err("advertise_relay repeats an advertised address".into());
         }
         if list.len() == MAX_CANDIDATE_ADDRS {
             return Err(format!(

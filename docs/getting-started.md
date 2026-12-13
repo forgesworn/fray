@@ -397,7 +397,10 @@ measures WebSocket connections. A successful join confirms the event exchange.
 For a room hosted behind NAT, you can route a public UDP ingress on your own
 node back to the host's fixed port over a private tunnel. Add
 `--quic-port "$HOST_PORT" --relay-ingress "$INGRESS"` to the starter host
-command and use the same room-code join command. The match report's
+command and use the same room-code join command. Repeat `--relay-ingress`
+to offer several regions behind the same host. Fallback contacts all offered
+ingresses in parallel, exposing the joining IP address to each operator.
+The match report's
 `link.route` records `Relayed` when this path wins. To choose your own address
 observer, pass `--stun "$STUN_HOST_PORT"` on both peers.
 [Operator-run UDP fallback](transport-v6.md#operator-run-udp-fallback)

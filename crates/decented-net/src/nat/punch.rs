@@ -22,11 +22,11 @@
 //!
 //! **The race.** There is no way to know in advance which candidate will work,
 //! so all of them are dialled, staggered 150 ms apart in priority order, and
-//! the first to produce a verified welcome wins. A configured relay starts
-//! after a short direct-path grace period. [`ConnectRace`] is that
+//! direct welcomes can win immediately. Configured ingresses start together
+//! after a short direct-path grace period. The caller compares verified
+//! relay welcomes before committing to one connection. [`ConnectRace`] is that
 //! decision as a pure state machine — no sockets, no clock of its own — so
-//! "first success wins, everything else is aborted, and there is never a second
-//! winner" is provable in a unit test rather than hoped for at a playtest.
+//! a single winner and cancellation of the other dials can be tested.
 
 use std::net::{SocketAddr, UdpSocket};
 use std::time::Duration;
@@ -158,19 +158,15 @@ impl ConnectRace {
             return Vec::new();
         }
         let mut due = (elapsed.as_millis() / CONNECT_STAGGER.as_millis()) as usize + 1;
-        if self.direct > 0 && self.direct < self.n {
-            let first_relay_at = CONNECT_STAGGER * (self.direct - 1) as u32 + RELAY_GRACE;
-            if elapsed < first_relay_at {
-                due = due.min(self.direct);
-                if self.failed >= self.direct {
-                    due = self.direct + 1;
-                }
+        // Start the fallback group together. A per-ingress stagger would
+        // give the first region an artificial head start of a full RTT.
+        if self.direct < self.n {
+            let fallback_at = CONNECT_STAGGER * self.direct.saturating_sub(1) as u32 + RELAY_GRACE;
+            due = if self.failed >= self.direct || elapsed >= fallback_at {
+                self.n
             } else {
-                due = self.direct
-                    + ((elapsed - first_relay_at).as_millis() / CONNECT_STAGGER.as_millis())
-                        as usize
-                    + 1;
-            }
+                due.min(self.direct)
+            };
         }
         let due = due.min(self.n);
         let mut start = Vec::new();
@@ -245,6 +241,21 @@ mod tests {
 
         let mut relay_only = ConnectRace::with_fallback(1, 0);
         assert_eq!(relay_only.advance(Duration::ZERO), [0]);
+    }
+
+    #[test]
+    fn fallback_ingresses_have_the_same_start_time() {
+        let mut race = ConnectRace::with_fallback(4, 2);
+        assert_eq!(race.advance(Duration::ZERO), [0]);
+        assert_eq!(race.advance(CONNECT_STAGGER), [1]);
+        assert_eq!(race.advance(CONNECT_STAGGER + RELAY_GRACE), [2, 3]);
+        assert_eq!(race.on_connected(3), [0, 1, 2]);
+        let mut early = ConnectRace::with_fallback(3, 1);
+        assert_eq!(early.advance(Duration::ZERO), [0]);
+        early.on_failed(0);
+        assert_eq!(early.advance(Duration::ZERO), [1, 2]);
+        let mut only = ConnectRace::with_fallback(3, 0);
+        assert_eq!(only.advance(Duration::ZERO), [0, 1, 2]);
     }
 
     /// The inverse of [`punch_datagram`], for the tests only.

@@ -1601,9 +1601,29 @@ pub(crate) struct RaceFailure {
     pub connected: bool,
 }
 
-/// Dial every candidate, staggered in priority order. Each attempt runs
-/// [`client_open`]: the first candidate whose welcome verifies (and passes
-/// `check`) wins. A candidate whose welcome does not verify, or that refuses
+/// A short comparison of verified relay paths. Use the change between the
+/// QUIC handshake and welcome RTT estimates as an early variation signal.
+/// Ties at millisecond resolution prefer lower variation, loss and then
+/// advertisement order. No probes or identity packets go to losing paths.
+fn relay_score(
+    initial: Duration,
+    rtt: Duration,
+    lost: u64,
+    sent: u64,
+    idx: usize,
+) -> (u128, u128, u128, usize) {
+    let loss_ppm = u128::from(lost) * 1_000_000 / u128::from(sent.max(1));
+    (
+        rtt.as_millis(),
+        initial.abs_diff(rtt).as_millis(),
+        loss_ppm,
+        idx,
+    )
+}
+
+/// Dial direct candidates first. A verified direct welcome wins immediately.
+/// When multiple relay candidates race, compare verified welcomes for up to
+/// 40 ms after the first one. A candidate that fails verification, or refuses
 /// us, is only that candidate's failure: the rest keep racing (review-net-1
 /// N4: a squatter on the first candidate must not end the join). The losers
 /// are closed before the caller sends anything identifying.
@@ -1627,13 +1647,45 @@ pub(crate) async fn race_open(
     let mut attempts = tokio::task::JoinSet::new();
     let mut task_idx = std::collections::HashMap::new();
     let mut winner: Option<(Opened, usize)> = None;
+    let multiple_relays = candidates.len() > first_relay + 1;
+    let mut verified = Vec::<(Opened, usize, Duration)>::new();
+    let mut compare_until = Duration::ZERO;
     let mut errors = Vec::new();
     let connected = Arc::new(AtomicBool::new(false));
     // Every connection made, so the losers can be closed explicitly.
     let live: Arc<std::sync::Mutex<Vec<quinn::Connection>>> = Arc::default();
 
     while race.outcome().is_none() {
-        for idx in race.advance(started.elapsed()) {
+        let elapsed = started.elapsed();
+        if !verified.is_empty() && (attempts.is_empty() || elapsed >= compare_until) {
+            if let Some((opened, idx, _)) = verified
+                .drain(..)
+                .filter(|(o, idx, _)| {
+                    if let Some(reason) = o.conn.close_reason() {
+                        errors.push(AttemptError::Open(
+                            HandshakeError::Io("closed during relay comparison".into()),
+                            Some(ended_of(&reason)),
+                        ));
+                        race.on_failed(*idx);
+                        false
+                    } else {
+                        true
+                    }
+                })
+                .min_by_key(|(o, idx, initial)| {
+                    let p = o.conn.stats().path;
+                    relay_score(*initial, p.rtt, p.lost_packets, p.sent_packets, *idx)
+                })
+            {
+                race.on_connected(idx);
+                winner = Some((opened, idx));
+                break;
+            }
+            if race.outcome().is_some() {
+                break;
+            }
+        }
+        for idx in race.advance(elapsed) {
             let addr = candidates[idx];
             log::debug!(target: "fray_join", "stage=quic_dial candidate={idx} ipv6={}", addr.is_ipv6());
             match endpoint.connect(addr, SERVER_NAME) {
@@ -1666,6 +1718,7 @@ pub(crate) async fn race_open(
                         if let Ok(mut l) = live.lock() {
                             l.push(conn.clone());
                         }
+                        let initial_rtt = conn.rtt();
                         let opened = tokio::time::timeout(
                             ATTEMPT_OPEN_TIMEOUT,
                             client_open(&conn, session.as_deref(), path, &tokens, &check),
@@ -1673,7 +1726,7 @@ pub(crate) async fn race_open(
                         .await
                         .unwrap_or_else(|_| Err(HandshakeError::Io("no welcome in time".into())));
                         match opened {
-                            Ok(o) => (idx, Ok(o)),
+                            Ok(o) => (idx, Ok((o, initial_rtt))),
                             Err(e) => {
                                 let ended = conn.close_reason().map(|r| ended_of(&r));
                                 let code = match e {
@@ -1700,7 +1753,14 @@ pub(crate) async fn race_open(
                     Ok((id, (idx, result))) => {
                         task_idx.remove(&id);
                         match result {
-                            Ok(opened) => {
+                            Ok((opened, initial)) if multiple_relays && idx >= first_relay && race.outcome().is_none() => {
+                                if verified.is_empty() {
+                                    compare_until = (started.elapsed() + Duration::from_millis(40))
+                                        .min(crate::nat::punch::CONNECT_DEADLINE);
+                                }
+                                verified.push((opened, idx, initial));
+                            }
+                            Ok((opened, _)) => {
                                 if race.outcome().is_none() {
                                     race.on_connected(idx);
                                     winner = Some((opened, idx));
@@ -1726,7 +1786,11 @@ pub(crate) async fn race_open(
                     }
                 }
             }
-            _ = tokio::time::sleep(Duration::from_millis(20)) => {}
+            _ = tokio::time::sleep(if verified.is_empty() {
+                Duration::from_millis(20)
+            } else {
+                compare_until.saturating_sub(started.elapsed())
+            }) => {}
         }
     }
     attempts.shutdown().await;
@@ -1750,6 +1814,24 @@ pub(crate) async fn race_open(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rank_verified_relays_by_latency_then_variation_loss_and_order() {
+        let score = |initial, rtt, lost, sent, index| {
+            relay_score(
+                Duration::from_millis(initial),
+                Duration::from_millis(rtt),
+                lost,
+                sent,
+                index,
+            )
+        };
+        let base = score(45, 40, 1, 10, 0);
+        assert!(score(55, 39, 2, 10, 1) < base);
+        assert!(score(38, 40, 2, 10, 1) < base);
+        assert!(score(35, 40, 1, 20, 1) < base);
+        assert!(score(35, 40, 1, 10, 1) > base);
+    }
 
     fn relays(list: &[&str]) -> Vec<String> {
         list.iter().map(|s| s.to_string()).collect()
