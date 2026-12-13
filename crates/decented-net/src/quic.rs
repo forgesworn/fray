@@ -7,6 +7,8 @@
 //!
 //! Adapted from Axe'n'Stax `network.rs` (MIT); datagrams re-enabled.
 
+mod reply;
+
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -292,19 +294,27 @@ pub(crate) fn server_endpoint(
     app_tag: &str,
     live: Liveness,
 ) -> Result<quinn::Endpoint, String> {
-    server_endpoint_with(socket, server_config(app_tag, live)?)
+    server_endpoint_with(socket, server_config(app_tag, live)?, false)
 }
 
-/// [`server_endpoint`] with a config already made.
+/// [`server_endpoint`] with a config already made. Set `hooked_lan` only for
+/// the LAN half of a split endpoint, whose socket can bypass the VPN.
 pub(crate) fn server_endpoint_with(
     socket: std::net::UdpSocket,
     config: quinn::ServerConfig,
+    hooked_lan: bool,
 ) -> Result<quinn::Endpoint, String> {
     let runtime = quinn::default_runtime().ok_or("no async runtime")?;
-    quinn::Endpoint::new(
+    let socket = runtime
+        .wrap_udp_socket(socket)
+        .map_err(|e| format!("endpoint: {e}"))?;
+    quinn::Endpoint::new_with_abstract_socket(
         quinn::EndpointConfig::default(),
         Some(config),
-        socket,
+        Arc::new(reply::ReplySocket {
+            inner: socket,
+            hooked_lan,
+        }),
         runtime,
     )
     .map_err(|e| format!("endpoint: {e}"))

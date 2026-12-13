@@ -731,11 +731,13 @@ async fn run_listener(
         let endpoint = quic::server_endpoint_with(
             lan_socket,
             quic::server_config_for(&cert, Vec::new(), live)?,
+            online_socket.is_some(),
         )?;
         let online_ep = match online_socket {
             Some(s) => Some(quic::server_endpoint_with(
                 s,
                 quic::server_config_for(&cert, Vec::new(), live)?,
+                false,
             )?),
             None => None,
         };

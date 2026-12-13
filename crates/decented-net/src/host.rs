@@ -1706,7 +1706,11 @@ impl HostTask {
             Some(lan) => (lan, Some(prep.socket)),
             None => (prep.socket, None),
         };
-        let endpoint = quic::server_endpoint(lan_socket, &self.cfg.app_tag, live)?;
+        let endpoint = quic::server_endpoint_with(
+            lan_socket,
+            quic::server_config(&self.cfg.app_tag, live)?,
+            online_socket.is_some(),
+        )?;
         let online_ep =
             match online_socket.map(|s| quic::server_endpoint(s, &self.cfg.app_tag, live)) {
                 Some(Ok(ep)) => Some(ep),

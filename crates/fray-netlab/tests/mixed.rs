@@ -1,3 +1,4 @@
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket};
 use std::num::{NonZeroU64, NonZeroUsize};
 use std::sync::mpsc;
 use std::thread;
@@ -265,7 +266,20 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
 
 #[test]
 fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
-    use std::net::UdpSocket;
+    interrupted_path(Ipv4Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into());
+}
+
+#[test]
+fn authenticated_room_recovers_after_ipv4_to_ipv6_rebinding() {
+    interrupted_path(Ipv4Addr::LOCALHOST.into(), Ipv6Addr::LOCALHOST.into());
+}
+
+#[test]
+fn authenticated_room_recovers_after_ipv6_to_ipv4_rebinding() {
+    interrupted_path(Ipv6Addr::LOCALHOST.into(), Ipv4Addr::LOCALHOST.into());
+}
+
+fn interrupted_path(before: IpAddr, after: IpAddr) {
     use std::time::Instant;
 
     let (ready, dial) = mpsc::channel();
@@ -286,12 +300,12 @@ fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
         .unwrap()
     });
     let (port, token) = dial.recv_timeout(Duration::from_secs(10)).unwrap();
-    let socket = || {
-        let udp = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let socket = |ip: IpAddr| {
+        let udp = UdpSocket::bind((ip, 0)).unwrap();
         udp.set_nonblocking(true).unwrap();
         udp
     };
-    let front = socket();
+    let front = socket(Ipv4Addr::LOCALHOST.into());
     let dial = probe::Dial {
         addr: front.local_addr().unwrap(),
         token,
@@ -300,15 +314,12 @@ fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
     let client = thread::spawn(move || probe::wan_probe(&dial, 5.0, None, None).unwrap());
 
     // Keep the address seen by the client stable. To the host this is a
-    // NAT rebinding. The proxy never sees plaintext or starts a second join.
-    let old = socket();
-    let new = socket();
+    // change of client address. The proxy never sees plaintext or rejoins.
+    let old = socket(before);
+    let new = socket(after);
     assert_ne!(old.local_addr().unwrap(), new.local_addr().unwrap());
-    for upstream in [&old, &new] {
-        upstream
-            .connect(std::net::SocketAddr::from(([127, 0, 0, 1], port)))
-            .unwrap();
-    }
+    old.connect((before, port)).unwrap();
+    new.connect((after, port)).unwrap();
     let mut peer = None;
     let mut packet = [0u8; 65536];
     let mut discarded = [0usize; 2];
@@ -342,7 +353,10 @@ fn authenticated_room_recovers_after_a_blackout_and_client_port_change() {
     let host = host.join().unwrap();
     assert!(client.first_snapshot_us < 2_600_000);
     assert!(discarded.iter().all(|count| *count > 0));
-    assert!(replies.iter().all(|count| *count > 0));
+    assert!(
+        replies.iter().all(|count| *count > 0),
+        "replies per path: {replies:?}"
+    );
     assert_eq!(host.joined_seats, 1);
     let seat = &host.seats[0];
     assert_eq!(seat.client_id, client.client_id);
