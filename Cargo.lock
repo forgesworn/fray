@@ -423,6 +423,7 @@ dependencies = [
  "fray-keep",
  "fray-net",
  "serde_json",
+ "url",
 ]
 
 [[package]]

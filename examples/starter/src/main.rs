@@ -93,7 +93,11 @@ struct Options {
 fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     let mut o = Options::default();
     while let Some(flag) = args.next() {
-        let mut value = |what: &str| args.next().ok_or(format!("{flag} needs {what}"));
+        let mut value = |what: &str| {
+            args.next()
+                .filter(|v| !v.starts_with("--"))
+                .ok_or_else(|| format!("{flag} needs {what}"))
+        };
         match flag.as_str() {
             "--name" => o.name = Some(value("a name")?),
             "--data-dir" => o.data_dir = Some(PathBuf::from(value("a directory")?)),
@@ -143,13 +147,19 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
     if (o.no_stun || !o.stun.is_empty() || o.no_lan_beacon) && !online {
         return Err("Address discovery and beacon options require online discovery".into());
     }
-    for relay in &o.code_relays {
-        if !o.public_relays || o.addr.is_some() {
-            return Err("--code-relay requires --code without a direct address".into());
-        }
-        if !(relay.starts_with("ws://") || relay.starts_with("wss://")) {
-            return Err("--code-relay needs a ws:// or wss:// URL".into());
-        }
+    if !o.code_relays.is_empty() && (!o.public_relays || o.addr.is_some()) {
+        return Err("--code-relay requires --code without a direct address".into());
+    }
+    if !o
+        .code_relays
+        .iter()
+        .chain(&o.public_discovery)
+        .all(|r| valid_relay(r))
+    {
+        return Err("A signalling relay needs a ws:// or wss:// URL with a host".into());
+    }
+    if !o.stun.iter().all(|s| valid_observer(s)) {
+        return Err("--stun requires HOST:PORT with a nonzero port".into());
     }
     if o.public_discovery.is_some()
         && (o.public_relays || o.room_code.is_some() || o.addr.is_some())
@@ -162,6 +172,43 @@ fn parse(mut args: impl Iterator<Item = String>) -> Result<Options, String> {
         return Err("--relay-ingress requires a fixed --quic-port and online hosting".into());
     }
     Ok(o)
+}
+
+fn valid_relay(value: &str) -> bool {
+    let Some(rest) = value
+        .strip_prefix("wss://")
+        .or_else(|| value.strip_prefix("ws://"))
+    else {
+        return false;
+    };
+    !rest.starts_with('/')
+        && !value.contains(['\\', '#'])
+        && !value.chars().any(char::is_whitespace)
+        && url::Url::parse(value).is_ok_and(|url| {
+            url.has_host()
+                && url.port() != Some(0)
+                && url.username().is_empty()
+                && url.password().is_none()
+        })
+}
+
+fn valid_observer(value: &str) -> bool {
+    if let Ok(addr) = value.parse::<SocketAddr>() {
+        return addr.port() != 0;
+    }
+    let Some((host, port)) = value.rsplit_once(':') else {
+        return false;
+    };
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.len() <= 253
+        && host.split('.').all(|part| {
+            (1..=63).contains(&part.len())
+                && !part.starts_with('-')
+                && !part.ends_with('-')
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+        && port.bytes().all(|b| b.is_ascii_digit())
+        && port.parse::<std::num::NonZeroU16>().is_ok()
 }
 
 fn number<T: std::str::FromStr>(flag: &str, text: &str) -> Result<T, String> {
@@ -244,13 +291,6 @@ fn setup(o: &Options) -> Result<(NetConfig, Identity), String> {
     if o.no_stun {
         config.stun.clear();
     } else if !o.stun.is_empty() {
-        for stun in &o.stun {
-            if !stun.rsplit_once(':').is_some_and(|(host, port)| {
-                !host.is_empty() && port.parse::<std::num::NonZeroU16>().is_ok()
-            }) {
-                return Err("--stun requires HOST:PORT and online discovery".into());
-            }
-        }
         config.stun.clone_from(&o.stun);
     }
     // Fray uses this flag to suppress automatic UPnP. It never starts a VPN.
@@ -725,6 +765,36 @@ mod tests {
 
     #[test]
     fn conflicting_or_malformed_services_fail_before_launch() {
+        for flag in ["--no-stun", "--no-upnp", "--no-lan-beacon"] {
+            assert!(network(&["--code", "--name", flag]).is_err());
+        }
+        for url in [
+            "wss://",
+            "wss:///bad",
+            "ws://bad:0",
+            "wss://bad:65536",
+            "ws://bad name",
+            "wss://bad#fragment",
+        ] {
+            assert!(network(&[
+                "--code",
+                "--code-relay",
+                "wss://ok.invalid",
+                "--code-relay",
+                url
+            ])
+            .is_err());
+            assert!(network(&["--public-relay", url]).is_err());
+        }
+        for observer in [
+            "http://bad:3478",
+            "bad:port",
+            ":3478",
+            "host:65536",
+            "[::1:3478",
+        ] {
+            assert!(network(&["--code", "--stun", "ok.invalid:3478", "--stun", observer]).is_err());
+        }
         for args in [
             &["--code", "--stun", "bad:0", "--stun", "good.invalid:3478"][..],
             &[
