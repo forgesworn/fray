@@ -407,6 +407,52 @@ observer, pass `--stun "$STUN_HOST_PORT"` on both peers.
 
 Fray tries several candidate addresses and hole punching. It does not promise a connection on every network. `FailReason::PunchFailed` is what a failure looks like.
 
+### Choose a trusted Keep for a group
+
+Starter can choose among already provisioned Keeps for up to eight players.
+The host must support Starter's application tag and have registered the
+corresponding passes with `add_invite` before the join.
+Each player needs a persistent identity, a saved pass for the winner in
+`keeps.json` and the same locally trusted match plan. Use a private file
+prepared by the group after checking the owners' consent, each player's
+trust decisions and current measurements over the intended routes. Never
+feed an unverified network offer to this command. The file is not signed
+or authenticated by Starter. It contains player and host identifiers.
+Keep it private and leave invite secrets out.
+
+```sh
+fray-starter join --data-dir "$PLAYER_DIR" --code --code-relay "$RELAY_URL" --keep-plan "$PLAN"
+```
+
+Use lower-case 64-character hex runtime public keys for the placeholders
+and a current expiry in Unix seconds. Each host needs one path per player.
+Here is the shape of one candidate in a two-player plan.
+
+```json
+{
+  "expires_at": 0,
+  "players": ["PLAYER_A", "PLAYER_B"],
+  "keeps": [{
+    "host_key": "HOST",
+    "owner_consents": true,
+    "free_seats": 3,
+    "paths": [
+      {"player": "PLAYER_A", "trusted": true, "rtt_us": 15000, "jitter_us": 900, "loss_ppm": 0},
+      {"player": "PLAYER_B", "trusted": true, "rtt_us": 47000, "jitter_us": 800, "loss_ppm": 500}
+    ]
+  }]
+}
+```
+
+The selector requires owner consent, enough free seats and a trusted,
+reachable path for every player. It compares worst round trip, worst jitter
+and worst packet loss, in that order, then prefers more free seats. Exact
+ties use the lowest public key. It rejects expired plans, missing local
+membership and duplicate host or player keys. Each player selects before
+checking the saved pass so a missing pass cannot silently split the group.
+Only the winner gets an invite join. The existing pinned handshake verifies
+the host before identification. No other guest passes are spent on probes.
+
 ### Public room discovery
 
 Use the [public discovery integration guide](public-discovery.md) to let

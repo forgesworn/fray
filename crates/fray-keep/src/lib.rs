@@ -11,6 +11,7 @@
 pub mod invite;
 pub mod keeps;
 pub mod pass;
+pub mod selection;
 
 pub use invite::{
     describe, format_invite_link, hex_encode, invite_in_text, is_link_word, keep_id, parse_hex32,
