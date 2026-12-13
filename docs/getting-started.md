@@ -397,7 +397,9 @@ Fray tries several candidate addresses and hole punching. It does not promise a 
 
 ### Choose a trusted Keep for a group
 
-Starter can choose among already provisioned Keeps before an invite join.
+Starter can choose among already provisioned Keeps for up to eight players.
+The host must support Starter's application tag and have registered the
+corresponding passes with `add_invite` before the join.
 Each player needs a persistent identity, a saved pass for the winner in
 `keeps.json` and the same locally trusted match plan. Use a private file
 prepared by the group after checking the owners' consent, each player's

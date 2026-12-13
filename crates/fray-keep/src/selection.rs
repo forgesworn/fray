@@ -69,7 +69,8 @@ impl Offer {
 
 /// Select the same Keep for all members of a trusted local match plan.
 /// `now` is Unix time in seconds. Reject malformed or expired plans, duplicate
-/// players or hosts, and rosters that omit this player's runtime public key.
+/// players or hosts, rosters larger than the game's `max_players`, and
+/// rosters that omit this player's runtime public key.
 /// Rank eligible hosts by worst RTT, worst jitter, worst loss, then most
 /// available seats. Exact ties use the smallest public key, independent of
 /// input order. A missing local pass for the winner must fail the join, never
@@ -77,17 +78,31 @@ impl Offer {
 ///
 /// This computes a ranking only. It does not authenticate the input document
 /// or grant any permission to join. See the Starter guide for the JSON shape.
-pub fn select_host(json: &[u8], local: [u8; 32], now: u64) -> Option<[u8; 32]> {
+pub fn select_host(json: &[u8], local: [u8; 32], now: u64, max_players: u8) -> Option<[u8; 32]> {
     if json.len() > 256 * 1024 {
         return None;
     }
     let plan: Plan = serde_json::from_slice(json).ok()?;
     if plan.expires_at <= now
         || plan.players.is_empty()
-        || plan.players.len() > 255
+        || plan.players.len() > usize::from(max_players)
         || plan.keeps.len() > MAX_KEEPS
     {
         return None;
+    }
+    // Serde also accepts positional arrays for named structs. Require the
+    // documented field names at each level. Decode the typed plan first
+    // so duplicate fields cannot be hidden by Value's last-key-wins maps.
+    let shape: serde_json::Value = serde_json::from_slice(json).ok()?;
+    for offer in shape.get("keeps")?.as_array()? {
+        if !offer
+            .get("paths")?
+            .as_array()?
+            .iter()
+            .all(serde_json::Value::is_object)
+        {
+            return None;
+        }
     }
     let players = plan
         .players
@@ -133,7 +148,7 @@ mod tests {
         json!({"expires_at":10,"players":[a,b],"keeps":[offer(3,1,80),offer(4,60,60)]})
     }
     fn winner(p: &Value) -> Option<u8> {
-        select_host(&serde_json::to_vec(p).unwrap(), [1; 32], 9).map(|key| key[0])
+        select_host(&serde_json::to_vec(p).unwrap(), [1; 32], 9, 8).map(|key| key[0])
     }
     #[test]
     fn worst_player_first_then_variation_loss_capacity_and_stable_key() {
@@ -153,7 +168,7 @@ mod tests {
         p["keeps"].as_array_mut().unwrap().reverse();
         assert_eq!(winner(&p), Some(3));
         assert_eq!(
-            select_host(&serde_json::to_vec(&p).unwrap(), [2; 32], 9),
+            select_host(&serde_json::to_vec(&p).unwrap(), [2; 32], 9, 8),
             Some([3; 32])
         );
     }
@@ -181,13 +196,18 @@ mod tests {
     fn stale_ambiguous_or_unrelated_plans_fail_closed() {
         let mut p = plan();
         let data = serde_json::to_vec(&p).unwrap();
-        assert_eq!(select_host(&data, [1; 32], 10), None);
-        assert_eq!(select_host(&data, [5; 32], 1), None);
+        assert_eq!(select_host(&data, [1; 32], 10, 8), None);
+        assert_eq!(select_host(&data, [5; 32], 1, 8), None);
+        assert_eq!(select_host(&data, [1; 32], 1, 1), None);
+        let mut positional = p.clone();
+        positional["keeps"][0]["paths"][0] = json!([p["players"][0], true, 1, 7, 500]);
+        assert_eq!(winner(&positional), None);
+        assert_eq!(winner(&json!([10, p["players"], p["keeps"]])), None);
         p["players"][1] = p["players"][0].clone();
         assert_eq!(winner(&p), None);
         let mut p = plan();
         p["keeps"][1]["host_key"] = p["keeps"][0]["host_key"].clone();
         assert_eq!(winner(&p), None);
-        assert_eq!(select_host(b"{}", [1; 32], 0), None);
+        assert_eq!(select_host(b"{}", [1; 32], 0, 8), None);
     }
 }

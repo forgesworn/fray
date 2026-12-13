@@ -395,14 +395,17 @@ fn announce(session: &HostSession, code: &str) {
     );
 }
 
-fn choose_invite(
-    plan: &[u8],
-    identity: &Identity,
-    now: u64,
-    keeps: &[fray_keep::Keep],
-) -> Result<fray_keep::Invite, String> {
-    let host = fray_keep::selection::select_host(plan, identity.pubkey().to_bytes(), now)
-        .ok_or("No eligible Keep in the local match plan")?;
+fn choose_host(plan: &[u8], identity: &Identity, now: u64) -> Result<[u8; 32], String> {
+    fray_keep::selection::select_host(
+        plan,
+        identity.pubkey().to_bytes(),
+        now,
+        fray_net::MAX_PLAYERS,
+    )
+    .ok_or_else(|| "No eligible Keep in the local match plan".to_owned())
+}
+
+fn choose_invite(host: [u8; 32], keeps: &[fray_keep::Keep]) -> Result<fray_keep::Invite, String> {
     let (_, secret) = keeps
         .iter()
         .filter_map(fray_keep::Keep::keys)
@@ -445,9 +448,10 @@ fn start_join(
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|_| "Cannot check match plan expiry")?
             .as_secs();
+        let host = choose_host(&bytes, identity, now)?;
         let keeps = fray_keep::Keeps::load(config.data_dir.join("keeps.json"))
             .map_err(|_| "Cannot read saved Keeps")?;
-        let invite = choose_invite(&bytes, identity, now, keeps.list())?;
+        let invite = choose_invite(host, keeps.list())?;
         report.join_started = Some(Instant::now());
         return Ok(fray_net::join_invite(
             config,
@@ -675,6 +679,33 @@ mod tests {
     }
 
     #[test]
+    fn group_choice_respects_the_starter_seat_limit() {
+        use serde_json::json;
+        let local = Identity::ephemeral();
+        let host = Identity::ephemeral();
+        let mut players = vec![local.pubkey().to_hex()];
+        for _ in 1..9 {
+            players.push(Identity::ephemeral().pubkey().to_hex());
+        }
+        for count in [8, 9] {
+            let roster = &players[..count];
+            let paths: Vec<_> = roster
+                .iter()
+                .map(|player| {
+                    json!({
+                        "player":player, "trusted":true, "rtt_us":100, "jitter_us":0, "loss_ppm":0
+                    })
+                })
+                .collect();
+            let plan = serde_json::to_vec(&json!({"players":roster,"expires_at":100,
+                "keeps":[{"host_key":host.pubkey().to_hex(),"owner_consents":true,
+                    "free_seats":9, "paths":paths}]}))
+            .unwrap();
+            assert_eq!(choose_host(&plan, &local, 1).is_ok(), count == 8);
+        }
+    }
+
+    #[test]
     fn group_choice_uses_only_the_winning_saved_pass_and_pins_the_host() {
         use fray_net::{relay::FakeRelayHub, ClientEvent, HostEvent};
         use serde_json::json;
@@ -697,14 +728,15 @@ mod tests {
             None,
             1,
         )];
-        assert!(choose_invite(&plan, &local, 1, &saved).is_err());
+        let chosen = choose_host(&plan, &local, 1).unwrap();
+        assert!(choose_invite(chosen, &saved).is_err());
         saved.push(fray_keep::Keep::new(
             &host.pubkey().to_bytes(),
             &[4; 32],
             None,
             1,
         ));
-        let invite = choose_invite(&plan, &local, 1, &saved).unwrap();
+        let invite = choose_invite(chosen, &saved).unwrap();
         let hub = FakeRelayHub::new();
         let mut cfg = NetConfig::new(std::env::temp_dir(), APP_TAG).lan_only();
         cfg.lan_beacon = false;
