@@ -12,6 +12,6 @@ authority = ["dep:serde", "dep:sha2"]
 
 [dependencies]
 getrandom = { version = "0.3", optional = true }
-nostr = { version = "=0.44.8", optional = true }
+nostr = { version = "=0.45.10", optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 sha2 = { version = "0.11", optional = true }
