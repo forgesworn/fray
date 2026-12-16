@@ -228,7 +228,7 @@ impl ServerCert {
         let cert = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])
             .map_err(|e| format!("certificate: {e}"))?;
         let cert_der = rustls::pki_types::CertificateDer::from(cert.cert.der().to_vec());
-        let key = rustls::pki_types::PrivateKeyDer::try_from(cert.key_pair.serialize_der())
+        let key = rustls::pki_types::PrivateKeyDer::try_from(cert.signing_key.serialize_der())
             .map_err(|e| format!("key: {e}"))?;
         Ok(ServerCert {
             cert: cert_der,
@@ -241,6 +241,14 @@ pub(crate) fn server_config(app_tag: &str, live: Liveness) -> Result<quinn::Serv
     server_config_for(&ServerCert::generate()?, vec![alpn(app_tag)], live)
 }
 
+/// The rustls provider for QUIC and wss://. ring stays the provider for now:
+/// aws-lc-rs, which rustls now recommends for post-quantum key exchange, adds a
+/// C toolchain to every build, so moving to it is a separate decision.
+#[allow(deprecated)]
+pub(crate) fn ring_provider() -> rustls::crypto::CryptoProvider {
+    rustls::crypto::ring::default_provider()
+}
+
 /// A server config offering `alpns` (a shared endpoint offers every app it
 /// hosts; the client offers its one, and TLS refuses a client whose protocol
 /// is not in the list).
@@ -249,14 +257,12 @@ pub(crate) fn server_config_for(
     alpns: Vec<Vec<u8>>,
     live: Liveness,
 ) -> Result<quinn::ServerConfig, String> {
-    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| format!("tls: {e}"))?
-    .with_no_client_auth()
-    .with_single_cert(vec![cert.cert.clone()], cert.key.clone_key())
-    .map_err(|e| format!("tls: {e}"))?;
+    let mut crypto = rustls::ServerConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("tls: {e}"))?
+        .with_no_client_auth()
+        .with_single_cert(vec![cert.cert.clone()], cert.key.clone_key())
+        .map_err(|e| format!("tls: {e}"))?;
     crypto.alpn_protocols = alpns;
     let qc = quinn::crypto::rustls::QuicServerConfig::try_from(crypto)
         .map_err(|e| format!("quic tls: {e}"))?;
@@ -274,14 +280,12 @@ pub(crate) fn negotiated_alpn(conn: &quinn::Connection) -> Option<Vec<u8>> {
 }
 
 pub(crate) fn client_config(app_tag: &str, live: Liveness) -> Result<quinn::ClientConfig, String> {
-    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(
-        rustls::crypto::ring::default_provider(),
-    ))
-    .with_protocol_versions(&[&rustls::version::TLS13])
-    .map_err(|e| format!("tls: {e}"))?
-    .dangerous()
-    .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
-    .with_no_client_auth();
+    let mut crypto = rustls::ClientConfig::builder_with_provider(Arc::new(ring_provider()))
+        .with_protocol_versions(&[&rustls::version::TLS13])
+        .map_err(|e| format!("tls: {e}"))?
+        .dangerous()
+        .with_custom_certificate_verifier(Arc::new(SkipServerVerification))
+        .with_no_client_auth();
     crypto.alpn_protocols = vec![alpn(app_tag)];
     let qc = quinn::crypto::rustls::QuicClientConfig::try_from(crypto)
         .map_err(|e| format!("quic tls: {e}"))?;
@@ -369,7 +373,7 @@ impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
     }
 
     fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        rustls::crypto::ring::default_provider()
+        ring_provider()
             .signature_verification_algorithms
             .supported_schemes()
     }
