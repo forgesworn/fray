@@ -49,7 +49,7 @@
 //! key, never an address. See [`derive_invite`] and [`InviteId`].
 
 use argon2::{Algorithm, Argon2, Params, Version};
-use nostr::{Keys, SecretKey};
+use nostr::prelude::{Keys, SecretKey};
 use sha2::{Digest, Sha256};
 
 pub use fray_session::code::{

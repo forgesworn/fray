@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use nostr::{Keys, PublicKey};
+use nostr::prelude::{Keys, PublicKey};
 
 use crate::nat::candidates::{dialable, parse_addrs};
 use crate::quic::{self, close, Ended, Inbound, Link};
@@ -1046,14 +1046,14 @@ async fn find_host(
     // host) may take a queue slot, so a flood of junk can never push out the
     // real one.
     let (k, sess) = (keys.clone(), session.to_string());
-    let decode = move |keys: &Keys, ev: &nostr::Event, session: &str| {
+    let decode = move |keys: &Keys, ev: &nostr::prelude::Event, session: &str| {
         let now = crate::unix_now();
         match room_key {
             Some(room) => open_public_answer(keys, room, ev, session, now),
             None => open_answer(keys, ev, session, now).map(|answer| (answer, None)),
         }
     };
-    relay.set_accept(Some(Arc::new(move |ev: &nostr::Event| {
+    relay.set_accept(Some(Arc::new(move |ev: &nostr::prelude::Event| {
         decode(&k, ev, &sess).is_ok_and(|(a, _)| names_pinned_host(&a, pinned.as_ref()))
     })));
     // The answer subscription goes first: answers are ephemeral and never stored.

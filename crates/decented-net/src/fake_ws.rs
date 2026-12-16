@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use futures_util::{SinkExt, StreamExt};
-use nostr::Event;
+use nostr::prelude::Event;
 use serde_json::{json, Value};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -48,7 +48,7 @@ fn parse_filter(v: &Value) -> Option<TagFilter> {
 }
 
 fn matches(ev: &Event, f: &TagFilter) -> bool {
-    ev.kind == nostr::Kind::Custom(f.kind)
+    ev.kind == nostr::prelude::Kind::Custom(f.kind)
         && ev.tags.iter().any(|t| {
             let s = t.as_slice();
             s.len() >= 2 && s[0] == f.letter.to_string() && f.values.iter().any(|v| *v == s[1])
@@ -129,7 +129,7 @@ impl FakeWsRelay {
                                     Some("EVENT") => {
                                         let Some(Ok(ev)) = a.get(1).map(|v| serde_json::from_value::<Event>(v.clone())) else { continue };
                                         let id = ev.id.to_hex();
-                                        if reject_offers && ev.kind == nostr::Kind::Custom(crate::rendezvous::KIND_JOIN_OFFER) {
+                                        if reject_offers && ev.kind == nostr::prelude::Kind::Custom(crate::rendezvous::KIND_JOIN_OFFER) {
                                             let _ = sink.send(Message::Text(json!(["OK", id, false, "blocked: test relay"]).to_string().into())).await;
                                             continue;
                                         }

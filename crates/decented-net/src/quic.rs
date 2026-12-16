@@ -15,8 +15,11 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use bytes::Bytes;
-use nostr::secp256k1::{schnorr::Signature, Message};
-use nostr::{Keys, PublicKey};
+use secp256k1::{schnorr::Signature, Secp256k1, VerifyOnly, XOnlyPublicKey};
+
+static VERIFIER: std::sync::LazyLock<Secp256k1<VerifyOnly>> =
+    std::sync::LazyLock::new(Secp256k1::verification_only);
+use nostr::prelude::{Keys, PublicKey};
 use sha2::{Digest, Sha256};
 
 use crate::{
@@ -750,10 +753,8 @@ pub(crate) fn sign_welcome_bound(
         attestation,
         &inbox_relays,
     );
-    let msg = Message::from_digest(
-        transcript_digest(base, &challenge, migration.as_ref())
-            .expect("validated migration binding"),
-    );
+    let msg = transcript_digest(base, &challenge, migration.as_ref())
+        .expect("validated migration binding");
     Welcome {
         v: NET_PROTOCOL_VERSION,
         challenge,
@@ -764,7 +765,7 @@ pub(crate) fn sign_welcome_bound(
         relay_key,
         attestation: attestation.map(str::to_string),
         inbox_relays,
-        sig: host.sign_schnorr(&msg).to_string(),
+        sig: host.sign_schnorr(msg).to_string(),
     }
 }
 
@@ -800,8 +801,8 @@ pub(crate) fn verify_welcome(
         w.attestation.as_deref(),
         &w.inbox_relays,
     );
-    let msg = Message::from_digest(transcript_digest(base, &w.challenge, w.migration.as_ref())?);
-    nostr::SECP256K1
+    let msg = transcript_digest(base, &w.challenge, w.migration.as_ref())?;
+    VERIFIER
         .verify_schnorr(&sig, &msg, &xonly)
         .map_err(|_| "bad welcome signature".to_string())?;
     Ok(HostProof {
@@ -922,14 +923,14 @@ pub(crate) fn identify_json(
         attestation,
         &inbox_relays,
     );
-    let msg = Message::from_digest(transcript_digest(
+    let msg = transcript_digest(
         base,
         &opened.proof.challenge,
         opened.proof.migration.as_ref(),
-    )?);
+    )?;
     let id = Identify {
         pubkey: keys.public_key().to_hex(),
-        sig: keys.sign_schnorr(&msg).to_string(),
+        sig: keys.sign_schnorr(msg).to_string(),
         attestation: attestation.map(str::to_string),
         inbox_relays,
     };
@@ -1008,9 +1009,7 @@ fn parse_identify(frame: &[u8]) -> Result<Identify, String> {
 }
 
 /// The key and signature a joiner's identity frame names, or a fixed phrase.
-fn identify_keys(
-    id: &Identify,
-) -> Result<(PublicKey, nostr::secp256k1::XOnlyPublicKey, Signature), String> {
+fn identify_keys(id: &Identify) -> Result<(PublicKey, XOnlyPublicKey, Signature), String> {
     let pk = PublicKey::from_hex(&id.pubkey).map_err(|e| malformed("identity pubkey", &e))?;
     let xonly = pk.xonly().map_err(|e| malformed("identity pubkey", &e))?;
     let sig: Signature = id
@@ -1133,11 +1132,9 @@ pub(crate) async fn server_read_identify(
         id.attestation.as_deref(),
         &id.inbox_relays,
     );
-    let msg = Message::from_digest(
-        transcript_digest(base, &transcript.challenge, transcript.migration.as_ref())
-            .map_err(|e| (close::BAD_HELLO, e))?,
-    );
-    nostr::SECP256K1
+    let msg = transcript_digest(base, &transcript.challenge, transcript.migration.as_ref())
+        .map_err(|e| (close::BAD_HELLO, e))?;
+    VERIFIER
         .verify_schnorr(&sig, &msg, &xonly)
         .map_err(|_| (close::BAD_HELLO, "bad identity signature".to_string()))?;
     Ok((pk, id.attestation, id.inbox_relays))
@@ -1883,7 +1880,7 @@ mod tests {
         ] {
             let mut forged = w.clone();
             forged.inbox_relays = bad.clone();
-            let msg = Message::from_digest(welcome_digest(
+            let msg = welcome_digest(
                 &b,
                 None,
                 forged.peer,
@@ -1891,8 +1888,8 @@ mod tests {
                 &forged.relay_key,
                 None,
                 &bad,
-            ));
-            forged.sig = host.sign_schnorr(&msg).to_string();
+            );
+            forged.sig = host.sign_schnorr(msg).to_string();
             assert!(verify_welcome(&forged, &b, None).is_err(), "{bad:?}");
         }
         let edge = vec![format!("wss://{}", "a".repeat(250))];
@@ -2028,9 +2025,7 @@ mod tests {
         let keys = Keys::generate();
         let good = Identify {
             pubkey: keys.public_key().to_hex(),
-            sig: keys
-                .sign_schnorr(&Message::from_digest([1u8; 32]))
-                .to_string(),
+            sig: keys.sign_schnorr([1u8; 32]).to_string(),
             attestation: None,
             inbox_relays: Vec::new(),
         };

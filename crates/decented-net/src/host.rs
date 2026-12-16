@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use nostr::{Keys, PublicKey};
+use nostr::prelude::{Keys, PublicKey};
 
 use crate::discovery::{PublicOpening, PublicRoom, Scope};
 use crate::lan::{Beacon, BeaconSender};
@@ -1642,7 +1642,7 @@ struct Offers {
 type OfferKey = (String, PublicKey, Option<PublicKey>);
 
 struct Answered {
-    event: nostr::Event,
+    event: nostr::prelude::Event,
     accepted: bool,
     last_sent: Instant,
     sends: u32,
@@ -1811,7 +1811,7 @@ impl HostTask {
         if let Some(r) = &relay {
             let k = Arc::clone(&accept_keys);
             let shared = Arc::clone(&self.shared);
-            r.set_accept(Some(Arc::new(move |ev: &nostr::Event| {
+            r.set_accept(Some(Arc::new(move |ev: &nostr::prelude::Event| {
                 if let Some(room) = shared
                     .public_room()
                     .filter(|room| is_public_offer(ev, room))
@@ -1850,7 +1850,7 @@ impl HostTask {
         let mut next_listing = Instant::now();
         let mut tick = tokio::time::interval(Duration::from_millis(25));
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        let mut seen: HashSet<nostr::EventId> = HashSet::new();
+        let mut seen: HashSet<nostr::prelude::EventId> = HashSet::new();
         let mut offers = Offers::default();
         let mut done: Option<mpsc::Sender<()>> = None;
         let mut by_listener = false;
@@ -2255,7 +2255,7 @@ impl HostTask {
     #[allow(clippy::too_many_arguments)]
     fn on_offer(
         &self,
-        ev: &nostr::Event,
+        ev: &nostr::prelude::Event,
         secrets: &[RoomSecrets],
         relay: &dyn RendezvousRelay,
         my_candidates: &[Candidate],
@@ -2419,7 +2419,7 @@ fn all_rooms(
 }
 
 /// The room secrets an offer's `#t` tag names, if it is one of ours.
-fn room_for<'a>(ev: &nostr::Event, secrets: &'a [RoomSecrets]) -> Option<&'a RoomSecrets> {
+fn room_for<'a>(ev: &nostr::prelude::Event, secrets: &'a [RoomSecrets]) -> Option<&'a RoomSecrets> {
     let letter = ROOM_TAG_LETTER.to_string();
     ev.tags.iter().find_map(|t| {
         let s = t.as_slice();
@@ -2429,7 +2429,7 @@ fn room_for<'a>(ev: &nostr::Event, secrets: &'a [RoomSecrets]) -> Option<&'a Roo
     })
 }
 
-fn is_public_offer(ev: &nostr::Event, room: &PublicRoom) -> bool {
+fn is_public_offer(ev: &nostr::prelude::Event, room: &PublicRoom) -> bool {
     ev.tags.len() == 1 && ev.tags.iter().any(|tag| tag.as_slice() == ["t", &room.tag])
 }
 

@@ -10,6 +10,7 @@ use crate::relay::{FakeRelayHub, RendezvousRelay, TagFilter};
 use crate::rendezvous::{open_offer, seal_answer, Answer, Candidate, KIND_JOIN_OFFER};
 use crate::room::{derive, ROOM_TAG_LETTER};
 use crate::*;
+use nostr::prelude::FinalizeEvent;
 
 mod large_rooms;
 mod listener;
@@ -762,7 +763,14 @@ fn spawn_impostor(
     candidates: Vec<Candidate>,
     delay: Duration,
 ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
-    spawn_impostor_with_junk(hub, code, nostr::Keys::generate(), candidates, delay, 0)
+    spawn_impostor_with_junk(
+        hub,
+        code,
+        nostr::prelude::Keys::generate(),
+        candidates,
+        delay,
+        0,
+    )
 }
 
 /// As [`spawn_impostor`], first flooding the joiner with `junk` bogus answers
@@ -770,7 +778,7 @@ fn spawn_impostor(
 fn spawn_impostor_with_junk(
     hub: &FakeRelayHub,
     code: &str,
-    me: nostr::Keys,
+    me: nostr::prelude::Keys,
     candidates: Vec<Candidate>,
     delay: Duration,
     junk: usize,
@@ -792,7 +800,7 @@ fn spawn_impostor_with_junk(
         // after the joiner's settle window and the test checks nothing about
         // junk (review-ipv6-1 I5). The fake hub has no per-author limit, so one
         // key floods exactly as well as many.
-        let junk_key = nostr::Keys::generate();
+        let junk_key = nostr::prelude::Keys::generate();
         let mut answered = std::collections::HashSet::new();
         while !s.load(std::sync::atomic::Ordering::Relaxed) {
             while let Some(ev) = relay.try_recv() {
@@ -805,7 +813,7 @@ fn spawn_impostor_with_junk(
                 // Signed on a few threads at once (the joiner's key is only
                 // known now), then published in order, all before the answer.
                 let joiner = ev.pubkey;
-                let junk_events: Vec<nostr::Event> = std::thread::scope(|sc| {
+                let junk_events: Vec<nostr::prelude::Event> = std::thread::scope(|sc| {
                     let workers: Vec<_> = (0..4)
                         .map(|w| {
                             let k = &junk_key;
@@ -813,14 +821,14 @@ fn spawn_impostor_with_junk(
                                 (w..junk)
                                     .step_by(4)
                                     .map(|i| {
-                                        nostr::EventBuilder::new(
-                                            nostr::Kind::Custom(
+                                        nostr::prelude::EventBuilder::new(
+                                            nostr::prelude::Kind::Custom(
                                                 crate::rendezvous::KIND_JOIN_ANSWER,
                                             ),
                                             format!("junk {i}"),
                                         )
-                                        .tags([nostr::Tag::public_key(joiner)])
-                                        .sign_with_keys(k)
+                                        .tags([nostr::prelude::Tag::public_key(joiner)])
+                                        .finalize(k)
                                         .unwrap()
                                     })
                                     .collect::<Vec<_>>()
@@ -985,7 +993,7 @@ fn h1_a_crafted_offer_session_cannot_panic_the_host() {
     );
     let code = wait_ready(&h);
     let secrets = derive(TAG, &code, DAY).unwrap();
-    let atk = nostr::Keys::generate();
+    let atk = nostr::prelude::Keys::generate();
     for session in [
         "aaaaaaa\u{20AC}bbbb".to_string(),
         "x".repeat(2000),
@@ -1595,11 +1603,11 @@ fn the_client_reads_close_reason_bytes_defensively() {
 /// Records every event a relay client publishes or receives.
 struct Spy {
     inner: crate::relay::FakeRelay,
-    seen: std::sync::Arc<std::sync::Mutex<Vec<nostr::Event>>>,
+    seen: std::sync::Arc<std::sync::Mutex<Vec<nostr::prelude::Event>>>,
 }
 
 impl RendezvousRelay for Spy {
-    fn publish(&self, ev: &nostr::Event) -> Result<(), String> {
+    fn publish(&self, ev: &nostr::prelude::Event) -> Result<(), String> {
         self.seen.lock().unwrap().push(ev.clone());
         self.inner.publish(ev)
     }
@@ -1609,7 +1617,7 @@ impl RendezvousRelay for Spy {
     fn unsubscribe(&self) -> Result<(), String> {
         self.inner.unsubscribe()
     }
-    fn try_recv(&self) -> Option<nostr::Event> {
+    fn try_recv(&self) -> Option<nostr::prelude::Event> {
         let ev = self.inner.try_recv()?;
         self.seen.lock().unwrap().push(ev.clone());
         Some(ev)
@@ -1693,7 +1701,7 @@ fn m6_junk_answers_cannot_push_the_real_answer_out() {
     // way to pass is to see the *other* answer behind the junk: the test no
     // longer depends on the impostor answering second, and needs no delay
     // that load could stretch past the settle window (review-ipv6-1 I5).
-    let me = nostr::Keys::generate();
+    let me = nostr::prelude::Keys::generate();
     let impostor_host = spawn_on_path_host(c.app_tag.clone(), me.clone(), me.public_key());
     let stop = spawn_impostor_with_junk(
         &hub,
@@ -1739,8 +1747,8 @@ fn m6_junk_answers_cannot_push_the_real_answer_out() {
 fn spawn_answerer(
     hub: &FakeRelayHub,
     code: &str,
-    relay_keys: nostr::Keys,
-    host: nostr::PublicKey,
+    relay_keys: nostr::prelude::Keys,
+    host: nostr::prelude::PublicKey,
     candidates: Vec<Candidate>,
 ) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
     let relay = hub.client();
@@ -1789,8 +1797,8 @@ fn spawn_answerer(
 /// host's relay key, which is public (it signed the answer on the relay).
 fn spawn_on_path_host(
     app_tag: String,
-    identity: nostr::Keys,
-    real_relay: nostr::PublicKey,
+    identity: nostr::prelude::Keys,
+    real_relay: nostr::prelude::PublicKey,
 ) -> std::net::SocketAddr {
     let socket = loopback_fixture_socket();
     let addr = socket.local_addr().unwrap();
@@ -1829,11 +1837,11 @@ fn n1_an_on_path_host_naming_the_real_relay_key_is_refused() {
     let hub = FakeRelayHub::new();
     let c = cfg();
     let code = "ABCDEF";
-    let real_host = nostr::Keys::generate();
-    let real_relay = nostr::Keys::generate();
+    let real_host = nostr::prelude::Keys::generate();
+    let real_relay = nostr::prelude::Keys::generate();
     let attacker = spawn_on_path_host(
         c.app_tag.clone(),
-        nostr::Keys::generate(),
+        nostr::prelude::Keys::generate(),
         real_relay.public_key(),
     );
     let stop = spawn_answerer(
@@ -1903,14 +1911,14 @@ mod review_v2 {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
-    type Log = Arc<Mutex<Vec<nostr::Event>>>;
+    type Log = Arc<Mutex<Vec<nostr::prelude::Event>>>;
 
     /// Answers every offer on `code`, signed by `relay_keys`, with full control
     /// of the `host_pubkey` field. Records what it published.
     fn answerer(
         hub: &FakeRelayHub,
         code: &str,
-        relay_keys: nostr::Keys,
+        relay_keys: nostr::prelude::Keys,
         host_pubkey: String,
         candidates: Vec<Candidate>,
         log: Log,
@@ -1963,7 +1971,7 @@ mod review_v2 {
         /// exporter (what forwarding a real host's welcome amounts to).
         Foreign,
         /// Signed by `identity` but claiming `PublicKey` in `host_pubkey`.
-        Claim(nostr::PublicKey),
+        Claim(nostr::prelude::PublicKey),
         CloseWhenVerified(Arc<tokio::sync::Notify>),
     }
 
@@ -1987,8 +1995,8 @@ mod review_v2 {
     /// after `delay`. If the joiner then identifies itself, it is seated
     /// (`Accepted`), as an honest host would. Records all it receives.
     fn welcomer(
-        identity: nostr::Keys,
-        relay: nostr::PublicKey,
+        identity: nostr::prelude::Keys,
+        relay: nostr::prelude::PublicKey,
         mode: Mode,
         delay: Duration,
     ) -> (std::net::SocketAddr, Arc<Seen>) {
@@ -2075,7 +2083,7 @@ mod review_v2 {
     fn run_as(
         id: &Identity,
         host_pubkey: String,
-        relay: nostr::Keys,
+        relay: nostr::prelude::Keys,
         cands: Vec<Candidate>,
         log: Log,
     ) -> ClientEvent {
@@ -2090,7 +2098,7 @@ mod review_v2 {
 
     fn run(
         host_pubkey: String,
-        relay: nostr::Keys,
+        relay: nostr::prelude::Keys,
         cands: Vec<Candidate>,
         log: Log,
     ) -> ClientEvent {
@@ -2129,7 +2137,10 @@ mod review_v2 {
 
     #[test]
     fn rv2_positive_control_and_relays_never_see_the_named_identity() {
-        let (host, relay) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let (host, relay) = (
+            nostr::prelude::Keys::generate(),
+            nostr::prelude::Keys::generate(),
+        );
         let log: Log = Arc::default();
         let (at, seen) = welcomer(host.clone(), relay.public_key(), Mode::Own, Duration::ZERO);
         let (id, tells) = marked_joiner();
@@ -2162,9 +2173,9 @@ mod review_v2 {
     /// N1 variants (each refused), and N5: none of them learns who the joiner is.
     #[test]
     fn rv2_on_path_variants_without_the_host_secret_are_refused_and_learn_nothing() {
-        let real_host = nostr::Keys::generate();
-        let attacker = nostr::Keys::generate();
-        let cases: Vec<(&str, nostr::Keys, Mode)> = vec![
+        let real_host = nostr::prelude::Keys::generate();
+        let attacker = nostr::prelude::Keys::generate();
+        let cases: Vec<(&str, nostr::prelude::Keys, Mode)> = vec![
             (
                 "attacker signs as itself, names real relay key (orig N1)",
                 attacker.clone(),
@@ -2182,7 +2193,7 @@ mod review_v2 {
             ),
         ];
         for (what, signer, mode) in cases {
-            let relay = nostr::Keys::generate();
+            let relay = nostr::prelude::Keys::generate();
             let (at, seen) = welcomer(signer, relay.public_key(), mode, Duration::ZERO);
             let (id, tells) = marked_joiner();
             let ev = run_as(
@@ -2206,12 +2217,12 @@ mod review_v2 {
             ("forwarded welcome", Mode::Foreign),
             (
                 "claimed key",
-                Mode::Claim(nostr::Keys::generate().public_key()),
+                Mode::Claim(nostr::prelude::Keys::generate().public_key()),
             ),
         ] {
             let (at, seen) = welcomer(
-                nostr::Keys::generate(),
-                nostr::Keys::generate().public_key(),
+                nostr::prelude::Keys::generate(),
+                nostr::prelude::Keys::generate().public_key(),
                 mode,
                 Duration::ZERO,
             );
@@ -2262,8 +2273,8 @@ mod review_v2 {
 
     #[test]
     fn rv2_accepted_answer_with_missing_or_bad_host_pubkey_fails_closed() {
-        let host = nostr::Keys::generate();
-        let npub = nostr::ToBech32::to_bech32(&host.public_key()).unwrap();
+        let host = nostr::prelude::Keys::generate();
+        let npub = nostr::prelude::ToBech32::to_bech32(&host.public_key()).unwrap();
         for bad in [
             "".to_string(),
             "zz".to_string(),
@@ -2271,7 +2282,7 @@ mod review_v2 {
             npub,
             format!("02{}", host.public_key().to_hex()),
         ] {
-            let relay = nostr::Keys::generate();
+            let relay = nostr::prelude::Keys::generate();
             let (at, seen) = welcomer(host.clone(), relay.public_key(), Mode::Own, Duration::ZERO);
             let ev = run(bad.clone(), relay, vec![lan(at)], Arc::default());
             assert!(unverified(&ev), "{bad:?}: {ev:?}");
@@ -2284,8 +2295,11 @@ mod review_v2 {
     /// real host on the next candidate is found, and the squatter learns nothing.
     #[test]
     fn n4_a_lan_ip_squatter_ahead_of_the_real_host_is_skipped() {
-        let (host, attacker) = (nostr::Keys::generate(), nostr::Keys::generate());
-        let relay = nostr::Keys::generate();
+        let (host, attacker) = (
+            nostr::prelude::Keys::generate(),
+            nostr::prelude::Keys::generate(),
+        );
+        let relay = nostr::prelude::Keys::generate();
         let (real, real_seen) =
             welcomer(host.clone(), relay.public_key(), Mode::Own, Duration::ZERO);
         let (squat, squat_seen) = welcomer(attacker, relay.public_key(), Mode::Own, Duration::ZERO);
@@ -2313,7 +2327,10 @@ mod review_v2 {
         let c = cfg();
         let other = host(&c, &Identity::ephemeral(), room(4));
         let other_addr = local_addr(&other);
-        let (host_keys, relay) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let (host_keys, relay) = (
+            nostr::prelude::Keys::generate(),
+            nostr::prelude::Keys::generate(),
+        );
         let (real, real_seen) = welcomer(
             host_keys.clone(),
             relay.public_key(),
@@ -2342,14 +2359,14 @@ mod review_v2 {
         let c = cfg();
         let other = host(&c, &Identity::ephemeral(), room(4));
         let other_addr = local_addr(&other);
-        let relay = nostr::Keys::generate();
+        let relay = nostr::prelude::Keys::generate();
         let (squat, _) = welcomer(
-            nostr::Keys::generate(),
+            nostr::prelude::Keys::generate(),
             relay.public_key(),
             Mode::Own,
             Duration::ZERO,
         );
-        let real = nostr::Keys::generate().public_key().to_hex();
+        let real = nostr::prelude::Keys::generate().public_key().to_hex();
         let ev = run(
             real.clone(),
             relay.clone(),
@@ -2376,7 +2393,10 @@ mod review_v2 {
     /// a welcome, but only the winner is told who the joiner is.
     #[test]
     fn n4_a_host_reached_on_two_paths_sees_one_join() {
-        let (host, relay) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let (host, relay) = (
+            nostr::prelude::Keys::generate(),
+            nostr::prelude::Keys::generate(),
+        );
         // The delay lets the second dial connect before the first is welcomed.
         let (at, seen) = welcomer(
             host.clone(),
@@ -2397,8 +2417,8 @@ mod review_v2 {
 
     #[test]
     fn closed_verified_relay_then_failed_dial_ends_without_waiting_for_deadline() {
-        let host = nostr::Keys::generate();
-        let relay = nostr::Keys::generate().public_key();
+        let host = nostr::prelude::Keys::generate();
+        let relay = nostr::prelude::Keys::generate().public_key();
         let signal = Arc::new(tokio::sync::Notify::new());
         let (a, first) = welcomer(
             host.clone(),
@@ -2440,9 +2460,14 @@ mod review_v2 {
 
     #[test]
     fn parallel_relay_welcomes_disclose_identity_only_on_one_verified_path() {
-        let host = nostr::Keys::generate();
-        let relay = nostr::Keys::generate().public_key();
-        let (bad, rejected) = welcomer(nostr::Keys::generate(), relay, Mode::Own, Duration::ZERO);
+        let host = nostr::prelude::Keys::generate();
+        let relay = nostr::prelude::Keys::generate().public_key();
+        let (bad, rejected) = welcomer(
+            nostr::prelude::Keys::generate(),
+            relay,
+            Mode::Own,
+            Duration::ZERO,
+        );
         let (a, first) = welcomer(host.clone(), relay, Mode::Own, Duration::from_millis(60));
         let (b, second) = welcomer(host.clone(), relay, Mode::Own, Duration::from_millis(60));
         crate::runtime().block_on(async move {
@@ -2468,7 +2493,7 @@ mod review_v2 {
             assert!(idx == 1 || idx == 2);
             quic::client_identify(
                 &mut opened,
-                &nostr::Keys::generate(),
+                &nostr::prelude::Keys::generate(),
                 Some(MARKER),
                 &[],
                 None,
@@ -2489,7 +2514,10 @@ mod review_v2 {
 
     #[test]
     fn rv2_an_answer_replayed_from_an_earlier_session_is_ignored() {
-        let (host, relay) = (nostr::Keys::generate(), nostr::Keys::generate());
+        let (host, relay) = (
+            nostr::prelude::Keys::generate(),
+            nostr::prelude::Keys::generate(),
+        );
         let log: Log = Arc::default();
         let (at, _) = welcomer(host.clone(), relay.public_key(), Mode::Own, Duration::ZERO);
         // Session 1: a genuine answer, captured.
@@ -2502,7 +2530,7 @@ mod review_v2 {
         assert!(matches!(ev, ClientEvent::Connected { .. }), "{ev:?}");
         let old = log.lock().unwrap()[0].clone();
         // Unit level: another joiner key / session can't open it.
-        let k2 = nostr::Keys::generate();
+        let k2 = nostr::prelude::Keys::generate();
         assert!(open_answer(&k2, &old, "s2", unix_now()).is_err());
         // Session 2: nobody answers; the old answer is replayed onto the hub.
         let hub = FakeRelayHub::new();
@@ -2594,7 +2622,7 @@ fn w3_a_joiner_reaches_a_dual_stack_host_over_ipv6_loopback() {
 /// A host that runs on keys the app already holds is the key the joiner sees.
 #[test]
 fn a_host_built_from_existing_keys_presents_those_keys() {
-    let keys = nostr::Keys::generate();
+    let keys = nostr::prelude::Keys::generate();
     let expected = keys.public_key();
     let c = cfg();
     let h = host(&c, &Identity::from_keys(keys), room(4));
@@ -3339,7 +3367,7 @@ fn private_lan_ip() -> Option<std::net::Ipv4Addr> {
 /// holds the code would, and return the answer the host sends back.
 fn answer_to_offer(hub: &FakeRelayHub, code: &str, offered: Vec<Candidate>) -> Answer {
     let secrets = derive(TAG, code, DAY).unwrap();
-    let me = nostr::Keys::generate();
+    let me = nostr::prelude::Keys::generate();
     let relay = hub.client();
     relay
         .subscribe(TagFilter::one(
@@ -4233,7 +4261,7 @@ mod invites {
     }
 
     impl RendezvousRelay for Recording {
-        fn publish(&self, ev: &nostr::Event) -> Result<(), String> {
+        fn publish(&self, ev: &nostr::prelude::Event) -> Result<(), String> {
             self.inner.publish(ev)
         }
         fn subscribe(&self, filter: TagFilter) -> Result<(), String> {
@@ -4242,7 +4270,7 @@ mod invites {
         fn unsubscribe(&self) -> Result<(), String> {
             self.inner.unsubscribe()
         }
-        fn try_recv(&self) -> Option<nostr::Event> {
+        fn try_recv(&self) -> Option<nostr::prelude::Event> {
             let ev = self.inner.try_recv()?;
             self.signers.lock().unwrap().push(ev.pubkey);
             Some(ev)
@@ -4334,7 +4362,8 @@ mod invites {
                         sent_at: unix_now(),
                         host_pubkey: named.to_hex(),
                     };
-                    let out = seal_answer(&nostr::Keys::generate(), &ev.pubkey, &a).unwrap();
+                    let out =
+                        seal_answer(&nostr::prelude::Keys::generate(), &ev.pubkey, &a).unwrap();
                     relay.publish(&out).unwrap();
                 }
                 std::thread::sleep(Duration::from_millis(5));

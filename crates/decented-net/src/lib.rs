@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub use bytes::Bytes;
-pub use nostr::{Keys, PublicKey};
+pub use nostr::prelude::{Keys, PublicKey};
 
 mod bulk;
 mod client;

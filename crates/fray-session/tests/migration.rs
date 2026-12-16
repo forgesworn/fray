@@ -5,7 +5,7 @@
 //! real QUIC connection live in `fray-net`'s `tests/migration.rs`.
 
 use fray_session::migration::*;
-use nostr::Keys;
+use nostr::prelude::Keys;
 
 fn pair() -> (Context, Keys) {
     let host = Keys::generate();
@@ -9234,8 +9234,8 @@ fn resign(bytes: &[u8], signer: &Keys, edit: impl FnOnce(&mut Vec<u8>)) -> Vec<u
     h.update(b"fray/migration/control/v1\0");
     h.update(&body);
     let digest: [u8; 32] = h.finalize().into();
-    let signature = signer.sign_schnorr(&nostr::secp256k1::Message::from_digest(digest));
-    body.extend(signature.serialize());
+    let signature = signer.sign_schnorr(digest);
+    body.extend(signature.to_bytes());
     body
 }
 
@@ -10631,9 +10631,7 @@ fn resign_control(wire: &[u8], keys: &Keys) -> Vec<u8> {
     h.update(b"fray/migration/control/v1\0");
     h.update(body);
     let digest: [u8; 32] = h.finalize().into();
-    let signature = keys
-        .sign_schnorr(&nostr::secp256k1::Message::from_digest(digest))
-        .serialize();
+    let signature = keys.sign_schnorr(digest).to_bytes();
     let mut out = body.to_vec();
     out.extend(signature);
     out

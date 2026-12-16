@@ -17,7 +17,8 @@ hex = "0.4"
 if-addrs = "0.13"
 igd-next = "0.17.1"
 log = "0.4"
-nostr = { version = "=0.44.8", features = ["nip44"] }
+nostr = { version = "=0.45.11", features = ["nip44", "os-rng"] }
+secp256k1 = { version = "0.30", default-features = false, features = ["alloc"] }
 quinn = "0.11"
 rcgen = "0.13"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }

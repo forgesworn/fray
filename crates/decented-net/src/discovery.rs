@@ -4,7 +4,8 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
-use nostr::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, Timestamp};
+use nostr::prelude::FinalizeEvent;
+use nostr::prelude::{Event, EventBuilder, EventId, Keys, Kind, PublicKey, Tag, Timestamp};
 
 use crate::relay::{MultiRelay, RendezvousRelay, TagFilter};
 use crate::{ClientHandle, Identity, InviteId, NetConfig, NET_PROTOCOL_VERSION};
@@ -38,7 +39,7 @@ pub fn announce(app_tag: &str, host: &Keys, waiting: u8) -> Result<Event, String
     }
     EventBuilder::new(Kind::Custom(KIND_HOST_ANNOUNCEMENT), waiting.to_string())
         .tag(Tag::parse(["t", app_tag]).map_err(|error| error.to_string())?)
-        .sign_with_keys(host)
+        .finalize(host)
         .map_err(|error| format!("sign public host announcement: {error}"))
 }
 
@@ -306,7 +307,7 @@ impl PublicRoom {
         let seats = seats.min(MAX_ADVERTISED_SEATS);
         EventBuilder::new(Kind::Custom(KIND_ROOM_ANNOUNCEMENT), seats.to_string())
             .tags([topic, Tag::public_key(self.keys.public_key())])
-            .sign_with_keys(host)
+            .finalize(host)
             .map_err(|e| e.to_string())
     }
 }
@@ -556,7 +557,7 @@ mod tests {
             EventBuilder::new(Kind::Custom(kind), content)
                 .tags(tags)
                 .custom_created_at(Timestamp::from(200))
-                .sign_with_keys(&keys)
+                .finalize(&keys)
                 .unwrap()
         };
         let mut event = signed(24786, vec![Tag::hashtag(app)], "7");

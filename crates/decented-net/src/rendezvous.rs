@@ -14,7 +14,8 @@
 //!
 //! Adapted from Axe'n'Stax `rendezvous/payload.rs` + `verify.rs` (MIT).
 
-use nostr::{Event, EventBuilder, Keys, Kind, PublicKey, Tag};
+use nostr::prelude::FinalizeEvent;
+use nostr::prelude::{Event, EventBuilder, Keys, Kind, PublicKey, Tag};
 
 pub const KIND_JOIN_OFFER: u16 = 20910;
 pub const KIND_JOIN_ANSWER: u16 = 20911;
@@ -110,7 +111,7 @@ fn seal<T: serde::Serialize>(
     .map_err(|e| format!("nip44 encrypt: {e}"))?;
     EventBuilder::new(Kind::Custom(kind), ciphertext)
         .tags([tag])
-        .sign_with_keys(sender)
+        .finalize(sender)
         .map_err(|e| format!("sign: {e}"))
 }
 

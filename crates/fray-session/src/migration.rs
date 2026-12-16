@@ -10,8 +10,8 @@ pub use crate::checkpoint::{
 };
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use nostr::secp256k1::{schnorr::Signature, Message};
-use nostr::{Keys, PublicKey};
+use nostr::prelude::{Keys, PublicKey};
+use secp256k1::{schnorr::Signature, Secp256k1, VerifyOnly};
 use sha2::{Digest as _, Sha256};
 
 pub type SessionId = [u8; 16];
@@ -37,16 +37,20 @@ fn hash(label: &[u8], bytes: &[u8]) -> Hash {
     h.update(bytes);
     h.finalize().into()
 }
+static VERIFIER: std::sync::LazyLock<Secp256k1<VerifyOnly>> =
+    std::sync::LazyLock::new(Secp256k1::verification_only);
+
+// BIP-340 over the 32-byte digest itself, which is what Message::from_digest signed before nostr 0.45.
 fn sign(keys: &Keys, digest: Hash) -> SignatureBytes {
-    keys.sign_schnorr(&Message::from_digest(digest)).serialize()
+    keys.sign_schnorr(digest).to_bytes()
 }
 fn verify(key: RuntimeKey, digest: Hash, sig: SignatureBytes) -> Result<()> {
     let key = PublicKey::from_slice(&key).map_err(|_| Error::Unauthorized)?;
     let sig = Signature::from_slice(&sig).map_err(|_| Error::Unauthorized)?;
-    nostr::SECP256K1
+    VERIFIER
         .verify_schnorr(
             &sig,
-            &Message::from_digest(digest),
+            &digest,
             &key.xonly().map_err(|_| Error::Unauthorized)?,
         )
         .map_err(|_| Error::Unauthorized)
