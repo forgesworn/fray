@@ -514,14 +514,16 @@ pub enum PathKind {
 pub enum Admission {
     /// The room code.
     Code,
-    /// The LAN beacon token (a LAN join, or [`join_addr`] with
-    /// [`HostHandle::lan_token`]).
+    /// The LAN beacon token, proved from a source on the local network (a
+    /// LAN join, or [`join_addr`] with [`HostHandle::lan_token`] from there).
     Lan,
     /// The invite with this id (see [`HostHandle::add_invite`]).
     Invite(InviteId),
     /// The LAN token proved over a path that is not a person's own LAN join:
-    /// a Bluetooth [`VirtualLink`], or a session-bound reconnect during a host
-    /// handover. Who may join is then the session policy's decision, not the
+    /// a Bluetooth [`VirtualLink`], a session-bound reconnect during a host
+    /// handover, or a connection from a source off the local network (the
+    /// token is in the cleartext beacon, so hearing one is not being on the
+    /// LAN). Who may join is then the session policy's decision, not the
     /// token's. A session-bound hello that proves the room code or an invite
     /// is still reported as [`Admission::Code`] or [`Admission::Invite`].
     Other,

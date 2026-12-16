@@ -265,6 +265,29 @@ fn one_port_serves_two_apps_with_two_rooms_each_and_joins_land_where_they_proved
 
 /// Acceptance 3: one room shuts down, the other three keep serving (their
 /// peers stay and new joins land), and a new room opens on the same port.
+/// A LAN token proved on the shared listener (the demuxed path) from off the
+/// LAN is reported as `Other`; from the LAN it is still `Lan`.
+#[test]
+fn a_lan_token_proved_from_off_the_lan_is_not_a_lan_join_on_a_listener() {
+    for (loopback_is_lan, want) in [(false, Admission::Other), (true, Admission::Lan)] {
+        let l = Listener::bind(ListenerConfig {
+            stun: Vec::new(),
+            upnp: false,
+            lan_allow_loopback: loopback_is_lan,
+            ..ListenerConfig::new()
+        })
+        .unwrap();
+        let h = open_lan(&l, APP_A);
+        let id = Identity::ephemeral();
+        let cl = join_addr(&app(APP_A), &id, addr(&l), &h.lan_token());
+        connected(&cl);
+        let (_, pubkey, by) = joined(&h);
+        assert_eq!(pubkey, id.pubkey());
+        assert_eq!(by, want, "loopback counted as LAN: {loopback_is_lan}");
+        l.shutdown();
+    }
+}
+
 #[test]
 fn shutting_one_room_down_leaves_the_others_serving_and_a_new_room_opens() {
     let l = listener();

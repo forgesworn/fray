@@ -16,7 +16,7 @@ Sources below are relative to `crates/decented-net/src/`. Twang and Stampede kee
 | Lossy messages | QUIC datagrams with payload at most 1024 bytes; no game-level delivery or ordering guarantee | `quic.rs`, `lib.rs` |
 | Room capacity | 2–8 configured players, including one local host seat; at most 7 remote connections in the initial extraction | `host.rs`, `lib.rs` |
 | LAN discovery | Default UDP port 7715; fixed magic followed by JSON beacon; app/version filtering; browser entries expire after 5 seconds | `lan.rs`, `lib.rs` |
-| LAN identity | Beacon token admits nearby joiners; dial uses the packet's source IP and advertised QUIC port, not an arbitrary address claimed inside JSON | `lan.rs`, `client.rs` |
+| LAN identity | Beacon token admits nearby joiners (proved from a source off the LAN it is reported as `Admission::Other`, not `Lan`); dial uses the packet's source IP and advertised QUIC port, not an arbitrary address claimed inside JSON | `lan.rs`, `client.rs` |
 | Identity metadata | Optional raw persona attestation, at most 2048 bytes; up to three sanitised public `wss://` inbox relay URLs, covered by connection proofs | `identity.rs`, `quic.rs` |
 | Resource bounds | Reliable receive queue 256 messages per peer; lossy receive queue 64; overflow disconnects or drops according to delivery class | `host.rs`, `client.rs`, `quic.rs` |
 | Virtual transport | Caller-supplied bounded byte links carry QUIC packets; used by the games' Bluetooth integration and tests | `virt.rs` |
