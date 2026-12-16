@@ -3116,7 +3116,45 @@ fn the_hooked_lan_endpoint_serves_local_sources_only() {
         &h.lan_token(),
     );
     wait_client(&online, 10, |e| matches!(e, ClientEvent::Connected { .. }));
+    // ... but a LAN token proved from a non-local source is no LAN join.
+    let HostEvent::PeerJoined { admitted_by, .. } =
+        wait_host(&h, 10, |e| matches!(e, HostEvent::PeerJoined { .. }))
+    else {
+        unreachable!()
+    };
+    assert_eq!(admitted_by, Admission::Other);
     h.shutdown();
+}
+
+/// The LAN token travels in the cleartext beacon, so proving it from a source
+/// off the LAN is reported as `Other`, not as a LAN join; from the LAN it is
+/// still `Lan`. Loopback stands in for an internet source when the knob says
+/// it is not local.
+#[test]
+fn a_lan_token_proved_from_off_the_lan_is_not_a_lan_join() {
+    for (loopback_is_lan, want) in [(false, Admission::Other), (true, Admission::Lan)] {
+        let mut c = cfg();
+        c.lan_allow_loopback = loopback_is_lan;
+        let h = host(&c, &Identity::ephemeral(), room(4));
+        let addr = local_addr(&h);
+        let id = Identity::ephemeral();
+        let cl = join_addr(&cfg(), &id, addr, &h.lan_token());
+        wait_client(&cl, 10, |e| matches!(e, ClientEvent::Connected { .. }));
+        let HostEvent::PeerJoined {
+            pubkey,
+            admitted_by,
+            ..
+        } = wait_host(&h, 10, |e| matches!(e, HostEvent::PeerJoined { .. }))
+        else {
+            unreachable!()
+        };
+        assert_eq!(pubkey, id.pubkey());
+        assert_eq!(
+            admitted_by, want,
+            "loopback counted as LAN: {loopback_is_lan}"
+        );
+        h.shutdown();
+    }
 }
 
 #[test]

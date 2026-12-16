@@ -534,6 +534,10 @@ impl Listener {
             Some(placement),
             false,
             move |code, room, shared, cmd_rx| {
+                #[cfg(test)]
+                shared
+                    .lan_allow_loopback
+                    .store(cfg.lan_allow_loopback, Ordering::Relaxed);
                 HostTask {
                     cfg,
                     room,

@@ -93,7 +93,13 @@ A QUIC dial is admitted only if its hello proves an **admission token**:
   today or yesterday.
 - **LAN joins:** a random 32-byte token in the LAN beacon. Being on the same
   network counts as being in the room. The token rotates whenever the room
-  opens or closes, so a token heard in an earlier lobby stops working.
+  opens or closes, so a token heard in an earlier lobby stops working. The
+  beacon is cleartext, so anyone who hears it holds the token: a LAN token
+  proved from a source off the local network (an address `is_lan_ip` does
+  not accept) is still admitted but reported as `Admission::Other`, never
+  `Lan`. A LAN with public addressing fails closed the same way. The host
+  judges the connection's real source, not the path the hello claims, so an
+  app can give the LAN door a looser rule than its other doors.
 
 The token never crosses the wire. The hello carries
 `sha256("decented-net-admit-v2" || token || tls_exporter)`, which is bound to

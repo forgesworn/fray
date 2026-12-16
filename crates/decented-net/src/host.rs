@@ -136,6 +136,11 @@ pub(crate) struct Shared {
     /// 0 = no override.
     #[cfg(test)]
     test_day: AtomicU64,
+    /// Tests only: whether a loopback source counts as on the LAN when a LAN
+    /// token proof is judged ([`NetConfig`]'s `lan_allow_loopback`, copied
+    /// in before the room serves anyone).
+    #[cfg(test)]
+    pub(crate) lan_allow_loopback: AtomicBool,
     /// Each connected peer's identity key (for the kick deny-list).
     peer_keys: Mutex<HashMap<PeerId, PublicKey>>,
     /// Identity keys kicked from this room; refused for the room's life.
@@ -214,6 +219,20 @@ pub(crate) struct AnswerKeys {
 }
 
 impl Shared {
+    /// Whether a connection from `remote` comes from the local network, so a
+    /// LAN token it proves may count as a LAN join: an address
+    /// [`is_lan_ip`](crate::nat::candidates::is_lan_ip) accepts, the test the
+    /// hooked LAN endpoint applies. A LAN with public addressing fails closed
+    /// (its joins are reported as `Other`).
+    fn source_is_lan(&self, remote: SocketAddr) -> bool {
+        let ip = crate::nat::addr::canonical(remote).ip();
+        #[cfg(test)]
+        if ip.is_loopback() && !self.lan_allow_loopback.load(Ordering::Relaxed) {
+            return false;
+        }
+        crate::nat::candidates::is_lan_ip(ip)
+    }
+
     /// Remember the key that signed the answer to join session `session`.
     fn record_answer_key(&self, session: &str, key: PublicKey) {
         let Ok(mut keys) = self.answer_keys.lock() else {
@@ -616,6 +635,10 @@ fn host_inner(
         cfg.host_limits(),
         None,
         move |code, room, shared, cmd_rx| {
+            #[cfg(test)]
+            shared
+                .lan_allow_loopback
+                .store(cfg.lan_allow_loopback, Ordering::Relaxed);
             HostTask {
                 cfg,
                 room,
@@ -686,6 +709,10 @@ pub(crate) fn start_session_endpoint(
         cfg.host_limits(),
         Some((code, policy)),
         move |code, room, shared, cmd_rx| {
+            #[cfg(test)]
+            shared
+                .lan_allow_loopback
+                .store(cfg.lan_allow_loopback, Ordering::Relaxed);
             HostTask {
                 cfg,
                 room,
@@ -796,6 +823,8 @@ where
         before_registration: Mutex::new(None),
         #[cfg(test)]
         test_day: AtomicU64::new(0),
+        #[cfg(test)]
+        lan_allow_loopback: AtomicBool::new(true),
         peer_keys: Mutex::new(HashMap::new()),
         denied: Mutex::new(HashSet::new()),
         tokens: Mutex::new(Tokens {
@@ -2921,10 +2950,17 @@ pub(crate) async fn accept_arriving(arriving: Arriving, shared: Arc<Shared>) {
         // The token the hello proved, to re-check when the peer is seated.
         let proved = tokens[which];
         // The LAN token is what a virtual link and a session-bound reconnect
-        // prove; neither is a person's own join, so they are `Other`.
+        // prove; neither is a person's own join, so they are `Other`. Nor is
+        // a LAN token proved from off the LAN: the token travels in the
+        // cleartext beacon, so anyone who heard one could otherwise come in
+        // through the LAN door from anywhere. Judged here, on the real
+        // source (never the hello's claimed path), so every endpoint and the
+        // shared listener are covered.
         let admitted_by = match tokens[which].0 {
             Admission::Lan
-                if shared.path_override == Some(PathKind::Virtual) || hello.migration.is_some() =>
+                if shared.path_override == Some(PathKind::Virtual)
+                    || hello.migration.is_some()
+                    || !shared.source_is_lan(remote) =>
             {
                 Admission::Other
             }
