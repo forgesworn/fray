@@ -177,9 +177,9 @@ fn parse_frame_where(text: &str, ours: impl Fn(&str) -> bool) -> Frame {
     let s = |i: usize| arr.get(i).and_then(|x| x.as_str());
     match arr.first().and_then(|x| x.as_str()) {
         Some("EVENT") if s(1).is_some_and(&ours) => match arr.get(2) {
-            Some(v) => match serde_json::from_value::<Event>(v.clone()) {
-                Ok(ev) => Frame::Event(Box::new(ev)),
-                Err(_) => Frame::Other,
+            Some(v) => match crate::strict_hex::event(v) {
+                Some(ev) => Frame::Event(Box::new(ev)),
+                None => Frame::Other,
             },
             None => Frame::Other,
         },
@@ -755,7 +755,7 @@ async fn relay_worker(
                                 if !accepted {
                                     log::warn!("{}", rejected_line(&urls[i], &id));
                                 }
-                                let sent = EventId::from_hex(&id).ok().and_then(|id| {
+                                let sent = crate::strict_hex::event_id(&id).and_then(|id| {
                                     recent_offers.iter().position(|&entry| entry == (i, id))
                                 });
                                 if let Some(sent) = sent {
@@ -875,6 +875,23 @@ mod tests {
         assert_eq!(v[2]["since"], 7);
         let c: serde_json::Value = serde_json::from_str(&close_frame("rz")).unwrap();
         assert_eq!(c, serde_json::json!(["CLOSE", "rz"]));
+    }
+
+    #[test]
+    fn events_with_wrong_length_hex_are_not_frames() {
+        let e = ev(1, "t", "a");
+        let mut v = serde_json::to_value(&e).unwrap();
+        let pk = e.pubkey.to_hex();
+        for bad in [String::new(), pk[..62].to_string(), format!("{pk}ab")] {
+            v["pubkey"] = bad.clone().into();
+            assert!(
+                matches!(
+                    parse_frame(&format!("[\"EVENT\",\"rz\",{v}]"), "rz"),
+                    Frame::Other
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]

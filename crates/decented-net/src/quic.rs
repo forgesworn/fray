@@ -785,9 +785,11 @@ pub(crate) fn verify_welcome(
     // `check_inbox_relays` errors are our own fixed text (a count and a rule),
     // never the peer's strings, so they can pass through as they are.
     crate::identity::check_inbox_relays(&w.inbox_relays).map_err(|e| format!("welcome: {e}"))?;
-    let pk = PublicKey::from_hex(&w.host_pubkey).map_err(|e| malformed("host pubkey", &e))?;
+    let pk = crate::strict_hex::public_key(&w.host_pubkey)
+        .ok_or_else(|| malformed("host pubkey", &"not 64 hex digits"))?;
     let xonly = pk.xonly().map_err(|e| malformed("host pubkey", &e))?;
-    let relay_key = PublicKey::from_hex(&w.relay_key).map_err(|e| malformed("relay key", &e))?;
+    let relay_key = crate::strict_hex::public_key(&w.relay_key)
+        .ok_or_else(|| malformed("relay key", &"not 64 hex digits"))?;
     let sig: Signature = w
         .sig
         .parse()
@@ -1010,7 +1012,8 @@ fn parse_identify(frame: &[u8]) -> Result<Identify, String> {
 
 /// The key and signature a joiner's identity frame names, or a fixed phrase.
 fn identify_keys(id: &Identify) -> Result<(PublicKey, XOnlyPublicKey, Signature), String> {
-    let pk = PublicKey::from_hex(&id.pubkey).map_err(|e| malformed("identity pubkey", &e))?;
+    let pk = crate::strict_hex::public_key(&id.pubkey)
+        .ok_or_else(|| malformed("identity pubkey", &"not 64 hex digits"))?;
     let xonly = pk.xonly().map_err(|e| malformed("identity pubkey", &e))?;
     let sig: Signature = id
         .sig
@@ -2042,6 +2045,24 @@ mod tests {
             &identify_keys(&bad).unwrap_err(),
             "identity signature: malformed",
         );
+    }
+
+    #[test]
+    fn an_identity_key_of_the_wrong_length_is_malformed() {
+        let keys = Keys::generate();
+        let pk = keys.public_key().to_hex();
+        for bad in [String::new(), pk[..62].to_string(), format!("{pk}ab")] {
+            let id = Identify {
+                pubkey: bad.clone(),
+                sig: keys.sign_schnorr([1u8; 32]).to_string(),
+                attestation: None,
+                inbox_relays: Vec::new(),
+            };
+            assert_fixed(
+                &identify_keys(&id).unwrap_err(),
+                "identity pubkey: malformed",
+            );
+        }
     }
 
     #[test]

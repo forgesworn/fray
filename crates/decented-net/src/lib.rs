@@ -29,6 +29,7 @@ mod identity;
 pub mod ifaces;
 mod lan;
 mod listener;
+mod strict_hex;
 pub use fray_session::migration;
 pub mod nat;
 pub mod netbind;
