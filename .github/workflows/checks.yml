@@ -14,7 +14,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  FRAY_RUST_TOOLCHAIN: '1.94.1'
+  FRAY_RUST_TOOLCHAIN: '1.95.0'
 
 jobs:
   discovery-go:

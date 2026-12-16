@@ -26,7 +26,7 @@ use std::time::{Duration, Instant};
 
 use decented_relays::{RelayPool, WRITE_FANOUT};
 use futures_util::{SinkExt, StreamExt};
-use nostr::{Event, EventId, Kind};
+use nostr::prelude::{Event, EventId, Kind};
 use serde_json::json;
 use tokio_tungstenite::tungstenite::Message;
 
@@ -177,9 +177,9 @@ fn parse_frame_where(text: &str, ours: impl Fn(&str) -> bool) -> Frame {
     let s = |i: usize| arr.get(i).and_then(|x| x.as_str());
     match arr.first().and_then(|x| x.as_str()) {
         Some("EVENT") if s(1).is_some_and(&ours) => match arr.get(2) {
-            Some(v) => match serde_json::from_value::<Event>(v.clone()) {
-                Ok(ev) => Frame::Event(Box::new(ev)),
-                Err(_) => Frame::Other,
+            Some(v) => match crate::strict_hex::event(v) {
+                Some(ev) => Frame::Event(Box::new(ev)),
+                None => Frame::Other,
             },
             None => Frame::Other,
         },
@@ -201,7 +201,7 @@ fn sub_since() -> u64 {
 
 fn tag_matches(ev: &Event, f: &TagFilter) -> bool {
     let letter = f.letter.to_string();
-    ev.kind == nostr::Kind::Custom(f.kind)
+    ev.kind == nostr::prelude::Kind::Custom(f.kind)
         && ev.tags.iter().any(|t| {
             let s = t.as_slice();
             s.len() >= 2 && s[0] == letter && f.values.iter().any(|v| *v == s[1])
@@ -327,8 +327,8 @@ impl RendezvousRelay for FakeRelay {
 /// first. `true` = this event may be queued.
 fn admit_event(
     ev: &Event,
-    seen: &mut std::collections::HashSet<nostr::EventId>,
-    per_author: &mut std::collections::HashMap<nostr::PublicKey, (u32, Instant)>,
+    seen: &mut std::collections::HashSet<nostr::prelude::EventId>,
+    per_author: &mut std::collections::HashMap<nostr::prelude::PublicKey, (u32, Instant)>,
 ) -> bool {
     if seen.len() > 4096 {
         seen.clear();
@@ -561,8 +561,9 @@ async fn relay_worker(
     let mut dropped = 0usize;
     let mut accept: Option<AcceptFn> = None;
     // The same event arrives once per relay; queue it once.
-    let mut seen_ids: std::collections::HashSet<nostr::EventId> = std::collections::HashSet::new();
-    let mut per_author: std::collections::HashMap<nostr::PublicKey, (u32, Instant)> =
+    let mut seen_ids: std::collections::HashSet<nostr::prelude::EventId> =
+        std::collections::HashSet::new();
+    let mut per_author: std::collections::HashMap<nostr::prelude::PublicKey, (u32, Instant)> =
         std::collections::HashMap::new();
     let mut using_defaults = false;
 
@@ -754,7 +755,7 @@ async fn relay_worker(
                                 if !accepted {
                                     log::warn!("{}", rejected_line(&urls[i], &id));
                                 }
-                                let sent = EventId::from_hex(&id).ok().and_then(|id| {
+                                let sent = crate::strict_hex::event_id(&id).and_then(|id| {
                                     recent_offers.iter().position(|&entry| entry == (i, id))
                                 });
                                 if let Some(sent) = sent {
@@ -811,7 +812,8 @@ fn dial_error_text(raw: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nostr::{EventBuilder, Keys, Kind, Tag};
+    use nostr::prelude::FinalizeEvent;
+    use nostr::prelude::{EventBuilder, Keys, Kind, Tag};
 
     #[test]
     fn a_dial_error_is_cleaned_then_capped_for_the_public_health_text() {
@@ -835,7 +837,7 @@ mod tests {
     fn ev(kind: u16, letter: &str, value: &str) -> Event {
         EventBuilder::new(Kind::Custom(kind), "x")
             .tags([Tag::parse([letter, value]).unwrap()])
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap()
     }
 
@@ -873,6 +875,23 @@ mod tests {
         assert_eq!(v[2]["since"], 7);
         let c: serde_json::Value = serde_json::from_str(&close_frame("rz")).unwrap();
         assert_eq!(c, serde_json::json!(["CLOSE", "rz"]));
+    }
+
+    #[test]
+    fn events_with_wrong_length_hex_are_not_frames() {
+        let e = ev(1, "t", "a");
+        let mut v = serde_json::to_value(&e).unwrap();
+        let pk = e.pubkey.to_hex();
+        for bad in [String::new(), pk[..62].to_string(), format!("{pk}ab")] {
+            v["pubkey"] = bad.clone().into();
+            assert!(
+                matches!(
+                    parse_frame(&format!("[\"EVENT\",\"rz\",{v}]"), "rz"),
+                    Frame::Other
+                ),
+                "{bad:?}"
+            );
+        }
     }
 
     #[test]
@@ -936,7 +955,7 @@ mod tests {
         let mut ok = 0;
         for i in 0..(PER_AUTHOR_MAX + 10) {
             let e = EventBuilder::new(Kind::Custom(20911), format!("{i}"))
-                .sign_with_keys(&k)
+                .finalize(&k)
                 .unwrap();
             ok += admit_event(&e, &mut seen, &mut per) as u32;
         }
@@ -980,7 +999,7 @@ mod tests {
             b.publish(
                 &EventBuilder::new(Kind::Custom(20911), "junk")
                     .tags([Tag::parse(["p", "me"]).unwrap()])
-                    .sign_with_keys(&Keys::generate())
+                    .finalize(&Keys::generate())
                     .unwrap(),
             )
             .unwrap();
@@ -989,7 +1008,7 @@ mod tests {
         b.publish(
             &EventBuilder::new(Kind::Custom(20911), "good")
                 .tags([Tag::parse(["p", "me"]).unwrap()])
-                .sign_with_keys(&Keys::generate())
+                .finalize(&Keys::generate())
                 .unwrap(),
         )
         .unwrap();
@@ -1069,7 +1088,7 @@ mod tests {
     fn tagged(content: &str) -> Event {
         EventBuilder::new(Kind::Custom(20911), content)
             .tags([Tag::parse(["p", "me"]).unwrap()])
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap()
     }
 
@@ -1100,7 +1119,7 @@ mod tests {
     fn tagged_with(value: &str) -> Event {
         EventBuilder::new(Kind::Custom(20911), "x")
             .tags([Tag::parse(["p", value]).unwrap()])
-            .sign_with_keys(&Keys::generate())
+            .finalize(&Keys::generate())
             .unwrap()
     }
 

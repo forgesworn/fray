@@ -17,7 +17,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 
 pub use bytes::Bytes;
-pub use nostr::{Keys, PublicKey};
+pub use nostr::prelude::{Keys, PublicKey};
 
 mod bulk;
 mod client;
@@ -29,6 +29,7 @@ mod identity;
 pub mod ifaces;
 mod lan;
 mod listener;
+mod strict_hex;
 pub use fray_session::migration;
 pub mod nat;
 pub mod netbind;

@@ -7,7 +7,7 @@ use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use bytes::Bytes;
-use nostr::{Keys, PublicKey};
+use nostr::prelude::{Keys, PublicKey};
 
 use crate::nat::candidates::{dialable, parse_addrs};
 use crate::quic::{self, close, Ended, Inbound, Link};
@@ -945,11 +945,8 @@ fn host_matches_answer(proof: &quic::HostProof, found: &Found) -> Result<(), Str
 
 /// [`host_matches_answer`] on the answer's named identity (hex) and signer.
 fn host_matches(proof: &quic::HostProof, named: &str, signer: &PublicKey) -> Result<(), String> {
-    let named = PublicKey::from_hex(named).map_err(|e| {
-        log::debug!(
-            "[join] the answer's host identity: {}",
-            quic::log_detail(&e)
-        );
+    let named = crate::strict_hex::public_key(named).ok_or_else(|| {
+        log::debug!("[join] the answer's host identity is not 64 hex digits");
         "the answer names no valid host identity".to_string()
     })?;
     if proof.pubkey != named {
@@ -1046,14 +1043,14 @@ async fn find_host(
     // host) may take a queue slot, so a flood of junk can never push out the
     // real one.
     let (k, sess) = (keys.clone(), session.to_string());
-    let decode = move |keys: &Keys, ev: &nostr::Event, session: &str| {
+    let decode = move |keys: &Keys, ev: &nostr::prelude::Event, session: &str| {
         let now = crate::unix_now();
         match room_key {
             Some(room) => open_public_answer(keys, room, ev, session, now),
             None => open_answer(keys, ev, session, now).map(|answer| (answer, None)),
         }
     };
-    relay.set_accept(Some(Arc::new(move |ev: &nostr::Event| {
+    relay.set_accept(Some(Arc::new(move |ev: &nostr::prelude::Event| {
         decode(&k, ev, &sess).is_ok_and(|(a, _)| names_pinned_host(&a, pinned.as_ref()))
     })));
     // The answer subscription goes first: answers are ephemeral and never stored.
@@ -1149,7 +1146,8 @@ fn refusal_text(word: Option<&str>) -> String {
 /// Whether `answer` may be acted on given the invite's pinned host: always
 /// for a code join (`None`), otherwise only if it names exactly that key.
 fn names_pinned_host(answer: &Answer, pinned: Option<&PublicKey>) -> bool {
-    pinned.is_none_or(|key| PublicKey::from_hex(&answer.host_pubkey).ok().as_ref() == Some(key))
+    pinned
+        .is_none_or(|key| crate::strict_hex::public_key(&answer.host_pubkey).as_ref() == Some(key))
 }
 
 /// A valid answer to our session (the pre-queue check already opened it)

@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use nostr::{Keys, PublicKey, SecretKey, ToBech32};
+use nostr::prelude::{Keys, PublicKey, SecretKey, ToBech32};
 
 const FILE_NAME: &str = "identity.key";
 
