@@ -427,7 +427,7 @@ impl MultiRelay {
     pub fn start_in(pool: Arc<RelayPool>, urls: Vec<String>, fallback: bool) -> MultiRelay {
         // rustls needs a process-wide crypto provider for wss://. Installing
         // one fails harmlessly when the app (or another crate) already did.
-        let _ = rustls::crypto::ring::default_provider().install_default();
+        let _ = crate::quic::ring_provider().install_default();
         let (cmd_tx, cmd_rx) = tokio::sync::mpsc::unbounded_channel::<Cmd>();
         let (ev_tx, ev_rx) = mpsc::sync_channel::<Event>(EVENT_QUEUE);
         let connected = Arc::new(AtomicUsize::new(0));
