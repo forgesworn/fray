@@ -161,15 +161,24 @@ to that device's monotonic clock. Samples include warm-up. Use the fresh
 arrival counts for the measurement window to check qualification. A pause
 in the game loop can also delay a sample.
 
-Match each client's `snapshot_arrivals` to its host seat's
-`snapshot_submissions` by sequence number. The host records the loop time
-carried by the snapshot and the time just before handing it to Fray. The
-client records when its loop polls each fresh snapshot from Fray. These
-traces include warm-up and are written after the run. Subtract the two
-host timestamps to measure delay in the host loop. To compare timestamps
-across the host and client, apply the clock bounds in `freshness`. The
-resulting interval includes Fray's queues, the network and the client's
-polling delay.
+Match `snapshot_submissions` on each host seat to `snapshot_arrivals` on
+the corresponding client by sequence number. Do the reverse for
+`input_submissions` and `input_arrivals`. The traces include warm-up and
+record only fresh arrivals. They are written after the run.
+
+- Subtract the sender's `due_us` from its `tick_us` to see how late the
+  loop ran. A late loop can skip deadlines. Only actual submissions have
+  sequence numbers. Subtract the tick from `submit_us` for the remaining
+  work before handing the update to Fray.
+- Subtract the receiver's `read_us` from its `poll_us` for time waiting
+  to be polled after Fray read the datagram from QUIC. A missing timestamp
+  (for example, a read before the measurement clock started) is null.
+- To bound the time from submission to read, take read minus submit.
+  For snapshots subtract the upper and lower bounds of
+  `freshness.clock_offset` (client time minus host time), respectively.
+  For inputs add the lower and upper bounds. Without clock bounds, compare
+  only times on the same device. The interval includes QUIC queues and
+  transport task scheduling as well as time on the network.
 
 ### Field routes and competing upload
 

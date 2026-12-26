@@ -293,6 +293,9 @@ pub struct SnapshotArrival {
     pub sequence: u64,
     /// Host loop time carried in the snapshot.
     pub host_tick_us: u64,
+    /// Elapsed client time at the Fray read, if timing was enabled and
+    /// the datagram did not arrive before the client clock started.
+    pub client_read_us: Option<u64>,
     /// Client time when polling the snapshot from Fray.
     pub client_poll_us: u64,
 }
@@ -325,10 +328,17 @@ impl ClientTrace {
     }
 
     /// Record only arrivals that advanced the newest state seen by the game.
-    pub(crate) fn fresh(&mut self, sequence: u64, host_tick_us: u64, client_poll_us: u64) {
+    pub(crate) fn fresh(
+        &mut self,
+        sequence: u64,
+        host_tick_us: u64,
+        client_poll_us: u64,
+        client_read_us: Option<u64>,
+    ) {
         self.arrivals.push(SnapshotArrival {
             sequence,
             host_tick_us,
+            client_read_us,
             client_poll_us,
         });
     }
@@ -436,7 +446,7 @@ mod tests {
         .into_iter()
         .enumerate()
         {
-            trace.fresh(seq as u64, sent, polled);
+            trace.fresh(seq as u64, sent, polled, None);
         }
         let recovery = trace.recovery(100, 300, &(150..250));
         assert_eq!(recovery.last_before.unwrap().sequence, 1);
@@ -486,7 +496,7 @@ mod tests {
             .into_iter()
             .enumerate()
         {
-            trace.fresh(sequence as u64, sent * 1_000, arrival * 1_000);
+            trace.fresh(sequence as u64, sent * 1_000, arrival * 1_000, None);
         }
         assert_eq!(
             trace.freshness(100_000, 300_000),
@@ -520,8 +530,8 @@ mod tests {
     #[test]
     fn offset_bounds_keep_time_in_the_window_even_when_the_lower_age_crosses_zero() {
         let mut trace = ClientTrace::default();
-        trace.fresh(0, 110_000, 20_000);
-        trace.fresh(1, 240_000, 150_000);
+        trace.fresh(0, 110_000, 20_000, None);
+        trace.fresh(1, 240_000, 150_000, None);
         let lower = trace.freshness_with_offset(20_000, 160_000, -85_000);
         let upper = trace.freshness_with_offset(20_000, 160_000, -95_000);
         assert_eq!(lower.p99_age_us, Some(123_600));

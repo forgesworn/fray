@@ -200,6 +200,7 @@ pub struct HostSession {
     tick: u16,
     hello_timeout: Duration,
     bulk: Option<BulkSender>,
+    max_input_wait: Option<Duration>,
 }
 
 impl HostSession {
@@ -213,6 +214,7 @@ impl HostSession {
             tick: 0,
             hello_timeout: HELLO_TIMEOUT,
             bulk: None,
+            max_input_wait: None,
         }
     }
 
@@ -268,11 +270,20 @@ impl HostSession {
             .collect()
     }
 
+    /// Longest wait from a timed datagram read to the game poll since the
+    /// preceding sample, across the whole room. Includes discarded inputs.
+    pub fn take_max_input_wait(&mut self) -> Option<Duration> {
+        self.max_input_wait.take()
+    }
+
     /// Drain Fray's events and react to each one. Never blocks; call it once
     /// per frame. `now` is the game's clock.
     pub fn poll(&mut self, now: Instant) -> Vec<HostNote> {
         let mut notes = Vec::new();
-        while let Some(event) = self.host.poll() {
+        while let Some((event, read)) = self.host.poll_with_receive_time() {
+            if let Some(read) = read {
+                self.max_input_wait = self.max_input_wait.max(Some(read.elapsed()));
+            }
             match event {
                 HostEvent::Ready { code } => notes.push(HostNote::Ready { code }),
                 HostEvent::Failed { reason } => notes.push(HostNote::Failed { reason }),

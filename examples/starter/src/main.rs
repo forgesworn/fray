@@ -352,6 +352,9 @@ fn run_host(o: &Options) -> Result<(), String> {
         .transpose()
         .map_err(|e| format!("Could not open host state trace: {e}"))?;
     let mut session = HostSession::new(fray_net::host(&config, &identity, room));
+    if trace.is_some() {
+        session.handle().enable_lossy_receive_timing();
+    }
     if o.bulk_demo {
         session = session.with_bulk_demo();
     }
@@ -408,7 +411,12 @@ fn run_host(o: &Options) -> Result<(), String> {
                 .and_then(|_| session.single_remote_link_stats());
             session.broadcast_state();
             if let Some(trace) = &mut trace {
-                trace.record(session.state_tick(), started.elapsed(), before);
+                trace.record(
+                    session.state_tick(),
+                    started.elapsed(),
+                    before,
+                    session.take_max_input_wait(),
+                );
             }
             next_state = next_deadline(next_state, now, STATE_EVERY);
         }

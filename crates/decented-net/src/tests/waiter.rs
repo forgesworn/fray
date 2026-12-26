@@ -85,7 +85,30 @@ fn a_waiting_host_wakes_on_a_join_and_a_message_and_times_out_when_idle() {
     while h.poll().is_some() {}
     cl.send_lossy(Bytes::from_static(b"up"));
     assert!(w.wait(Duration::from_secs(5)), "a datagram wakes the host");
-    assert!(matches!(h.poll(), Some(HostEvent::Lossy { peer: p, .. }) if p == peer));
+    // Opting in must not retime a message that has already woken the waiter.
+    h.enable_lossy_receive_timing();
+    assert!(matches!(
+        h.poll_with_receive_time(),
+        Some((HostEvent::Lossy { peer: p, .. }, None)) if p == peer
+    ));
+    let sent_at = Instant::now();
+    cl.send_lossy(Bytes::from_static(b"input"));
+    assert!(w.wait(Duration::from_secs(5)));
+    let ready_at = Instant::now();
+    let Some((HostEvent::Lossy { peer: p, bytes }, Some(received_at))) = h.poll_with_receive_time()
+    else {
+        panic!("expected a timed host input");
+    };
+    assert_eq!(p, peer);
+    assert_eq!(bytes, b"input"[..]);
+    assert!((sent_at..=ready_at).contains(&received_at));
+    cl.send_reliable(Bytes::from_static(b"control"));
+    assert!(w.wait(Duration::from_secs(5)));
+    assert!(matches!(
+        h.poll_with_receive_time(),
+        Some((HostEvent::Reliable { peer: p, .. }, None)) if p == peer
+    ));
+    assert!(!w.wait(Duration::ZERO));
 
     while cl.poll().is_some() {}
     h.send_reliable(peer, Bytes::from_static(b"down"));
