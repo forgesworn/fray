@@ -92,6 +92,24 @@ jobs:
           python3 -B crates/fray-netlab/return_route.py target/release/fray-netlab \
             > "$REPORT_DIR/return-route.json"
           cat "$REPORT_DIR/return-route.json"
+      - name: Check full-room return during four transfers in both orders
+        run: |
+          failed=0
+          for first in control bulk; do
+            report="$REPORT_DIR/return-$first-first.json"
+            code=0
+            python3 -B crates/fray-netlab/room_return.py target/release/fray-netlab \
+              --first "$first" > "$report" || code=$?
+            cat "$report"
+            if ! jq -e --argjson code "$code" '.strict_exit == $code' "$report" >/dev/null; then
+              failed=1
+            elif [[ "$code" == 1 || "$code" == 2 ]]; then
+              echo "::warning::Full room ($first first) missed a timing target. Strict exit $code."
+            elif [[ "$code" != 0 ]]; then
+              failed=1
+            fi
+          done
+          exit "$failed"
       - name: Measure clean loopback, shaped rooms and dedicated host capacity
         run: |
           target/release/fray-netlab baseline --only P0 --seconds 30 > "$REPORT_DIR/loopback.json"

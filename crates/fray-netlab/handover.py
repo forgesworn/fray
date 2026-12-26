@@ -49,7 +49,10 @@ def updates(rows, sender, receiver, offset):
 def check(host, client, marks):
     require(host["clients"] == host["joined_seats"] == len(host["seats"]) == 1,
             "expected one authenticated seat")
-    seat = host["seats"][0]
+    return check_seat(host, host["seats"][0], client, marks)
+
+
+def check_seat(host, seat, client, marks):
     require(seat["client_id"] and seat["client_id"] == client["client_id"]
             and seat["left_during_window"] is False and client["disconnected"] is False,
             "lost or changed seat")

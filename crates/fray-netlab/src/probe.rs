@@ -2017,6 +2017,8 @@ pub struct WanClientReport {
     pub freshness: Option<WanFreshness>,
     pub reliable_chunks_received: usize,
     pub invalid_reliable_chunks: usize,
+    /// Client poll time of each valid, in-order transfer chunk.
+    pub chunk_arrivals_us: Vec<u64>,
     pub transfer_complete_client_us: Option<u64>,
     pub link: Option<LinkReport>,
     pub clock_anchor: Option<WanClockAnchor>,
@@ -2133,6 +2135,7 @@ fn wan_probe_inner(
         freshness,
         reliable_chunks_received: trace.chunks_received,
         invalid_reliable_chunks: trace.invalid_chunks,
+        chunk_arrivals_us: trace.chunk_arrivals_us,
         transfer_complete_client_us: trace.completed_at_us,
         link: out.link,
         clock_anchor,

@@ -208,6 +208,15 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
         );
         assert_eq!(result.invalid_reliable_chunks, 0);
         assert_eq!(result.transfer_complete_client_us.is_some(), index == 0);
+        assert_eq!(
+            result.chunk_arrivals_us.len(),
+            result.reliable_chunks_received
+        );
+        assert!(result.chunk_arrivals_us.is_sorted());
+        assert_eq!(
+            result.chunk_arrivals_us.last().copied(),
+            result.transfer_complete_client_us
+        );
         assert!((1..=seat.snapshots_sent).contains(&result.snapshots_received_in_window));
         assert!((1..=result.inputs_sent_in_window).contains(&seat.inputs_received));
         assert_eq!(
