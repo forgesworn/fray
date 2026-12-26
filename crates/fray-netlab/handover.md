@@ -35,6 +35,46 @@ submitted updates. A successful recovery can still miss the 100 ms gap or
 98% delivery targets. Those are separate results. This single seat cannot
 establish the full-room transfer or p99 age criteria.
 
+## Repeat with a full room and four downloads
+
+Use the same Linux binary and Docker setup, plus jq. Run both orders and
+keep both exit codes. Each comparison takes two fresh ten-second rooms.
+
+```sh
+for first in control bulk; do
+  code=0
+  python3 -B crates/fray-netlab/room_return.py target/release/fray-netlab \
+    --first "$first" > "return-$first-first.json" || code=$?
+  echo "$first first, strict exit $code"
+done
+```
+
+Fifteen clients use IPv4 loopback in the host container. The sixteenth
+uses the bridge and switches interface twice as above. Each runs in its
+own process with a fresh identity. Both arms use the same 60 Hz workload.
+The bulk arm shares a fixed 96 KiB/s across four recipients. The moving
+player must receive 128 valid chunks, including at least one on each leg.
+The probe records each valid chunk's poll time in `chunk_arrivals_us`.
+Chunks polled during a switch count towards completion only. This shows
+application progress on each leg. It cannot identify the interface that
+carried any individual reliable packet.
+
+The runner checks recovery on the moving seat in each arm, then runs
+`check-fray-wan.jq` on all 16 with both continuity switches enabled.
+Exit 0 requires 98% delivery per player in both directions, complete
+transfers, no fresh input or snapshot gap over 100 ms and an upper bound
+of 16,667 µs on the increase in worst-seat p99 snapshot age. Exit 1
+means the age increase failed or was inconclusive. Exit 2 means a gap
+exceeded the limit with the age check passing. Exit 5 covers delivery,
+transfer, recovery and measurement errors. Setup errors can leave no
+report. Keep the error alongside the other comparison.
+
+On shared CI runners, missing reports, recovery, delivery or workload
+failures fail the job. A timing miss (1 or 2) raises a warning and retains
+the strict verdict in the report. A green job alone cannot certify timing.
+The reports contain seat numbers and summary measurements. Keep field
+evidence separate from this shared-kernel experiment.
+
 ## Repeat on a phone
 
 Use matching probes, a test identity and one host IP and port verified

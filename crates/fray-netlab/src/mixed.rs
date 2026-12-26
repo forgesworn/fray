@@ -304,6 +304,7 @@ pub struct SnapshotArrival {
 pub(crate) struct ClientTrace {
     pub(crate) arrivals: Vec<SnapshotArrival>,
     pub(crate) chunks_received: usize,
+    pub(crate) chunk_arrivals_us: Vec<u64>,
     pub(crate) invalid_chunks: usize,
     pub(crate) completed_at_us: Option<u64>,
 }
@@ -348,7 +349,9 @@ impl ClientTrace {
             && frame.len() == MAX_RELIABLE_LEN
             && frame[..4] == (self.chunks_received as u32).to_le_bytes();
         self.chunks_received += 1;
-        if !valid {
+        if valid {
+            self.chunk_arrivals_us.push(arrived_us);
+        } else {
             self.invalid_chunks += 1;
             self.completed_at_us = None;
         }
@@ -549,6 +552,7 @@ mod tests {
         assert_eq!(trace.completed_at_us, Some(50));
         trace.reliable(&frame, 1, 60);
         assert_eq!(trace.invalid_chunks, 1);
+        assert_eq!(trace.chunk_arrivals_us, [50]);
         assert_eq!(trace.completed_at_us, None);
     }
 }

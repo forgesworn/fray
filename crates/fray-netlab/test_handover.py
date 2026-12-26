@@ -1,9 +1,10 @@
-"""Counterexamples for the one-seat return-route check."""
+"""Counterexamples for return-route checks."""
 
 import copy
 import unittest
 
 from handover import check
+from room_return import moving_seat
 
 
 def reports():
@@ -78,6 +79,51 @@ class Handover(unittest.TestCase):
             m.update(changes)
             with self.subTest(changes=changes), self.assertRaises(ValueError):
                 check(h, c, m)
+
+
+def room():
+    host, client, marks = reports()
+    host.update(seconds=10, clients=16, joined_seats=16, offered_updates_per_seat=600,
+                bulk_bytes_per_second=98304, adaptive_bulk=False)
+    host["seats"][0]["transfer_recipient"] = True
+    host["seats"][:0] = [{"client_id": str(i)} for i in range(15)]
+    client.update(seconds=10, chunk_arrivals_us=[1_500_000] * 42 + [3_000_000] * 43
+                  + [5_000_000] * 43, invalid_reliable_chunks=0, transfer_complete_client_us=5_000_000)
+    return host, [client] + [{"client_id": str(i)} for i in range(15)], marks
+
+
+class FullRoom(unittest.TestCase):
+    def test_match_moving_seat_by_identity(self):
+        h, clients, marks = room()
+        result = moving_seat(h, clients, marks, True)
+        self.assertEqual([leg["chunks"] for leg in result["legs"]], [42, 43, 43])
+        h.update(bulk_bytes_per_second=None)
+        h["seats"][-1]["transfer_recipient"] = False
+        clients[0].update(chunk_arrivals_us=[], transfer_complete_client_us=None)
+        moving_seat(h, clients, marks, False)
+
+    def test_reject_changed_load_and_ambiguous_chunks(self):
+        for case in ("duplicate", "recipient", "adaptive", "rate", "missing", "switch", "order", "end"):
+            h, clients, marks = room()
+            chunks = clients[0]["chunk_arrivals_us"]
+            if case == "duplicate":
+                clients[1]["client_id"] = "seat"
+            elif case == "recipient":
+                h["seats"][-1]["transfer_recipient"] = False
+            elif case == "adaptive":
+                h["adaptive_bulk"] = True
+            elif case == "rate":
+                h["bulk_bytes_per_second"] //= 2
+            elif case == "missing":
+                chunks.pop()
+            elif case == "switch":
+                chunks[42:85] = [2_200_000] * 43
+            elif case == "order":
+                chunks[42] = 4_000_000
+            else:
+                clients[0]["transfer_complete_client_us"] += 1
+            with self.subTest(case=case), self.assertRaises(ValueError):
+                moving_seat(h, clients, marks, True)
 
 
 if __name__ == "__main__":

@@ -9,11 +9,11 @@ import secrets
 import selectors
 import subprocess
 import sys
+import tempfile
 import time
 
 from handover import check, require
 
-SECONDS = 30
 # Only the short-lived helper can configure client interfaces. Neither
 # probe has any capabilities, access to Docker or a route to the internet.
 HELPER = "alpine@sha256:deacde40308b959536d03736c06b3d40e090189155a25fe244ec5c606cf9dc2e"  # Alpine 3
@@ -66,7 +66,8 @@ def stamp(client):
                       "import time; print(time.monotonic_ns() // 1000)"))
 
 
-def run(binary):
+def capture(binary, full=False, bulk=False):
+    seconds = 10 if full else 30
     prefix = "fray-route-" + secrets.token_hex(6)
     host, client = prefix + "-host", prefix + "-client"
     with contextlib.ExitStack() as stack:
@@ -81,37 +82,61 @@ def run(binary):
         require(target not in sources and local not in sources, "interface address collision")
         links(stack, client, subnet, local, sources)
         route(client, target, sources, 0)
-        common = ["--seconds", str(SECONDS), "--clock-group", "lab"]
-        server = subprocess.Popen(
-            ["docker", "exec", host, "/probe", "wan-host", "--clients", "1", *common],
-            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        stack.callback(server.wait, timeout=10)
-        stack.callback(server.kill)
+        common = ["--seconds", str(seconds), "--clock-group", "lab"]
+        if bulk:
+            common.extend(["--bulk-kib", "96"])
+
+        def launch(*args):
+            # A full host report exceeds pipe capacity. Let all processes
+            # finish independently, with no raw evidence in the CI logs.
+            output = stack.enter_context(tempfile.TemporaryFile())
+            proc = subprocess.Popen(["docker", "exec", "-i", *args], stdin=subprocess.PIPE,
+                                    stdout=output, stderr=subprocess.PIPE, text=True)
+            stack.callback(proc.wait, timeout=10)
+            stack.callback(proc.kill)
+            return proc, output
+
+        server, host_file = launch(host, "/probe", "wan-host", "--clients", "16" if full else "1",
+                                   "--transfer-clients", "4" if bulk else "0", *common)
+        server.stdin.close()
         with selectors.DefaultSelector() as ready:
             ready.register(server.stderr, selectors.EVENT_READ)
             require(ready.select(15), "host did not start")
             room = json.loads(server.stderr.readline())
-        # Feed the short-lived token through stdin. Never log the raw reports.
-        probe = subprocess.Popen(
-            ["docker", "exec", "-i", client, "sh", "-ec",
-             'read -r token; exec /probe wan-probe --token "$token" "$@"',
-             "probe", "--addr", f"{target}:{room['port']}", *common],
-            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        stack.callback(probe.wait, timeout=10)
-        stack.callback(probe.kill)
-        probe.stdin.write(room["token"] + "\n")
-        probe.stdin.flush()
+
+        def join(container, address):
+            proc, output = launch(container, "sh", "-ec",
+                                  'read -r token; exec /probe wan-probe --token "$token" "$@"',
+                                  "probe", "--addr", f"{address}:{room['port']}", *common)
+            proc.stdin.write(room["token"] + "\n")
+            proc.stdin.close()
+            return proc, output
+
+        probes = [join(client, target)]
+        if full:
+            # Give the moving seat first admission. Verify its transfer
+            # assignment and overlap with both switches from the reports.
+            time.sleep(0.35)
+            probes.extend(join(host, "127.0.0.1") for _ in range(15))
         marks = {"group": "lab"}
-        for key, index in [("out", 1), ("back", 0)]:
-            time.sleep(6)
+        start = time.monotonic()
+        for key, index, delay in [("out", 1, 3.5 if full else 6), ("back", 0, 5.5 if full else 12)]:
+            time.sleep(max(0, start + delay - time.monotonic()))
             before = stamp(client)
             route(client, target, sources, index)
             marks[key] = [before, stamp(client)]
-        client_report, _ = probe.communicate(timeout=SECONDS + 15)
-        host_report, _ = server.communicate(timeout=20)
-        require(probe.returncode == server.returncode == 0,
-                f"probe exited {probe.returncode}, host exited {server.returncode}")
-        return check(json.loads(host_report), json.loads(client_report), marks)
+
+        def report(proc, output):
+            require(proc.wait(timeout=seconds + 30) == 0, "WAN process failed")
+            output.seek(0)
+            return json.load(output)
+
+        return report(server, host_file), [report(*probe) for probe in probes], marks
+
+
+def run(binary):
+    host, clients, marks = capture(binary)
+    return check(host, clients[0], marks)
 
 
 if __name__ == "__main__":
