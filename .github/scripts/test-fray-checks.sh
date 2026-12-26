@@ -2,6 +2,7 @@
 # Negative controls for the actual filters used on shared and dedicated runners.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+python3 -B crates/fray-netlab/test_handover.py
 report=$(jq -nc '
   {fresh_updates:540,p99_age_us:12000,longest_gap_us:30000,over_100ms_us:0} as $age |
   {sent:9600, min_peer_delivered:600} as $dir |

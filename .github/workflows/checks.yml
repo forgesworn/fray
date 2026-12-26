@@ -87,6 +87,11 @@ jobs:
             lscpu
           } > "$REPORT_DIR/environment.txt"
           cargo build --release --locked -p fray-netlab
+      - name: Check recovery across two client interface changes
+        run: |
+          python3 -B crates/fray-netlab/return_route.py target/release/fray-netlab \
+            > "$REPORT_DIR/return-route.json"
+          cat "$REPORT_DIR/return-route.json"
       - name: Measure clean loopback, shaped rooms and dedicated host capacity
         run: |
           target/release/fray-netlab baseline --only P0 --seconds 30 > "$REPORT_DIR/loopback.json"
