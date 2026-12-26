@@ -33,7 +33,7 @@ jobs:
             revision: a69407383892af0567be780c616ad6f615b560b3
             package: flock-session
           - game: twangthang
-            revision: 7dfcb5af3badd19ef188cd25584e846ee34b9b56
+            revision: 2ba3514ea4e9f00fbeffc0351695d672c9d8b5d7
             package: twang-session
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1

@@ -95,6 +95,8 @@ def verify(game, package):
     elif package == 'twang-session':
         run_cases(game, 'twang-thang', ['--lib'], [
             'online::session::armed::tests::a_backup_stall_at_the_start_of_play_reads_as_getting_the_backup_ready',
+            'online::host_link::tests::a_peer_is_bluetooth_only_through_the_bluetooth_door',
+            'ui::layout_tests::a_joiners_own_seat_row_keeps_room_for_the_name_at_phone_widths',
         ])
 
 
