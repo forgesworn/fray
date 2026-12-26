@@ -79,7 +79,11 @@ Use the [JSON match command](#record-a-field-test) for the client. Keep both
 files from the same room and run. The host trace records the first 12,000
 snapshots, about ten minutes at the starter's 20 Hz rate. Each entry in
 `states` is `[tick, elapsed_us]` with the host's elapsed time at handoff to
-Fray. `samples_omitted` counts later entries. Each `send_progress` entry
+Fray. `samples_omitted` counts later entries. Each `max_input_wait_us` entry
+gives the longest wait between Fray reading a datagram from QUIC and the
+host polling it since the preceding snapshot, across all peers including
+discarded inputs. It is null if no timed datagram was polled.
+Each `send_progress` entry
 describes the same tick as the entry at that index in `states`. It samples
 sender counters immediately before the snapshot is handed off. `peer` is a
 room-local connection number. The entry is `null` unless exactly one remote

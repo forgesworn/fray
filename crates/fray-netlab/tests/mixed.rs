@@ -228,10 +228,40 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
         assert!(result.snapshot_arrivals.windows(2).all(|pair| {
             pair[0].sequence < pair[1].sequence && pair[0].client_poll_us <= pair[1].client_poll_us
         }));
+        let window = 1_000_000..6_000_000;
+        assert_eq!(
+            result
+                .input_submissions
+                .iter()
+                .filter(|s| window.contains(&s.client_tick_us))
+                .count() as u64,
+            result.inputs_sent_in_window
+        );
+        assert_eq!(
+            seat.input_arrivals
+                .iter()
+                .filter(|s| window.contains(&s.client_tick_us))
+                .count() as u64,
+            seat.inputs_received
+        );
+        for arrival in &seat.input_arrivals {
+            let submission = &result.input_submissions[arrival.sequence as usize];
+            assert_eq!(submission.sequence, arrival.sequence);
+            assert_eq!(submission.client_tick_us, arrival.client_tick_us);
+            assert!(submission.client_due_us <= submission.client_tick_us);
+            assert!(submission.client_tick_us <= submission.client_submit_us);
+            if window.contains(&arrival.host_poll_us) {
+                assert!(arrival.host_read_us.unwrap() <= arrival.host_poll_us);
+            }
+        }
         for arrival in &result.snapshot_arrivals {
+            if window.contains(&arrival.client_poll_us) {
+                assert!(arrival.client_read_us.unwrap() <= arrival.client_poll_us);
+            }
             let submission = &seat.snapshot_submissions[arrival.sequence as usize];
             assert_eq!(submission.sequence, arrival.sequence);
             assert_eq!(submission.host_tick_us, arrival.host_tick_us);
+            assert!(submission.host_due_us <= submission.host_tick_us);
             assert!(submission.host_submit_us >= submission.host_tick_us);
         }
         for link in [seat.link.as_ref().unwrap(), result.link.as_ref().unwrap()] {
@@ -284,7 +314,7 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
 
     let (ready, dial) = mpsc::channel();
     let host = thread::spawn(move || {
-        probe::wan_host(
+        let report = probe::wan_host(
             &probe::WanHostConfig {
                 port: 0,
                 clients: 1,
@@ -297,7 +327,8 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
             },
             |port, token| ready.send((port, token.to_owned())).unwrap(),
         )
-        .unwrap()
+        .unwrap();
+        (report, Instant::now())
     });
     let (port, token) = dial.recv_timeout(Duration::from_secs(10)).unwrap();
     let socket = |ip: IpAddr| {
@@ -311,7 +342,10 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
         token,
     };
     let started = Instant::now();
-    let client = thread::spawn(move || probe::wan_probe(&dial, 5.0, None, None).unwrap());
+    let client = thread::spawn(move || {
+        let report = probe::wan_probe(&dial, 5.0, None, None).unwrap();
+        (report, Instant::now())
+    });
 
     // Keep the address seen by the client stable. To the host this is a
     // change of client address. The proxy never sees plaintext or rejoins.
@@ -322,26 +356,34 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
     new.connect((after, port)).unwrap();
     let mut peer = None;
     let mut packet = [0u8; 65536];
-    let mut discarded = [0usize; 2];
-    let mut replies = [0usize; 2];
+    // Switch back to the original address family on a fresh mapping.
+    // Reusing the old socket could replay queued datagrams on return.
+    let back = socket(before);
+    back.connect((before, port)).unwrap();
+    let mut discarded = [[0usize; 2]; 2];
+    let mut replies = [0usize; 3];
+    let mut opened = [None; 3];
     while !client.is_finished() && started.elapsed() < Duration::from_secs(15) {
         let elapsed_ms = started.elapsed().as_millis();
-        let blackout = (2600..2850).contains(&elapsed_ms);
-        let path = usize::from(elapsed_ms >= 2850);
-        let upstream = [&old, &new][path];
+        let blackout = (2300..2550).contains(&elapsed_ms) || (4000..4250).contains(&elapsed_ms);
+        let path = usize::from(elapsed_ms >= 2550) + usize::from(elapsed_ms >= 4250);
+        if !blackout {
+            opened[path].get_or_insert(started.elapsed().as_micros() as u64);
+        }
+        let upstream = [&old, &new, &back][path];
         while let Ok((n, from)) = front.recv_from(&mut packet) {
             if *peer.get_or_insert(from) != from {
                 continue;
             }
             if blackout {
-                discarded[0] += 1;
+                discarded[path][0] += 1;
             } else {
                 upstream.send(&packet[..n]).unwrap();
             }
         }
         while let Ok(n) = upstream.recv(&mut packet) {
             if blackout {
-                discarded[1] += 1;
+                discarded[path][1] += 1;
             } else {
                 replies[path] += 1;
                 front.send_to(&packet[..n], peer.unwrap()).unwrap();
@@ -349,10 +391,10 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
         }
         thread::sleep(Duration::from_millis(1));
     }
-    let client = client.join().unwrap();
-    let host = host.join().unwrap();
-    assert!(client.first_snapshot_us < 2_600_000);
-    assert!(discarded.iter().all(|count| *count > 0));
+    let (client, client_end) = client.join().unwrap();
+    let (host, host_end) = host.join().unwrap();
+    assert!(client.first_snapshot_us < 2_300_000);
+    assert!(discarded.iter().flatten().all(|count| *count > 0));
     assert!(
         replies.iter().all(|count| *count > 0),
         "replies per path: {replies:?}"
@@ -362,7 +404,42 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
     assert_eq!(seat.client_id, client.client_id);
     assert!(!seat.left_during_window && !client.disconnected);
     assert!(seat.input_continuity.longest_gap_us >= 200_000);
-    assert!(seat.input_continuity.gaps_over_100ms > 0);
+    assert!(seat.input_continuity.gaps_over_100ms >= 2);
+    // Each run clock starts after the proxy. Bound its latest possible
+    // start by subtracting warm-up, measurement and drain from completion.
+    // Count only fresh updates generated AND read wholly within one leg.
+    let latest_start = |end: Instant, run_us: u64| {
+        (end.duration_since(started).as_micros() as u64)
+            .checked_sub(run_us)
+            .unwrap()
+    };
+    let host_offset = latest_start(host_end, 8_000_000);
+    let client_offset = latest_start(client_end, 6_500_000);
+    for (open, close) in opened.into_iter().zip([2_300_000, 4_000_000, u64::MAX]) {
+        let open = open.unwrap();
+        let inputs = seat
+            .input_arrivals
+            .iter()
+            .filter(|a| {
+                a.client_tick_us >= open
+                    && a.host_read_us
+                        .is_some_and(|read| read + host_offset < close)
+            })
+            .count();
+        let snapshots = client
+            .snapshot_arrivals
+            .iter()
+            .filter(|a| {
+                a.host_tick_us >= open
+                    && a.client_read_us
+                        .is_some_and(|read| read + client_offset < close)
+            })
+            .count();
+        assert!(
+            inputs >= 10 && snapshots >= 10,
+            "leg at {open} us: {inputs} inputs, {snapshots} snapshots"
+        );
+    }
     assert!(seat.input_continuity.trailing_gap_us < 1_000_000);
     assert!(client.freshness.unwrap().age_upper.longest_gap_us >= 200_000);
     assert!(client

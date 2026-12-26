@@ -412,6 +412,11 @@ impl Header {
 pub(crate) struct Clock(pub(crate) Instant);
 
 impl Clock {
+    // Events queued before the measurement clock started have no elapsed time.
+    fn read_us(&self, at: Option<Instant>) -> Option<u64> {
+        Some(at?.checked_duration_since(self.0)?.as_micros() as u64)
+    }
+
     pub(crate) fn now_us(&self) -> u64 {
         self.0.elapsed().as_micros() as u64
     }
@@ -630,6 +635,7 @@ pub(crate) struct ClientOut {
     pub(crate) disconnected: bool,
     link: Option<LinkReport>,
     trace: Option<ClientTrace>,
+    input_submissions: Vec<WanInputSubmission>,
 }
 
 pub(crate) fn client_loop(
@@ -644,6 +650,7 @@ pub(crate) fn client_loop(
     let mut disconnected = false;
     let mut watch = LinkWatch::default();
     let mut trace = t.mixed.map(|_| ClientTrace::default());
+    let mut input_submissions = Vec::new();
     let mut delayed_receipts = VecDeque::new();
     let waiter = handle.waiter();
     loop {
@@ -651,7 +658,7 @@ pub(crate) fn client_loop(
         if now >= t.stop_us {
             break;
         }
-        while let Some(ev) = handle.poll() {
+        while let Some((ev, read)) = handle.poll_with_receive_time() {
             match ev {
                 ClientEvent::Lossy(b) => {
                     if let Some(h) = Header::decode(&b) {
@@ -661,7 +668,7 @@ pub(crate) fn client_loop(
                             recv.in_window += 1;
                         }
                         if let (true, Some(trace)) = (fresh, trace.as_mut()) {
-                            trace.fresh(h.seq, h.sent_us, arrived);
+                            trace.fresh(h.seq, h.sent_us, arrived, t.clock.read_us(read));
                         }
                     }
                 }
@@ -692,8 +699,19 @@ pub(crate) fn client_loop(
             if t.sample_age {
                 recv.sample_age(now);
             }
+            let due_us = sender.next_at_us;
             if let Some(seq) = sender.due(now, t.delivery_window) {
-                handle.send_lossy(recv.header(seq, now).encode(sender.size));
+                let bytes = recv.header(seq, now).encode(sender.size);
+                let submit = t.delivery_window.map(|_| t.clock.now_us());
+                handle.send_lossy(bytes);
+                if let Some(client_submit_us) = submit {
+                    input_submissions.push(WanInputSubmission {
+                        sequence: seq,
+                        client_due_us: due_us,
+                        client_tick_us: now,
+                        client_submit_us,
+                    });
+                }
                 if watch.due(now, t.stats_every_us) {
                     watch.sample_gameplay(
                         handle.link_stats(),
@@ -712,6 +730,7 @@ pub(crate) fn client_loop(
         recv,
         sent: sender.count,
         sent_in_window: sender.in_window,
+        input_submissions,
         disconnected,
         link,
         trace,
@@ -761,6 +780,7 @@ pub(crate) struct PeerOut {
     watch: LinkWatch,
     link: Option<LinkReport>,
     snapshot_submissions: Vec<WanSnapshotSubmission>,
+    input_arrivals: Vec<WanInputArrival>,
 }
 
 pub(crate) struct HostOut {
@@ -811,7 +831,7 @@ pub(crate) fn host_passes(
         if now >= t.stop_us {
             break;
         }
-        while let Some(ev) = host.poll() {
+        while let Some((ev, read)) = host.poll_with_receive_time() {
             match ev {
                 HostEvent::PeerJoined { peer, .. } => {
                     peers.entry(peer).or_insert_with(|| new_peer(size, hz));
@@ -837,6 +857,12 @@ pub(crate) fn host_passes(
                         if p.recv.on_datagram(arrival, &h, t.shared_clock) {
                             if let Some(window) = t.delivery_window {
                                 p.input_continuity.observe(window, arrival);
+                                p.input_arrivals.push(WanInputArrival {
+                                    sequence: h.seq,
+                                    client_tick_us: h.sent_us,
+                                    host_read_us: t.clock.read_us(read),
+                                    host_poll_us: arrival,
+                                });
                                 p.recv.in_window += u64::from(window.contains(h.sent_us));
                             }
                         }
@@ -859,6 +885,7 @@ pub(crate) fn host_passes(
                 if t.sample_age {
                     p.recv.sample_age(now);
                 }
+                let due_us = sender.next_at_us;
                 if let Some(seq) = sender.due(now, t.delivery_window) {
                     let bytes = p.recv.header(seq, now).encode(sender.size);
                     let host_submit_us = t.delivery_window.map(|_| t.clock.now_us());
@@ -866,6 +893,7 @@ pub(crate) fn host_passes(
                     if let Some(host_submit_us) = host_submit_us {
                         p.snapshot_submissions.push(WanSnapshotSubmission {
                             sequence: seq,
+                            host_due_us: due_us,
                             host_tick_us: now,
                             host_submit_us,
                         });
@@ -919,6 +947,7 @@ fn new_peer(size: usize, hz: u32) -> (PeerOut, Sender) {
             watch: LinkWatch::default(),
             link: None,
             snapshot_submissions: Vec::new(),
+            input_arrivals: Vec::new(),
         },
         Sender::new(size, hz),
     )
@@ -1694,11 +1723,34 @@ pub struct WanHostSeat {
     pub input_continuity: InputContinuity,
     pub link: Option<LinkReport>,
     pub snapshot_submissions: Vec<WanSnapshotSubmission>,
+    pub input_arrivals: Vec<WanInputArrival>,
+}
+
+/// Input deadline, loop time carried on the wire and handoff to Fray, all
+/// on the client clock. Late loops can skip deadlines without a send burst.
+#[derive(Debug, Serialize)]
+pub struct WanInputSubmission {
+    pub sequence: u64,
+    pub client_due_us: u64,
+    pub client_tick_us: u64,
+    pub client_submit_us: u64,
+}
+
+/// Only inputs that advanced the newest sequence at the host. The host's
+/// read and poll share a clock. Comparing to client time needs offset bounds.
+#[derive(Debug, Serialize)]
+pub struct WanInputArrival {
+    pub sequence: u64,
+    pub client_tick_us: u64,
+    pub host_read_us: Option<u64>,
+    pub host_poll_us: u64,
 }
 
 #[derive(Debug, Serialize)]
 pub struct WanSnapshotSubmission {
     pub sequence: u64,
+    /// Deadline before the host loop checked for a due snapshot.
+    pub host_due_us: u64,
     /// Host loop time carried in the snapshot.
     pub host_tick_us: u64,
     /// Host time just before submitting the snapshot to Fray.
@@ -1872,6 +1924,7 @@ fn wan_host_inner(
     } else {
         say(port, &host.lan_token());
     }
+    host.enable_lossy_receive_timing();
     let seats = wait_for_wan_room(&host, cfg.clients)?;
     let stop_us = window.end_us + 2_000_000;
     let pace_interval_us = cfg.pace_kib.map(|rate| 1_000_000_u64.div_ceil(rate.get()));
@@ -1936,6 +1989,7 @@ fn wan_host_inner(
                     input_continuity: out.input_continuity.finish(window),
                     link: out.link,
                     snapshot_submissions: out.snapshot_submissions,
+                    input_arrivals: out.input_arrivals,
                 }
             })
             .collect(),
@@ -1967,6 +2021,7 @@ pub struct WanClientReport {
     pub link: Option<LinkReport>,
     pub clock_anchor: Option<WanClockAnchor>,
     pub snapshot_arrivals: Vec<SnapshotArrival>,
+    pub input_submissions: Vec<WanInputSubmission>,
 }
 
 /// Measure freshness for `seconds` after a one-second gameplay warm-up.
@@ -2024,6 +2079,7 @@ fn wan_probe_inner(
             fray_net::join(&net, &identity, code)
         }
     };
+    client.enable_lossy_receive_timing();
     let path = wait_client(&client, true)?;
     let first_snapshot_us = started.elapsed().as_micros() as u64;
     let (clock, clock_anchor) = wan_clock(clock_group)?;
@@ -2081,5 +2137,6 @@ fn wan_probe_inner(
         link: out.link,
         clock_anchor,
         snapshot_arrivals: trace.arrivals,
+        input_submissions: out.input_submissions,
     })
 }
