@@ -228,10 +228,40 @@ fn remote_measurement_waits_for_the_room_and_confirms_every_transfer() {
         assert!(result.snapshot_arrivals.windows(2).all(|pair| {
             pair[0].sequence < pair[1].sequence && pair[0].client_poll_us <= pair[1].client_poll_us
         }));
+        let window = 1_000_000..6_000_000;
+        assert_eq!(
+            result
+                .input_submissions
+                .iter()
+                .filter(|s| window.contains(&s.client_tick_us))
+                .count() as u64,
+            result.inputs_sent_in_window
+        );
+        assert_eq!(
+            seat.input_arrivals
+                .iter()
+                .filter(|s| window.contains(&s.client_tick_us))
+                .count() as u64,
+            seat.inputs_received
+        );
+        for arrival in &seat.input_arrivals {
+            let submission = &result.input_submissions[arrival.sequence as usize];
+            assert_eq!(submission.sequence, arrival.sequence);
+            assert_eq!(submission.client_tick_us, arrival.client_tick_us);
+            assert!(submission.client_due_us <= submission.client_tick_us);
+            assert!(submission.client_tick_us <= submission.client_submit_us);
+            if window.contains(&arrival.host_poll_us) {
+                assert!(arrival.host_read_us.unwrap() <= arrival.host_poll_us);
+            }
+        }
         for arrival in &result.snapshot_arrivals {
+            if window.contains(&arrival.client_poll_us) {
+                assert!(arrival.client_read_us.unwrap() <= arrival.client_poll_us);
+            }
             let submission = &seat.snapshot_submissions[arrival.sequence as usize];
             assert_eq!(submission.sequence, arrival.sequence);
             assert_eq!(submission.host_tick_us, arrival.host_tick_us);
+            assert!(submission.host_due_us <= submission.host_tick_us);
             assert!(submission.host_submit_us >= submission.host_tick_us);
         }
         for link in [seat.link.as_ref().unwrap(), result.link.as_ref().unwrap()] {
@@ -322,26 +352,30 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
     new.connect((after, port)).unwrap();
     let mut peer = None;
     let mut packet = [0u8; 65536];
-    let mut discarded = [0usize; 2];
-    let mut replies = [0usize; 2];
+    // Switch back to the original address family on a fresh mapping.
+    // Reusing the old socket could replay queued datagrams on return.
+    let back = socket(before);
+    back.connect((before, port)).unwrap();
+    let mut discarded = [[0usize; 2]; 2];
+    let mut replies = [0usize; 3];
     while !client.is_finished() && started.elapsed() < Duration::from_secs(15) {
         let elapsed_ms = started.elapsed().as_millis();
-        let blackout = (2600..2850).contains(&elapsed_ms);
-        let path = usize::from(elapsed_ms >= 2850);
-        let upstream = [&old, &new][path];
+        let blackout = (2300..2550).contains(&elapsed_ms) || (4000..4250).contains(&elapsed_ms);
+        let path = usize::from(elapsed_ms >= 2550) + usize::from(elapsed_ms >= 4250);
+        let upstream = [&old, &new, &back][path];
         while let Ok((n, from)) = front.recv_from(&mut packet) {
             if *peer.get_or_insert(from) != from {
                 continue;
             }
             if blackout {
-                discarded[0] += 1;
+                discarded[path][0] += 1;
             } else {
                 upstream.send(&packet[..n]).unwrap();
             }
         }
         while let Ok(n) = upstream.recv(&mut packet) {
             if blackout {
-                discarded[1] += 1;
+                discarded[path][1] += 1;
             } else {
                 replies[path] += 1;
                 front.send_to(&packet[..n], peer.unwrap()).unwrap();
@@ -351,8 +385,8 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
     }
     let client = client.join().unwrap();
     let host = host.join().unwrap();
-    assert!(client.first_snapshot_us < 2_600_000);
-    assert!(discarded.iter().all(|count| *count > 0));
+    assert!(client.first_snapshot_us < 2_300_000);
+    assert!(discarded.iter().flatten().all(|count| *count > 0));
     assert!(
         replies.iter().all(|count| *count > 0),
         "replies per path: {replies:?}"
@@ -362,7 +396,35 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
     assert_eq!(seat.client_id, client.client_id);
     assert!(!seat.left_during_window && !client.disconnected);
     assert!(seat.input_continuity.longest_gap_us >= 200_000);
-    assert!(seat.input_continuity.gaps_over_100ms > 0);
+    assert!(seat.input_continuity.gaps_over_100ms >= 2);
+    // Require a run of fresh game updates before, between and after
+    // the two outages. ACKs and old packets alone cannot pass this.
+    let check_legs = |reads: Vec<u64>| {
+        let mut legs = [0usize; 3];
+        let mut leg = 0;
+        for pair in reads.windows(2) {
+            if pair[1] - pair[0] >= 200_000 {
+                leg += 1;
+            } else if let Some(count) = legs.get_mut(leg) {
+                *count += 1;
+            }
+        }
+        assert_eq!(leg, 2, "unexpected number of long gaps: {legs:?}");
+        assert!(legs.iter().all(|n| *n >= 10), "fresh updates: {legs:?}");
+    };
+    check_legs(
+        seat.input_arrivals
+            .iter()
+            .filter_map(|a| a.host_read_us)
+            .collect(),
+    );
+    check_legs(
+        client
+            .snapshot_arrivals
+            .iter()
+            .filter_map(|a| a.client_read_us)
+            .collect(),
+    );
     assert!(seat.input_continuity.trailing_gap_us < 1_000_000);
     assert!(client.freshness.unwrap().age_upper.longest_gap_us >= 200_000);
     assert!(client

@@ -55,6 +55,7 @@ type Queued<E> = (
     Option<(Arc<Inbound>, usize)>,
     u64,
     Option<PeerEventFence>,
+    Option<Instant>,
 );
 struct PeerEventFence {
     live: Arc<AtomicBool>,
@@ -127,6 +128,7 @@ pub(crate) struct Shared {
     limits: crate::ReliableLimits,
     pending_handshakes: AtomicUsize,
     generation: AtomicU64,
+    time_lossy_receives: AtomicBool,
     /// The generation, published when the pin bumps it: a pending ordinary
     /// handshake watches it and is closed as a closed room once it changes.
     generation_tx: tokio::sync::watch::Sender<u64>,
@@ -273,7 +275,7 @@ impl Shared {
     }
     fn emit_at(&self, ev: HostEvent, generation: u64) {
         self.signal
-            .push(|| self.ev_tx.send((ev, None, generation, None)).is_ok());
+            .push(|| self.ev_tx.send((ev, None, generation, None, None)).is_ok());
     }
     fn emit_registered(&self, peer: PeerId, generation: u64, ev: HostEvent) -> bool {
         let Ok(peers) = self.peers.lock() else {
@@ -287,8 +289,11 @@ impl Shared {
             return false;
         }
         let fence = PeerEventFence::new(&peers[&peer]);
-        self.signal
-            .push(|| self.ev_tx.send((ev, None, generation, Some(fence))).is_ok());
+        self.signal.push(|| {
+            self.ev_tx
+                .send((ev, None, generation, Some(fence), None))
+                .is_ok()
+        });
         true
     }
 
@@ -303,6 +308,10 @@ impl Shared {
         cap: usize,
         max_bytes: usize,
     ) -> Emitted {
+        // Sample before waiting for the peer registry or the event queue.
+        let read = (matches!(ev, HostEvent::Lossy { .. })
+            && self.time_lossy_receives.load(Ordering::Relaxed))
+        .then(Instant::now);
         let Ok(peers) = self.peers.lock() else {
             return Emitted::Full;
         };
@@ -325,6 +334,7 @@ impl Shared {
             Some((Arc::clone(counter), len)),
             generation,
             Some(PeerEventFence::new(&peers[&peer])),
+            read,
         );
         self.signal.push(|| self.ev_tx.send(item).is_ok());
         Emitted::Queued
@@ -818,6 +828,7 @@ where
         limits,
         pending_handshakes: AtomicUsize::new(0),
         generation: AtomicU64::new(0),
+        time_lossy_receives: AtomicBool::new(false),
         generation_tx: tokio::sync::watch::Sender::new(0),
         #[cfg(test)]
         before_registration: Mutex::new(None),
@@ -1399,9 +1410,25 @@ impl HostHandle {
     }
 
     pub fn poll(&self) -> Option<HostEvent> {
+        self.poll_with_receive_time().map(|(event, _)| event)
+    }
+
+    /// Record a local monotonic timestamp when Fray reads each datagram
+    /// from QUIC for this room. Already queued events are unchanged.
+    pub fn enable_lossy_receive_timing(&self) {
+        self.shared
+            .time_lossy_receives
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Poll the same queue as [`Self::poll`]. Timed lossy events carry the
+    /// read time before waiting for the game. This excludes any earlier
+    /// delay inside QUIC or waiting for the transport task to run. All
+    /// other events, including untimed datagrams, carry `None`.
+    pub fn poll_with_receive_time(&self) -> Option<(HostEvent, Option<Instant>)> {
         let receiver = self.events.lock().ok()?;
         loop {
-            let (ev, counter, generation, session_live) =
+            let (ev, counter, generation, session_live, read) =
                 self.shared.signal.pop(|| receiver.try_recv().ok())?;
             if let Some((c, len)) = counter {
                 c.release(len);
@@ -1409,7 +1436,7 @@ impl HostHandle {
             if generation == self.shared.generation.load(Ordering::Acquire)
                 && session_live.is_none_or(|fence| fence.valid(&self.shared))
             {
-                return Some(ev);
+                return Some((ev, read));
             }
         }
     }

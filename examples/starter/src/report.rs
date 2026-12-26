@@ -15,6 +15,7 @@ pub struct HostStateTrace {
     file: File,
     samples: Vec<(u16, u128)>,
     send_progress: Vec<Option<SendProgress>>,
+    input_wait_us: Vec<Option<u128>>,
     omitted: usize,
 }
 
@@ -32,6 +33,7 @@ impl HostStateTrace {
             file: File::create_new(path)?,
             samples: Vec::with_capacity(HOST_TRACE_LIMIT),
             send_progress: Vec::with_capacity(HOST_TRACE_LIMIT),
+            input_wait_us: Vec::with_capacity(HOST_TRACE_LIMIT),
             omitted: 0,
         })
     }
@@ -40,9 +42,17 @@ impl HostStateTrace {
         self.samples.len() < HOST_TRACE_LIMIT
     }
 
-    pub fn record(&mut self, tick: u16, elapsed: Duration, before: Option<(PeerId, LinkStats)>) {
+    pub fn record(
+        &mut self,
+        tick: u16,
+        elapsed: Duration,
+        before: Option<(PeerId, LinkStats)>,
+        input_wait: Option<Duration>,
+    ) {
         if self.is_recording() {
             self.samples.push((tick, elapsed.as_micros()));
+            self.input_wait_us
+                .push(input_wait.map(|wait| wait.as_micros()));
             self.send_progress
                 .push(before.map(|(peer, stats)| SendProgress {
                     peer,
@@ -77,6 +87,7 @@ impl HostStateTrace {
             "samples_omitted": self.omitted,
             "states": self.samples,
             "send_progress": send_progress,
+            "max_input_wait_us": self.input_wait_us,
         });
         let mut writer = BufWriter::new(self.file);
         writeln!(writer, "{value}")?;
