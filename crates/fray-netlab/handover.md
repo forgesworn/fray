@@ -3,18 +3,79 @@
 A session can survive a change of network and still leave the player without
 fresh state for a second. Check continuity and authenticated recovery separately.
 
-## Repeatable local regressions
+## Change the client interface and return
+
+On Linux with Docker and Python 3, build and run from the repository root.
+
+```sh
+cargo build --locked --release -p fray-netlab
+python3 -B crates/fray-netlab/return_route.py target/release/fray-netlab
+python3 -B crates/fray-netlab/test_handover.py
+```
+
+The runner uses an internal Docker bridge. Two Linux macvlan interfaces
+give the client different link and IPv4 addresses on that bridge. A helper
+with NET_ADMIN changes only the disposable client's network namespace.
+It removes the original IPv4 address, takes the unused interface down and
+checks the selected interface and source after each change. The probes
+have no capabilities. One client dials one fixed host address with one
+short-lived token. The interface changes twice during 30 seconds of play.
+No game rejoin, relay, destination change or UDP forwarder is involved.
+
+A pass requires one matching authenticated seat throughout and at least ten
+fresh inputs and ten fresh snapshots on **each** of the three legs. The
+checker uses the client clock anchor and the measured client-minus-host
+offset bounds. A tick and its receive poll must be wholly inside a leg,
+with a recorded QUIC read between them. The two uncertain switch intervals
+do not earn recovery credit. The checker reports the time from confirmed
+route selection to the first such poll in each direction as an upper bound.
+It also reports the longest gap between fresh polls including the switches
+and both window edges, and delivery against the greater of scheduled and
+submitted updates. A successful recovery can still miss the 100 ms gap or
+98% delivery targets. Those are separate results. This single seat cannot
+establish the full-room transfer or p99 age criteria.
+
+## Repeat on a phone
+
+Use matching probes, a test identity and one host IP and port verified
+reachable independently over both mobile data and Wi-Fi. Keep VPN and
+LAN restrictions in force. Run a single 30-second `wan-host --clients 1`
+and `wan-probe --addr` pair with the normal token, no competing transfer
+and `--clock-group phone` on the client. Keep the token and raw reports
+private. Start on mobile data. Once gameplay is running, switch to Wi-Fi
+and then back, leaving several seconds of play on each network.
+
+Record the last observation of the old route and the first confirmation
+of the new route on the **client** in microseconds on CLOCK_MONOTONIC
+(Android or Linux), the same boot and clock as the client's anchor.
+Use the actual network state, not the time a button was tapped. Store
+the two pairs in a separate JSON file. Example values are illustrative.
+
+```json
+{"group":"phone","out":[38000000,38300000],"back":[48000000,48400000]}
+```
+
+```sh
+python3 -B crates/fray-netlab/handover.py host.json client.json marks.json
+```
+
+The offline check relies on independently observed route changes and
+the operator keeping the destination fixed. The reports alone cannot
+establish either. Keep incomplete and disconnected trials with the results.
+A local bridge does not reproduce cellular NAT or a phone changing radios.
+
+## Loopback forwarder regressions
 
 ```sh
 cargo test --locked -p fray-netlab --test mixed authenticated_room_recovers_after_
 ```
 
 Each test joins one real QUIC client to a token-protected host through a
-loopback UDP forwarder. The forwarder discards both directions for 250 ms,
-then changes the source seen by the host. The cases cover a new IPv4 port,
+loopback UDP forwarder. The forwarder discards both directions for 250 ms
+before each of two source changes, returning on a fresh mapping. The cases cover a new IPv4 port,
 IPv4 to IPv6 and IPv6 to IPv4. The forwarder never terminates QUIC. Each
-case requires replies on both paths, fresh inputs and snapshots after the
-gap, and a single seat with the original identity.
+case requires replies, fresh inputs and fresh snapshots on all three
+legs, and a single seat with the original identity.
 
 The host keeps the original reply source when it matches the peer's current
 address family, counting mapped IPv4 as IPv4. Otherwise the same bound
