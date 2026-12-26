@@ -314,7 +314,7 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
 
     let (ready, dial) = mpsc::channel();
     let host = thread::spawn(move || {
-        probe::wan_host(
+        let report = probe::wan_host(
             &probe::WanHostConfig {
                 port: 0,
                 clients: 1,
@@ -327,7 +327,8 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
             },
             |port, token| ready.send((port, token.to_owned())).unwrap(),
         )
-        .unwrap()
+        .unwrap();
+        (report, Instant::now())
     });
     let (port, token) = dial.recv_timeout(Duration::from_secs(10)).unwrap();
     let socket = |ip: IpAddr| {
@@ -341,7 +342,10 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
         token,
     };
     let started = Instant::now();
-    let client = thread::spawn(move || probe::wan_probe(&dial, 5.0, None, None).unwrap());
+    let client = thread::spawn(move || {
+        let report = probe::wan_probe(&dial, 5.0, None, None).unwrap();
+        (report, Instant::now())
+    });
 
     // Keep the address seen by the client stable. To the host this is a
     // change of client address. The proxy never sees plaintext or rejoins.
@@ -358,10 +362,14 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
     back.connect((before, port)).unwrap();
     let mut discarded = [[0usize; 2]; 2];
     let mut replies = [0usize; 3];
+    let mut opened = [None; 3];
     while !client.is_finished() && started.elapsed() < Duration::from_secs(15) {
         let elapsed_ms = started.elapsed().as_millis();
         let blackout = (2300..2550).contains(&elapsed_ms) || (4000..4250).contains(&elapsed_ms);
         let path = usize::from(elapsed_ms >= 2550) + usize::from(elapsed_ms >= 4250);
+        if !blackout {
+            opened[path].get_or_insert(started.elapsed().as_micros() as u64);
+        }
         let upstream = [&old, &new, &back][path];
         while let Ok((n, from)) = front.recv_from(&mut packet) {
             if *peer.get_or_insert(from) != from {
@@ -383,8 +391,8 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
         }
         thread::sleep(Duration::from_millis(1));
     }
-    let client = client.join().unwrap();
-    let host = host.join().unwrap();
+    let (client, client_end) = client.join().unwrap();
+    let (host, host_end) = host.join().unwrap();
     assert!(client.first_snapshot_us < 2_300_000);
     assert!(discarded.iter().flatten().all(|count| *count > 0));
     assert!(
@@ -397,34 +405,41 @@ fn interrupted_path(before: IpAddr, after: IpAddr) {
     assert!(!seat.left_during_window && !client.disconnected);
     assert!(seat.input_continuity.longest_gap_us >= 200_000);
     assert!(seat.input_continuity.gaps_over_100ms >= 2);
-    // Require a run of fresh game updates before, between and after
-    // the two outages. ACKs and old packets alone cannot pass this.
-    let check_legs = |reads: Vec<u64>| {
-        let mut legs = [0usize; 3];
-        let mut leg = 0;
-        for pair in reads.windows(2) {
-            if pair[1] - pair[0] >= 200_000 {
-                leg += 1;
-            } else if let Some(count) = legs.get_mut(leg) {
-                *count += 1;
-            }
-        }
-        assert_eq!(leg, 2, "unexpected number of long gaps: {legs:?}");
-        assert!(legs.iter().all(|n| *n >= 10), "fresh updates: {legs:?}");
+    // Each run clock starts after the proxy. Bound its latest possible
+    // start by subtracting warm-up, measurement and drain from completion.
+    // Count only fresh updates generated AND read wholly within one leg.
+    let latest_start = |end: Instant, run_us: u64| {
+        (end.duration_since(started).as_micros() as u64)
+            .checked_sub(run_us)
+            .unwrap()
     };
-    check_legs(
-        seat.input_arrivals
+    let host_offset = latest_start(host_end, 8_000_000);
+    let client_offset = latest_start(client_end, 6_500_000);
+    for (open, close) in opened.into_iter().zip([2_300_000, 4_000_000, u64::MAX]) {
+        let open = open.unwrap();
+        let inputs = seat
+            .input_arrivals
             .iter()
-            .filter_map(|a| a.host_read_us)
-            .collect(),
-    );
-    check_legs(
-        client
+            .filter(|a| {
+                a.client_tick_us >= open
+                    && a.host_read_us
+                        .is_some_and(|read| read + host_offset < close)
+            })
+            .count();
+        let snapshots = client
             .snapshot_arrivals
             .iter()
-            .filter_map(|a| a.client_read_us)
-            .collect(),
-    );
+            .filter(|a| {
+                a.host_tick_us >= open
+                    && a.client_read_us
+                        .is_some_and(|read| read + client_offset < close)
+            })
+            .count();
+        assert!(
+            inputs >= 10 && snapshots >= 10,
+            "leg at {open} us: {inputs} inputs, {snapshots} snapshots"
+        );
+    }
     assert!(seat.input_continuity.trailing_gap_us < 1_000_000);
     assert!(client.freshness.unwrap().age_upper.longest_gap_us >= 200_000);
     assert!(client
