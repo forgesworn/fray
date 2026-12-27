@@ -1,0 +1,58 @@
+name: Game compatibility
+on:
+  pull_request:
+    paths:
+      - 'crates/**'
+      - 'Cargo.*'
+      - '.github/scripts/check-game.py'
+      - '.github/workflows/game-consumers.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: game-consumers-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  consumer:
+    name: ${{ matrix.game }} against this Fray tree
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      # Refresh with reviewed game commits. Keep dependency changes
+      # reproducible even if a game moves its main branch.
+      matrix:
+        include:
+          - game: stampede
+            revision: a04537d83c67deb9e41e3ec8b025ef9cf6463680
+            package: race-session
+          - game: clusterflock
+            revision: 911f2c4b4c7715c5838fa2f660eafbed91b1e99a
+            package: flock-session
+          - game: twangthang
+            revision: d96d785c4ea410e9ca6f2eeda8c1c2317c32d29b
+            package: twang-session
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+          path: fray
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: decented/${{ matrix.game }}
+          ref: ${{ matrix.revision }}
+          persist-credentials: false
+          path: game
+      - name: Prepare the native game build
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev libwayland-dev libxkbcommon-dev
+          rustup toolchain install 1.96.0 --profile minimal
+      - name: Check the app and exercise the session adapter
+        env:
+          RUSTUP_TOOLCHAIN: '1.96.0'
+          SESSION: ${{ matrix.package }}
+        run: python3 fray/.github/scripts/check-game.py game "$SESSION"
