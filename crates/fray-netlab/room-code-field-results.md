@@ -292,8 +292,8 @@ config.vpn_active = true;  // Suppress automatic UPnP during the trial.
 config.lan_beacon = false;
 ```
 
-The router had no UDP forward to any tested host socket. An address-only
-join to the unforwarded host port failed at `Connecting` after 5.0 s.
+The router had no UDP forward to any tested host socket. A join using the
+address and token failed at `Connecting` after 5.0 s on the unforwarded port.
 Use the [stock room-code commands](#setup) with the settings above on the
 host, and run fresh rooms for each repeat. The host used `--seconds 42
 --dedicated --max-players 2 --until-empty`. The stock client used
