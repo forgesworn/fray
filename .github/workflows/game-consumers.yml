@@ -27,13 +27,13 @@ jobs:
       matrix:
         include:
           - game: stampede
-            revision: a04537d83c67deb9e41e3ec8b025ef9cf6463680
+            revision: ae263ccc35ffe78ac1e8fa5ad1aabfa18c6dd84e
             package: race-session
           - game: clusterflock
-            revision: 911f2c4b4c7715c5838fa2f660eafbed91b1e99a
+            revision: d12e0965a2f655ebb0abdddf79d66173e0886b10
             package: flock-session
           - game: twangthang
-            revision: d96d785c4ea410e9ca6f2eeda8c1c2317c32d29b
+            revision: b1863026ad19f76225506adddefe5721a993d661
             package: twang-session
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
