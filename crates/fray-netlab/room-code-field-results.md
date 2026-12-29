@@ -250,3 +250,96 @@ Use the stock room-code commands with `--seconds 38 --dedicated
 on the LTE-bound client. Wait for at least one relay connection before
 starting each client. Start fresh processes and ephemeral identities for
 all three runs.
+
+## Direct TCP and UDP between two NATed peers
+
+On 10 December 2026, the peers were a Mac behind a Virgin Media home
+router with public WAN IPv4 and a Pixel behind giffgaff LTE carrier NAT.
+The Pixel was bound to LTE per process while Wi-Fi stayed enabled. This
+used two separate access networks. Both peers reused the same observed
+public socket across the two destinations sampled for each transport.
+That observation covers those destinations and the lifetime of the test.
+
+### Forwarded control
+
+At Fray revision `5305ff46650528dacc6f6185ac45caf789fe66de`, build the
+Starter for the two endpoints and run the host without `--code`. Forward a
+temporary UDP port on the home router to the printed LAN port and give the
+client the home WAN address, forwarded port and printed token.
+
+```bash
+cargo build --locked --release -p fray-starter
+./target/release/fray-starter host --seconds 60 --dedicated --max-players 2
+./fray-starter join --addr "$HOME_WAN:$FORWARDED_UDP_PORT" --token "$TOKEN" \
+  --seconds 7 --report-json
+```
+
+Three joins used direct IPv4 UDP and received 124, 126 and 131 snapshots.
+First snapshots arrived at 843, 584 and 473 ms. A separate temporary TCP
+forward to a challenge listener delivered three 32-byte
+round trips. The TCP listener saw globally routable IPv4 sources while
+the handset's TCP sockets used carrier-private IPv4. Both controls ran
+without Nostr discovery, STUN or a traffic relay. Both forwards were
+removed and checked against the router's mapping table.
+
+### Fray hole punching with no forward
+
+For the room-code runs, the Starter host used the same source revision.
+Apply these two settings locally in `run_host`.
+
+```rust
+config.vpn_active = true;  // Suppress automatic UPnP during the trial.
+config.lan_beacon = false;
+```
+
+The router had no UDP forward to any tested host socket. An address-only
+join to the unforwarded host port failed at `Connecting` after 5.0 s.
+Use the [stock room-code commands](#setup) with the settings above on the
+host, and run fresh rooms for each repeat. The host used `--seconds 42
+--dedicated --max-players 2 --until-empty`. The stock client used
+`--seconds 12 --report-json`.
+
+| Trial | Join | First gameplay snapshot | Snapshots | Gameplay path |
+| ---: | ---: | ---: | ---: | :--- |
+| 1 | 1,674 ms | 1,836 ms | 204 | IPv4 UDP |
+| 2 | 1,891 ms | 1,967 ms | 200 | IPv4 UDP |
+| 3 | 1,603 ms | 1,740 ms | 206 | IPv4 UDP |
+
+Each host reached one of the three stock Nostr relays for room discovery.
+STUN supplied public address candidates. Gameplay went directly between
+the endpoints in every successful trial.
+
+### Manually exchanged TCP endpoints
+
+Each peer connected from one fixed local TCP port to two controlled
+Internet hosts and compared its public IP and port as observed by those
+hosts. In each trial both peers used the same local ports to dial one
+another's observed public endpoints at a shared wall-clock time. Each
+peer sent and verified the same random 32-byte challenge on the
+resulting TCP connection.
+
+Both peers verified the exchange in three of three trials while the
+address-observation sockets were open, and in three of three further
+trials after those sockets were closed and their closure was verified.
+There was no TCP port forward. This exercised TCP simultaneous open
+between the endpoints using addresses learned before the direct attempt.
+The TCP probe ran separately from Fray, which uses QUIC for gameplay.
+
+### Manually exchanged UDP endpoints
+
+Each peer used one fixed local UDP port to send IPv4 STUN Binding
+requests to `stun.l.google.com:19302` and `stun.cloudflare.com:3478`.
+Both responses had to agree on that peer's public IP and port. Close the
+STUN sockets, exchange the learned addresses out of band and reopen the
+same local ports. Each peer sends a shared random 32-byte challenge only
+to the other peer's learned address. Check that it receives that
+challenge from the expected source IP and port.
+
+Both endpoints verified the exchange in two of three trials, without
+forwards or a discovery service contacted during the exchange. Neither
+received the challenge in the second trial. The cause of that miss is
+unconfirmed. This probe exercised raw UDP and did not run a Fray room.
+
+These results cover one home router and one carrier NAT that showed stable
+mappings across the sampled destinations. A pair of destination-dependent
+NATs and a cold start without prior endpoint discovery remain untested.
